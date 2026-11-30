@@ -1,0 +1,1112 @@
+package com.rebook.app.ui.library
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountTree
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Star
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.ViewAgenda
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.rebook.app.domain.model.Book
+import com.rebook.app.domain.model.FolderNode
+import com.rebook.app.domain.model.LibraryFilter
+import com.rebook.app.domain.model.LibraryLayout
+import com.rebook.app.domain.model.LibrarySort
+import com.rebook.app.domain.model.ViewDensity
+import com.rebook.app.ui.components.RebookBadge
+import com.rebook.app.ui.components.RebookBookCover
+import com.rebook.app.ui.components.RebookCard
+import com.rebook.app.ui.components.RebookChip
+import com.rebook.app.ui.components.RebookDivider
+import com.rebook.app.ui.components.RebookKbdHint
+import com.rebook.app.ui.components.RebookProgressBar
+import com.rebook.app.ui.components.RebookSectionHeader
+import com.rebook.app.ui.components.formatFileSize
+import com.rebook.app.ui.components.formatRelativeTime
+import com.rebook.app.ui.theme.RebookTokens
+
+@Composable
+fun LibraryScreen(
+    viewModel: LibraryViewModel,
+    onOpenBook: (Long) -> Unit,
+    onImportClick: () -> Unit,
+    onImportFolderClick: () -> Unit,
+    onOpenCommandPalette: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val colors = RebookTokens.colors
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    var densityMenuExpanded by remember { mutableStateOf(false) }
+    var editingCollectionBook by remember { mutableStateOf<Book?>(null) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvas)
+    ) {
+        // Dense workspace header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.surface)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Rebook",
+                    color = colors.foreground,
+                    style = MaterialTheme.typography.titleLarge
+                )
+                RebookBadge(text = "${state.allBooks.size}")
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(colors.surfaceMuted)
+                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(7.dp))
+                        .clickable(onClick = onOpenCommandPalette)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = "Command palette",
+                        tint = colors.foregroundMuted,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    RebookKbdHint(text = "⌘K")
+                }
+
+                // Size density dropdown (작게 / 중간 / 크게)
+                Box {
+                    RebookChip(
+                        label = state.density.label,
+                        onClick = { densityMenuExpanded = true }
+                    )
+                    DropdownMenu(
+                        expanded = densityMenuExpanded,
+                        onDismissRequest = { densityMenuExpanded = false }
+                    ) {
+                        ViewDensity.entries.forEach { d ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "${d.label} (${if (state.layout == LibraryLayout.GRID) "${d.gridColumns}열" else "밀도"})",
+                                        fontWeight = if (d == state.density) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    viewModel.setDensity(d)
+                                    densityMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // List / Grid toggle
+                IconButton(
+                    onClick = viewModel::toggleLayout,
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        imageVector = if (state.layout == LibraryLayout.LIST) Icons.Outlined.GridView else Icons.Outlined.ViewAgenda,
+                        contentDescription = "목록형/격자형 전환",
+                        tint = colors.foregroundMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                // Bulk folder import
+                IconButton(
+                    onClick = onImportFolderClick,
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.FolderOpen,
+                        contentDescription = "폴더 가져오기",
+                        tint = colors.foregroundMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                // Single file import
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(colors.accentPrimary)
+                        .clickable(onClick = onImportClick)
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Add,
+                        contentDescription = null,
+                        tint = colors.onAccentPrimary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Import",
+                        color = colors.onAccentPrimary,
+                        style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp)
+                    )
+                }
+            }
+        }
+
+        RebookDivider()
+
+        if (state.isImporting) {
+            val fp = state.folderImportProgress
+            if (fp != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surfaceMuted)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (fp.isScanning) {
+                                "Scanning folder via SAF cursor…"
+                            } else {
+                                "Indexing ${fp.processedCount} / ${fp.totalDiscovered} · ${fp.workers} workers"
+                            },
+                            color = colors.foreground,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        RebookBadge(text = "+${fp.newlyIndexedCount}")
+                    }
+                    if (fp.isScanning || fp.totalDiscovered == 0) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = colors.accentPrimary,
+                            trackColor = colors.borderSubtle
+                        )
+                    } else {
+                        RebookProgressBar(
+                            progress = fp.processedCount.toFloat() / fp.totalDiscovered.coerceAtLeast(1),
+                            height = 4.dp
+                        )
+                    }
+                }
+                RebookDivider()
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = colors.accentPrimary,
+                    trackColor = colors.surfaceMuted
+                )
+            }
+        }
+
+        state.statusMessage?.let { msg ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceMuted)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(text = msg, color = colors.foreground, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    text = "Dismiss",
+                    color = colors.foregroundMuted,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.clickable(onClick = viewModel::clearStatusMessage)
+                )
+            }
+            RebookDivider()
+        }
+
+        // Filter & Sort toolbar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                RebookChip(
+                    label = "Folders",
+                    selected = state.isFolderTreeMode,
+                    leadingIcon = Icons.Outlined.AccountTree,
+                    onClick = viewModel::toggleFolderTreeMode
+                )
+                LibraryFilter.entries.forEach { filter ->
+                    RebookChip(
+                        label = filter.label,
+                        selected = state.filter == filter,
+                        onClick = { viewModel.setFilter(filter) }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Box {
+                RebookChip(
+                    label = state.sort.label,
+                    leadingIcon = Icons.Outlined.SwapVert,
+                    onClick = { sortMenuExpanded = true }
+                )
+                DropdownMenu(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false }
+                ) {
+                    LibrarySort.entries.forEach { sort ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = sort.label,
+                                    fontWeight = if (sort == state.sort) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                viewModel.setSort(sort)
+                                sortMenuExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Main Content: supports LIST/GRID x SMALL/MEDIUM/LARGE for both Flat & Folder Tree modes!
+        val foldersToShow = if (state.isFolderTreeMode) state.childFolders else emptyList()
+        val booksToShow = if (state.isFolderTreeMode) state.booksInCurrentFolder else state.visibleBooks
+
+        if (state.layout == LibraryLayout.LIST) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(
+                    when (state.density) {
+                        ViewDensity.SMALL -> 6.dp
+                        ViewDensity.MEDIUM -> 10.dp
+                        ViewDensity.LARGE -> 12.dp
+                    }
+                )
+            ) {
+                if (!state.isFolderTreeMode) {
+                    state.continueReadingBook?.let { activeBook ->
+                        item(key = "continue_card") {
+                            ContinueReadingCard(book = activeBook, onResume = { onOpenBook(activeBook.id) })
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
+                } else {
+                    item(key = "breadcrumbs") {
+                        FolderBreadcrumbBar(
+                            currentPath = state.currentFolderPath,
+                            onNavigateToFolder = viewModel::navigateToFolder
+                        )
+                    }
+                    if (state.currentFolderPath.isNotBlank()) {
+                        item(key = "parent_up") {
+                            ParentFolderRow(onClick = viewModel::navigateUpFolder)
+                        }
+                    }
+                }
+
+                if (foldersToShow.isNotEmpty()) {
+                    item(key = "folders_header") {
+                        RebookSectionHeader(title = "Folders", trailing = "${foldersToShow.size} dirs")
+                    }
+                    items(foldersToShow, key = { "folder_${it.fullPath}" }) { node ->
+                        FolderListRow(
+                            node = node,
+                            density = state.density,
+                            onClick = { viewModel.navigateToFolder(node.fullPath) }
+                        )
+                    }
+                }
+
+                if (booksToShow.isNotEmpty() || foldersToShow.isEmpty()) {
+                    item(key = "books_header") {
+                        RebookSectionHeader(
+                            title = if (state.isFolderTreeMode) "Books" else state.filter.label,
+                            trailing = "${booksToShow.size} items"
+                        )
+                    }
+                }
+
+                if (booksToShow.isEmpty() && foldersToShow.isEmpty()) {
+                    item {
+                        EmptyLibraryCard(
+                            onImportClick = if (state.isFolderTreeMode) onImportFolderClick else onImportClick
+                        )
+                    }
+                } else {
+                    items(booksToShow, key = { it.id }) { book ->
+                        BookListRow(
+                            book = book,
+                            density = state.density,
+                            onClick = { onOpenBook(book.id) },
+                            onToggleFavorite = { viewModel.toggleFavorite(book) },
+                            onEditCollection = { editingCollectionBook = book },
+                            onDelete = { viewModel.deleteBook(book.id) }
+                        )
+                    }
+                }
+            }
+        } else {
+            // GRID mode with dynamic column count (Small=4, Medium=3, Large=2)
+            val spacing = when (state.density) {
+                ViewDensity.SMALL -> 8.dp
+                ViewDensity.MEDIUM -> 10.dp
+                ViewDensity.LARGE -> 12.dp
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(state.density.gridColumns),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(spacing),
+                verticalArrangement = Arrangement.spacedBy(spacing)
+            ) {
+                if (!state.isFolderTreeMode) {
+                    state.continueReadingBook?.let { activeBook ->
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            ContinueReadingCard(book = activeBook, onResume = { onOpenBook(activeBook.id) })
+                        }
+                    }
+                } else {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        FolderBreadcrumbBar(
+                            currentPath = state.currentFolderPath,
+                            onNavigateToFolder = viewModel::navigateToFolder
+                        )
+                    }
+                    if (state.currentFolderPath.isNotBlank()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            ParentFolderRow(onClick = viewModel::navigateUpFolder)
+                        }
+                    }
+                }
+
+                if (foldersToShow.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        RebookSectionHeader(title = "Folders", trailing = "${foldersToShow.size} dirs")
+                    }
+                    items(foldersToShow, key = { "folder_grid_${it.fullPath}" }) { node ->
+                        FolderGridCard(
+                            node = node,
+                            density = state.density,
+                            onClick = { viewModel.navigateToFolder(node.fullPath) }
+                        )
+                    }
+                }
+
+                if (booksToShow.isNotEmpty() || foldersToShow.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        RebookSectionHeader(
+                            title = if (state.isFolderTreeMode) "Books" else state.filter.label,
+                            trailing = "${booksToShow.size} items",
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+
+                if (booksToShow.isEmpty() && foldersToShow.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        EmptyLibraryCard(
+                            onImportClick = if (state.isFolderTreeMode) onImportFolderClick else onImportClick
+                        )
+                    }
+                } else {
+                    items(booksToShow, key = { it.id }) { book ->
+                        BookGridCard(
+                            book = book,
+                            density = state.density,
+                            onClick = { onOpenBook(book.id) },
+                            onToggleFavorite = { viewModel.toggleFavorite(book) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    editingCollectionBook?.let { book ->
+        CollectionEditDialog(
+            currentCollection = book.collection,
+            onDismiss = { editingCollectionBook = null },
+            onSave = { newCollection ->
+                viewModel.updateCollection(book.id, newCollection)
+                editingCollectionBook = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun FolderBreadcrumbBar(
+    currentPath: String,
+    onNavigateToFolder: (String) -> Unit
+) {
+    val colors = RebookTokens.colors
+    val segments = remember(currentPath) {
+        if (currentPath.isBlank()) emptyList() else currentPath.split('/')
+    }
+    RebookCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "Root",
+                color = if (segments.isEmpty()) colors.foreground else colors.foregroundMuted,
+                fontWeight = if (segments.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.clickable { onNavigateToFolder("") }
+            )
+            segments.forEachIndexed { idx, segment ->
+                Icon(
+                    imageVector = Icons.Outlined.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.foregroundSubtle,
+                    modifier = Modifier.size(14.dp)
+                )
+                val targetPath = segments.take(idx + 1).joinToString("/")
+                val isLast = idx == segments.lastIndex
+                Text(
+                    text = segment,
+                    color = if (isLast) colors.foreground else colors.foregroundMuted,
+                    fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.clickable { onNavigateToFolder(targetPath) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParentFolderRow(onClick: () -> Unit) {
+    val colors = RebookTokens.colors
+    RebookCard(onClick = onClick) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.FolderOpen,
+                contentDescription = "Up",
+                tint = colors.foregroundMuted,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = ".. (상위 폴더)",
+                color = colors.foregroundMuted,
+                style = MaterialTheme.typography.labelMedium
+            )
+        }
+    }
+}
+
+@Composable
+private fun FolderListRow(
+    node: FolderNode,
+    density: ViewDensity,
+    onClick: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val padding = when (density) {
+        ViewDensity.SMALL -> 8.dp
+        ViewDensity.MEDIUM -> 12.dp
+        ViewDensity.LARGE -> 14.dp
+    }
+    val thumbSize = when (density) {
+        ViewDensity.SMALL -> 30.dp
+        ViewDensity.MEDIUM -> 40.dp
+        ViewDensity.LARGE -> 54.dp
+    }
+
+    RebookCard(onClick = onClick) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(padding),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (node.previewCoverPath != null) {
+                RebookBookCover(
+                    title = node.name,
+                    formatLabel = "DIR",
+                    accentHex = 0xFF18181B,
+                    coverPath = node.previewCoverPath,
+                    modifier = Modifier.size(width = thumbSize, height = thumbSize * 1.25f)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(thumbSize)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.surfaceMuted)
+                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Folder,
+                        contentDescription = null,
+                        tint = colors.foreground,
+                        modifier = Modifier.size(thumbSize * 0.52f)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = node.name,
+                    color = colors.foreground,
+                    style = when (density) {
+                        ViewDensity.SMALL -> MaterialTheme.typography.titleSmall
+                        ViewDensity.MEDIUM -> MaterialTheme.typography.titleMedium
+                        ViewDensity.LARGE -> MaterialTheme.typography.titleLarge
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(if (density == ViewDensity.SMALL) 3.dp else 5.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    RebookProgressBar(progress = node.averageProgress, modifier = Modifier.weight(1f))
+                    Text(
+                        text = "${node.totalBooks} books",
+                        color = colors.foregroundSubtle,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Icon(
+                imageVector = Icons.Outlined.ChevronRight,
+                contentDescription = null,
+                tint = colors.foregroundSubtle,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun FolderGridCard(
+    node: FolderNode,
+    density: ViewDensity,
+    onClick: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val pad = when (density) {
+        ViewDensity.SMALL -> 7.dp
+        ViewDensity.MEDIUM -> 9.dp
+        ViewDensity.LARGE -> 12.dp
+    }
+    RebookCard(onClick = onClick) {
+        Column(modifier = Modifier.padding(pad)) {
+            if (node.previewCoverPath != null) {
+                RebookBookCover(
+                    title = node.name,
+                    formatLabel = "${node.totalBooks}",
+                    accentHex = 0xFF18181B,
+                    coverPath = node.previewCoverPath,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.82f)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.82f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.surfaceMuted)
+                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Folder,
+                        contentDescription = null,
+                        tint = colors.foreground,
+                        modifier = Modifier.size(
+                            when (density) {
+                                ViewDensity.SMALL -> 24.dp
+                                ViewDensity.MEDIUM -> 30.dp
+                                ViewDensity.LARGE -> 38.dp
+                            }
+                        )
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = node.name,
+                color = colors.foreground,
+                style = if (density == ViewDensity.SMALL) MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp) else MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${node.totalBooks}권",
+                color = colors.foregroundSubtle,
+                style = MaterialTheme.typography.labelSmall
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContinueReadingCard(
+    book: Book,
+    onResume: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    RebookCard(onClick = onResume, borderColor = colors.borderStrong) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RebookBadge(
+                    text = "ACTIVE SESSION",
+                    textColor = colors.statusSuccess,
+                    backgroundColor = colors.statusSuccessBg,
+                    borderColor = colors.borderSubtle
+                )
+                Text(
+                    text = formatRelativeTime(book.lastReadAt),
+                    color = colors.foregroundSubtle,
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                RebookBookCover(
+                    title = book.title,
+                    formatLabel = book.format.label,
+                    accentHex = book.accentHex,
+                    coverPath = book.coverPath,
+                    modifier = Modifier.size(width = 48.dp, height = 64.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = book.title,
+                        color = colors.foreground,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "${book.author} · ${book.currentChapterIndex + 1}/${book.totalChapters}",
+                        color = colors.foregroundMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    RebookProgressBar(progress = book.progress)
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Text(
+                        text = "${(book.progress * 100).toInt()}% · ${book.estimatedMinutesLeft}m left",
+                        color = colors.foregroundSubtle,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.accentPrimary),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.PlayArrow,
+                        contentDescription = "Resume",
+                        tint = colors.onAccentPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BookListRow(
+    book: Book,
+    density: ViewDensity,
+    onClick: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onEditCollection: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    val pad = when (density) {
+        ViewDensity.SMALL -> 8.dp
+        ViewDensity.MEDIUM -> 12.dp
+        ViewDensity.LARGE -> 14.dp
+    }
+    val coverWidth = when (density) {
+        ViewDensity.SMALL -> 32.dp
+        ViewDensity.MEDIUM -> 44.dp
+        ViewDensity.LARGE -> 62.dp
+    }
+    val coverHeight = when (density) {
+        ViewDensity.SMALL -> 44.dp
+        ViewDensity.MEDIUM -> 58.dp
+        ViewDensity.LARGE -> 84.dp
+    }
+
+    RebookCard(onClick = onClick) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(pad),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RebookBookCover(
+                title = book.title,
+                formatLabel = book.format.label,
+                accentHex = book.accentHex,
+                coverPath = book.coverPath,
+                modifier = Modifier.size(width = coverWidth, height = coverHeight)
+            )
+            Spacer(modifier = Modifier.width(if (density == ViewDensity.SMALL) 10.dp else 12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = book.title,
+                        color = colors.foreground,
+                        style = when (density) {
+                            ViewDensity.SMALL -> MaterialTheme.typography.titleSmall
+                            ViewDensity.MEDIUM -> MaterialTheme.typography.titleMedium
+                            ViewDensity.LARGE -> MaterialTheme.typography.titleLarge
+                        },
+                        maxLines = if (density == ViewDensity.LARGE) 2 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (book.isCompleted) {
+                        RebookBadge(
+                            text = "DONE",
+                            textColor = colors.statusSuccess,
+                            backgroundColor = colors.statusSuccessBg
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "${book.author} · ${book.collection}",
+                    color = colors.foregroundMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (density != ViewDensity.SMALL) {
+                    Spacer(modifier = Modifier.height(7.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        RebookProgressBar(progress = book.progress, modifier = Modifier.weight(1f))
+                        Text(
+                            text = "${(book.progress * 100).toInt()}% · ${formatFileSize(book.fileSizeBytes)}",
+                            color = colors.foregroundSubtle,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+
+            IconButton(onClick = onToggleFavorite, modifier = Modifier.size(28.dp)) {
+                Icon(
+                    imageVector = if (book.isFavorite) Icons.Outlined.Star else Icons.Outlined.StarBorder,
+                    contentDescription = "Favorite",
+                    tint = if (book.isFavorite) colors.statusWarning else colors.foregroundSubtle,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            Box {
+                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        imageVector = Icons.Outlined.MoreHoriz,
+                        contentDescription = "More",
+                        tint = colors.foregroundMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Move collection") },
+                        leadingIcon = { Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onEditCollection()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete", color = colors.statusError) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = colors.statusError, modifier = Modifier.size(16.dp))
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onDelete()
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BookGridCard(
+    book: Book,
+    density: ViewDensity,
+    onClick: () -> Unit,
+    onToggleFavorite: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val pad = when (density) {
+        ViewDensity.SMALL -> 6.dp
+        ViewDensity.MEDIUM -> 9.dp
+        ViewDensity.LARGE -> 12.dp
+    }
+
+    RebookCard(onClick = onClick) {
+        Column(modifier = Modifier.padding(pad)) {
+            Box(modifier = Modifier.fillMaxWidth()) {
+                RebookBookCover(
+                    title = book.title,
+                    formatLabel = book.format.label,
+                    accentHex = book.accentHex,
+                    coverPath = book.coverPath,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.72f)
+                )
+                if (density != ViewDensity.SMALL) {
+                    IconButton(
+                        onClick = onToggleFavorite,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(26.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (book.isFavorite) Icons.Outlined.Star else Icons.Outlined.StarBorder,
+                            contentDescription = "Favorite",
+                            tint = if (book.isFavorite) colors.statusWarning else colors.foregroundSubtle,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = book.title,
+                color = colors.foreground,
+                style = when (density) {
+                    ViewDensity.SMALL -> MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp)
+                    ViewDensity.MEDIUM -> MaterialTheme.typography.titleSmall
+                    ViewDensity.LARGE -> MaterialTheme.typography.titleMedium
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (density != ViewDensity.SMALL) {
+                Text(
+                    text = book.author,
+                    color = colors.foregroundMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.height(5.dp))
+            RebookProgressBar(progress = book.progress)
+            if (density == ViewDensity.LARGE) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "${(book.progress * 100).toInt()}%",
+                        color = colors.foregroundSubtle,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Text(
+                        text = book.collection,
+                        color = colors.foregroundSubtle,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyLibraryCard(onImportClick: () -> Unit) {
+    val colors = RebookTokens.colors
+    RebookCard(onClick = onImportClick) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "No matching books",
+                color = colors.foreground,
+                style = MaterialTheme.typography.titleMedium
+            )
+            RebookChip(
+                label = "Import EPUB / PDF / TXT / MD",
+                selected = true,
+                onClick = onImportClick
+            )
+        }
+    }
+}
+
+@Composable
+private fun CollectionEditDialog(
+    currentCollection: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var value by remember { mutableStateOf(currentCollection) }
+    val presets = listOf("Inbox", "Design", "Essays", "Literature", "Tech", "Study")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Collection", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    singleLine = true,
+                    placeholder = { Text("Collection name") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    presets.forEach { preset ->
+                        RebookChip(
+                            label = preset,
+                            selected = value.equals(preset, ignoreCase = true),
+                            onClick = { value = preset }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(value) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}

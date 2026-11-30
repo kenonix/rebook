@@ -1,0 +1,1 @@
+-keep class com.rebook.app.data.local.entity.** { *; }

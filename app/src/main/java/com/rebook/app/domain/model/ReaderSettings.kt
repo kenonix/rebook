@@ -1,0 +1,53 @@
+package com.rebook.app.domain.model
+
+enum class AppThemeMode(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark")
+}
+
+enum class ReaderTheme(val label: String) {
+    PAPER("Paper"),
+    SEPIA("Sepia"),
+    SLATE("Slate"),
+    OBSIDIAN("Obsidian"),
+    EINK("E-Ink")
+}
+
+enum class ReaderFontFamily(val label: String) {
+    SANS("Sans"),
+    SERIF("Serif"),
+    MONO("Mono")
+}
+
+enum class ReadingMode(val label: String) {
+    PAGED("Paged"),
+    SCROLL("Scroll")
+}
+
+enum class TextAlignMode(val label: String) {
+    LEFT("Left"),
+    JUSTIFY("Justify")
+}
+
+data class ReaderSettings(
+    val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val readerTheme: ReaderTheme = ReaderTheme.PAPER,
+    val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
+    val fontSizeSp: Float = 17f,
+    val lineHeightMultiplier: Float = 1.65f,
+    val paragraphSpacingDp: Float = 14f,
+    val horizontalMarginDp: Float = 22f,
+    val readingMode: ReadingMode = ReadingMode.SCROLL,
+    val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
+    val brightness: Float = -1f, // -1f = system default
+    val warmthAlpha: Float = 0f, // 0f..0.35f warm amber filter
+    val keepScreenOn: Boolean = true,
+    val volumeKeyNavigation: Boolean = true,
+    val bionicReading: Boolean = false,
+    val focusMode: Boolean = false,
+    val autoScrollSpeed: Float = 1.0f, // 0.5x..3.0x
+    val ttsRate: Float = 1.0f,
+    val ttsPitch: Float = 1.0f,
+    val dailyGoalMinutes: Int = 30
+)

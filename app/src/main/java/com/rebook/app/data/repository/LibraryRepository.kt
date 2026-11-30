@@ -1,0 +1,413 @@
+package com.rebook.app.data.repository
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import com.rebook.app.data.local.dao.AnnotationDao
+import com.rebook.app.data.local.dao.BookDao
+import com.rebook.app.data.local.dao.ReadingSessionDao
+import com.rebook.app.data.local.entity.BookEntity
+import com.rebook.app.data.local.entity.ChapterEntity
+import com.rebook.app.data.local.entity.ReadingSessionEntity
+import com.rebook.app.data.local.entity.toDomain
+import com.rebook.app.data.local.entity.toEntity
+import com.rebook.app.data.parser.BookImportDispatcher
+import com.rebook.app.data.parser.SafFolderScanner
+import com.rebook.app.data.parser.SampleBooksProvider
+import com.rebook.app.domain.model.AnnotationType
+import com.rebook.app.domain.model.Book
+import com.rebook.app.domain.model.BookAnnotation
+import com.rebook.app.domain.model.Chapter
+import com.rebook.app.domain.model.HighlightTone
+import com.rebook.app.domain.model.ReadingSession
+import com.rebook.app.domain.model.SearchHit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+
+data class FolderImportProgress(
+    val totalDiscovered: Int = 0,
+    val processedCount: Int = 0,
+    val newlyIndexedCount: Int = 0,
+    val skippedDuplicates: Int = 0,
+    val isScanning: Boolean = false,
+    val isFinished: Boolean = false,
+    val workers: Int = 6
+)
+
+class LibraryRepository(
+    private val context: Context,
+    private val bookDao: BookDao,
+    private val annotationDao: AnnotationDao,
+    private val sessionDao: ReadingSessionDao
+) {
+    val booksFlow: Flow<List<Book>> = bookDao.observeAllBooks().map { list -> list.map { it.toDomain() } }
+    val allAnnotationsFlow: Flow<List<BookAnnotation>> =
+        annotationDao.observeAllAnnotations().map { list -> list.map { it.toDomain() } }
+    val sessionsFlow: Flow<List<ReadingSession>> =
+        sessionDao.observeAllSessions().map { list -> list.map { it.toDomain() } }
+
+    fun observeBook(bookId: Long): Flow<Book?> = bookDao.observeBook(bookId).map { it?.toDomain() }
+
+    fun observeChapters(bookId: Long): Flow<List<Chapter>> =
+        bookDao.observeChaptersForBook(bookId).map { list -> list.map { it.toDomain() } }
+
+    fun observeAnnotationsForBook(bookId: Long): Flow<List<BookAnnotation>> =
+        annotationDao.observeAnnotationsForBook(bookId).map { list -> list.map { it.toDomain() } }
+
+    suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
+        if (bookDao.getBookCount() == 0) {
+            val seeds = SampleBooksProvider.createSeedBooks()
+            val insertedIds = seeds.map { seed ->
+                bookDao.insertBookWithChapters(seed.book, seed.chapters)
+            }
+            val now = System.currentTimeMillis()
+            val day = 86_400_000L
+            // Seed a few sample annotations & recent reading sessions so Notes and Stats screens are alive immediately
+            if (insertedIds.isNotEmpty()) {
+                val firstId = insertedIds.first()
+                annotationDao.insertAnnotation(
+                    BookAnnotation(
+                        bookId = firstId,
+                        bookTitle = "고요한 도구의 미학",
+                        chapterIndex = 0,
+                        chapterTitle = "01. 조용한 인터페이스의 미학",
+                        paragraphIndex = 0,
+                        type = AnnotationType.HIGHLIGHT,
+                        excerpt = "좋은 도구는 사용자가 도구의 존재를 잊게 만든다.",
+                        note = "인터페이스 설계의 핵심 원칙",
+                        tone = HighlightTone.AMBER,
+                        createdAt = now - 3_600_000L
+                    ).toEntity()
+                )
+                sessionDao.insertSession(
+                    ReadingSessionEntity(
+                        bookId = firstId,
+                        bookTitle = "고요한 도구의 미학",
+                        startedAt = now - 2 * 3_600_000L,
+                        durationSeconds = 1140,
+                        pagesTurned = 14
+                    )
+                )
+                sessionDao.insertSession(
+                    ReadingSessionEntity(
+                        bookId = insertedIds.getOrElse(1) { firstId },
+                        bookTitle = "The Craft of Deep Reading",
+                        startedAt = now - day,
+                        durationSeconds = 1920,
+                        pagesTurned = 22
+                    )
+                )
+                sessionDao.insertSession(
+                    ReadingSessionEntity(
+                        bookId = firstId,
+                        bookTitle = "고요한 도구의 미학",
+                        startedAt = now - 2 * day,
+                        durationSeconds = 1560,
+                        pagesTurned = 18
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun importBook(uri: Uri): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val parsed = BookImportDispatcher.parseFromUri(context, uri)
+            val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
+            val chosenAccent = accents[parsed.title.hashCode().and(0x7fffffff) % accents.size]
+            val bookEntity = BookEntity(
+                title = parsed.title,
+                author = parsed.author,
+                format = parsed.format.name,
+                collection = "Inbox",
+                folderPath = "Inbox",
+                coverPath = parsed.coverPath,
+                accentHex = chosenAccent,
+                totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
+                totalWords = parsed.totalWords,
+                fileSizeBytes = parsed.fileSizeBytes,
+                currentChapterIndex = 0,
+                currentParagraphIndex = 0,
+                progress = 0f,
+                isFavorite = false,
+                isCompleted = false,
+                isContentParsed = true,
+                addedAt = System.currentTimeMillis(),
+                lastReadAt = 0L,
+                sourceUri = uri.toString()
+            )
+            if (parsed.chapters.isEmpty()) {
+                bookDao.insertBook(bookEntity)
+            } else {
+                val chapterEntities = parsed.chapters.map { ch ->
+                    ChapterEntity(
+                        bookId = 0,
+                        chapterIndex = ch.index,
+                        title = ch.title,
+                        content = ch.content,
+                        wordCount = ch.wordCount
+                    )
+                }
+                bookDao.insertBookWithChapters(bookEntity, chapterEntities)
+            }
+        }
+    }
+
+    /**
+     * High-throughput folder import pipeline for thousands of books:
+     * 1) Single-cursor SAF tree scan (zero DocumentFile IPC overhead)
+     * 2) Bounded Coroutine concurrency (6 IO workers) for Stage-1 metadata extraction
+     * 3) Bulk Room transactions (100 books/batch)
+     * Full chapters are hydrated lazily on first open via [ensureBookContentHydrated].
+     */
+    fun importFolder(treeUri: Uri): Flow<FolderImportProgress> = flow {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+
+        emit(FolderImportProgress(isScanning = true))
+        val discovered = SafFolderScanner.scanTree(context, treeUri)
+        if (discovered.isEmpty()) {
+            emit(FolderImportProgress(totalDiscovered = 0, isScanning = false, isFinished = true))
+            return@flow
+        }
+
+        val existingUris = bookDao.getAllSourceUris().toHashSet()
+        val toIndex = discovered.filter { it.uri.toString() !in existingUris }
+        val skipped = discovered.size - toIndex.size
+
+        emit(
+            FolderImportProgress(
+                totalDiscovered = discovered.size,
+                processedCount = skipped,
+                newlyIndexedCount = 0,
+                skippedDuplicates = skipped,
+                isScanning = false
+            )
+        )
+
+        val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
+        val batchSize = 100
+        val concurrencyLimit = 6
+        val semaphore = Semaphore(concurrencyLimit)
+        var newlyIndexed = 0
+        var processed = skipped
+
+        for (chunk in toIndex.chunked(batchSize)) {
+            val entities = coroutineScope {
+                chunk.map { file ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val meta = BookImportDispatcher.parseMetadataFast(context, file)
+                            val accent = accents[meta.title.hashCode().and(0x7fffffff) % accents.size]
+                            BookEntity(
+                                title = meta.title,
+                                author = meta.author,
+                                format = meta.format.name,
+                                collection = file.folderName.take(24).ifBlank { "Imported" },
+                                folderPath = file.relativeFolderPath,
+                                coverPath = meta.coverPath,
+                                accentHex = accent,
+                                totalChapters = meta.estimatedChapters,
+                                totalWords = (meta.fileSizeBytes / 6L).toInt().coerceAtLeast(100),
+                                fileSizeBytes = meta.fileSizeBytes,
+                                currentChapterIndex = 0,
+                                currentParagraphIndex = 0,
+                                progress = 0f,
+                                isFavorite = false,
+                                isCompleted = false,
+                                isContentParsed = file.format == com.rebook.app.domain.model.BookFormat.PDF,
+                                addedAt = System.currentTimeMillis(),
+                                lastReadAt = 0L,
+                                sourceUri = file.uri.toString()
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            bookDao.insertBooks(entities)
+            newlyIndexed += entities.size
+            processed += chunk.size
+            emit(
+                FolderImportProgress(
+                    totalDiscovered = discovered.size,
+                    processedCount = processed,
+                    newlyIndexedCount = newlyIndexed,
+                    skippedDuplicates = skipped,
+                    isScanning = false,
+                    isFinished = false,
+                    workers = concurrencyLimit
+                )
+            )
+        }
+
+        emit(
+            FolderImportProgress(
+                totalDiscovered = discovered.size,
+                processedCount = discovered.size,
+                newlyIndexedCount = newlyIndexed,
+                skippedDuplicates = skipped,
+                isScanning = false,
+                isFinished = true,
+                workers = concurrencyLimit
+            )
+        )
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Stage-2 on-demand hydration: parses full chapters into Room only when the user
+     * actually opens a lazy-indexed book.
+     */
+    suspend fun ensureBookContentHydrated(bookId: Long): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val book = bookDao.getBookById(bookId) ?: return@runCatching
+            if (book.format == com.rebook.app.domain.model.BookFormat.PDF.name) return@runCatching
+            if (book.isContentParsed && bookDao.getChaptersForBook(bookId).isNotEmpty()) {
+                return@runCatching
+            }
+            val uriString = book.sourceUri ?: return@runCatching
+            val parsed = BookImportDispatcher.parseFromUri(context, Uri.parse(uriString))
+            val chapterEntities = parsed.chapters.map { ch ->
+                ChapterEntity(
+                    bookId = bookId,
+                    chapterIndex = ch.index,
+                    title = ch.title,
+                    content = ch.content,
+                    wordCount = ch.wordCount
+                )
+            }
+            bookDao.hydrateBookChapters(bookId, chapterEntities, parsed.totalWords)
+        }
+    }
+
+    suspend fun updateReadingProgress(
+        bookId: Long,
+        chapterIndex: Int,
+        paragraphIndex: Int,
+        progress: Float
+    ) = withContext(Dispatchers.IO) {
+        val clamped = progress.coerceIn(0f, 1f)
+        bookDao.updateProgress(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            paragraphIndex = paragraphIndex,
+            progress = clamped,
+            isCompleted = clamped >= 0.98f,
+            lastReadAt = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun toggleFavorite(bookId: Long, current: Boolean) = withContext(Dispatchers.IO) {
+        bookDao.updateFavorite(bookId, !current)
+    }
+
+    suspend fun updateCollection(bookId: Long, collection: String) = withContext(Dispatchers.IO) {
+        bookDao.updateCollection(bookId, collection.trim().ifBlank { "Inbox" })
+    }
+
+    suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {
+        bookDao.deleteBook(bookId)
+    }
+
+    suspend fun addAnnotation(annotation: BookAnnotation) = withContext(Dispatchers.IO) {
+        annotationDao.insertAnnotation(annotation.toEntity())
+    }
+
+    suspend fun deleteAnnotation(annotationId: Long) = withContext(Dispatchers.IO) {
+        annotationDao.deleteAnnotation(annotationId)
+    }
+
+    suspend fun toggleBookmark(
+        book: Book,
+        chapter: Chapter,
+        paragraphIndex: Int,
+        alreadyBookmarked: Boolean
+    ) = withContext(Dispatchers.IO) {
+        if (alreadyBookmarked) {
+            annotationDao.deleteBookmarkAt(book.id, chapter.index, paragraphIndex)
+        } else {
+            val excerpt = chapter.paragraphs.getOrNull(paragraphIndex)?.take(120) ?: chapter.title
+            annotationDao.insertAnnotation(
+                BookAnnotation(
+                    bookId = book.id,
+                    bookTitle = book.title,
+                    chapterIndex = chapter.index,
+                    chapterTitle = chapter.title,
+                    paragraphIndex = paragraphIndex,
+                    type = AnnotationType.BOOKMARK,
+                    excerpt = excerpt,
+                    note = "",
+                    tone = HighlightTone.SKY,
+                    createdAt = System.currentTimeMillis()
+                ).toEntity()
+            )
+        }
+    }
+
+    suspend fun searchInBook(bookId: Long, query: String): List<SearchHit> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return@withContext emptyList()
+        val chapters = bookDao.getChaptersForBook(bookId).map { it.toDomain() }
+        val hits = mutableListOf<SearchHit>()
+        for (chapter in chapters) {
+            chapter.paragraphs.forEachIndexed { pIdx, paragraph ->
+                val matchIdx = paragraph.indexOf(trimmed, ignoreCase = true)
+                if (matchIdx >= 0) {
+                    val start = (matchIdx - 40).coerceAtLeast(0)
+                    val end = (matchIdx + trimmed.length + 70).coerceAtMost(paragraph.length)
+                    val prefix = if (start > 0) "…" else ""
+                    val suffix = if (end < paragraph.length) "…" else ""
+                    hits.add(
+                        SearchHit(
+                            chapterIndex = chapter.index,
+                            chapterTitle = chapter.title,
+                            paragraphIndex = pIdx,
+                            snippet = "$prefix${paragraph.substring(start, end)}$suffix"
+                        )
+                    )
+                    if (hits.size >= 80) return@withContext hits
+                }
+            }
+        }
+        hits
+    }
+
+    suspend fun recordReadingSession(
+        bookId: Long,
+        bookTitle: String,
+        startedAt: Long,
+        durationSeconds: Int,
+        pagesTurned: Int
+    ) = withContext(Dispatchers.IO) {
+        if (durationSeconds >= 5) {
+            sessionDao.insertSession(
+                ReadingSessionEntity(
+                    bookId = bookId,
+                    bookTitle = bookTitle,
+                    startedAt = startedAt,
+                    durationSeconds = durationSeconds,
+                    pagesTurned = pagesTurned
+                )
+            )
+        }
+    }
+}

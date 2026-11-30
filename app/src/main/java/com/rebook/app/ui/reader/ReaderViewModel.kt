@@ -1,0 +1,391 @@
+package com.rebook.app.ui.reader
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.rebook.app.data.preferences.ReaderPreferencesRepository
+import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.domain.model.AnnotationType
+import com.rebook.app.domain.model.Book
+import com.rebook.app.domain.model.BookAnnotation
+import com.rebook.app.domain.model.Chapter
+import com.rebook.app.domain.model.HighlightTone
+import com.rebook.app.domain.model.ReaderSettings
+import com.rebook.app.domain.model.SearchHit
+import com.rebook.app.reader.TtsController
+import com.rebook.app.reader.TtsState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class ReaderUiState(
+    val book: Book? = null,
+    val chapters: List<Chapter> = emptyList(),
+    val currentChapterIndex: Int = 0,
+    val currentParagraphIndex: Int = 0,
+    val annotations: List<BookAnnotation> = emptyList(),
+    val settings: ReaderSettings = ReaderSettings(),
+    val ttsState: TtsState = TtsState(),
+    val isAutoScrolling: Boolean = false,
+    val searchQuery: String = "",
+    val searchHits: List<SearchHit> = emptyList(),
+    val activeHighlightQuery: String = "",
+    val isLoading: Boolean = true
+) {
+    val currentChapter: Chapter? get() = chapters.getOrNull(currentChapterIndex)
+
+    val isCurrentParagraphBookmarked: Boolean
+        get() = annotations.any {
+            it.type == AnnotationType.BOOKMARK &&
+                it.chapterIndex == currentChapterIndex &&
+                it.paragraphIndex == currentParagraphIndex
+        }
+
+    val overallProgress: Float
+        get() {
+            if (chapters.isEmpty()) return 0f
+            val chapter = chapters.getOrNull(currentChapterIndex) ?: return 0f
+            val pCount = chapter.paragraphs.size.coerceAtLeast(1)
+            val withinChapter = (currentParagraphIndex + 1).toFloat() / pCount.toFloat()
+            return ((currentChapterIndex + withinChapter) / chapters.size.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+class ReaderViewModel(
+    private val bookId: Long,
+    private val repository: LibraryRepository,
+    private val preferences: ReaderPreferencesRepository,
+    private val ttsController: TtsController
+) : ViewModel() {
+
+    private val currentChapterIndexFlow = MutableStateFlow(0)
+    private val currentParagraphIndexFlow = MutableStateFlow(0)
+    private val isAutoScrollingFlow = MutableStateFlow(false)
+    private val searchQueryFlow = MutableStateFlow("")
+    private val searchHitsFlow = MutableStateFlow<List<SearchHit>>(emptyList())
+    private val activeHighlightQueryFlow = MutableStateFlow("")
+
+    private var initializedPosition = false
+    private var sessionStartedAt = System.currentTimeMillis()
+    private var pagesTurnedCount = 0
+    private var sleepTimerJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            repository.ensureBookContentHydrated(bookId)
+        }
+    }
+
+    val uiState: StateFlow<ReaderUiState> = combine(
+        repository.observeBook(bookId),
+        repository.observeChapters(bookId),
+        repository.observeAnnotationsForBook(bookId),
+        preferences.settingsFlow,
+        combine(
+            currentChapterIndexFlow,
+            currentParagraphIndexFlow,
+            ttsController.state,
+            isAutoScrollingFlow,
+            combine(searchQueryFlow, searchHitsFlow, activeHighlightQueryFlow) { q, hits, active ->
+                Triple(q, hits, active)
+            }
+        ) { chIdx, pIdx, tts, autoScroll, searchTriple ->
+            ReaderVolatileState(chIdx, pIdx, tts, autoScroll, searchTriple.first, searchTriple.second, searchTriple.third)
+        }
+    ) { book, chapters, annotations, settings, v ->
+        if (book != null && !initializedPosition && chapters.isNotEmpty()) {
+            initializedPosition = true
+            val safeCh = book.currentChapterIndex.coerceIn(0, chapters.lastIndex)
+            val safeP = book.currentParagraphIndex.coerceAtLeast(0)
+            currentChapterIndexFlow.value = safeCh
+            currentParagraphIndexFlow.value = safeP
+        }
+        ReaderUiState(
+            book = book,
+            chapters = chapters,
+            currentChapterIndex = v.chapterIndex,
+            currentParagraphIndex = v.paragraphIndex,
+            annotations = annotations,
+            settings = settings,
+            ttsState = v.ttsState,
+            isAutoScrolling = v.isAutoScrolling,
+            searchQuery = v.searchQuery,
+            searchHits = v.searchHits,
+            activeHighlightQuery = v.activeHighlightQuery,
+            isLoading = book == null
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = ReaderUiState()
+    )
+
+    private data class ReaderVolatileState(
+        val chapterIndex: Int,
+        val paragraphIndex: Int,
+        val ttsState: TtsState,
+        val isAutoScrolling: Boolean,
+        val searchQuery: String,
+        val searchHits: List<SearchHit>,
+        val activeHighlightQuery: String
+    )
+
+    fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
+        viewModelScope.launch {
+            preferences.updateSettings(transform)
+            val updated = uiState.value.settings
+            ttsController.configure(updated.ttsRate, updated.ttsPitch)
+        }
+    }
+
+    fun jumpTo(chapterIndex: Int, paragraphIndex: Int = 0, highlightQuery: String = "") {
+        val chapters = uiState.value.chapters
+        if (chapters.isEmpty()) return
+        val safeChapter = chapterIndex.coerceIn(0, chapters.lastIndex)
+        val maxParagraph = (chapters[safeChapter].paragraphs.size - 1).coerceAtLeast(0)
+        val safeParagraph = paragraphIndex.coerceIn(0, maxParagraph)
+
+        currentChapterIndexFlow.value = safeChapter
+        currentParagraphIndexFlow.value = safeParagraph
+        activeHighlightQueryFlow.value = highlightQuery
+        pagesTurnedCount++
+        persistProgress(safeChapter, safeParagraph)
+    }
+
+    fun onParagraphVisible(paragraphIndex: Int) {
+        if (paragraphIndex != currentParagraphIndexFlow.value) {
+            currentParagraphIndexFlow.value = paragraphIndex
+            persistProgress(currentChapterIndexFlow.value, paragraphIndex)
+        }
+    }
+
+    fun onPdfPageChanged(pageIndex: Int, totalPages: Int) {
+        if (pageIndex != currentChapterIndexFlow.value) {
+            currentChapterIndexFlow.value = pageIndex
+            pagesTurnedCount++
+        }
+        val progress = ((pageIndex + 1).toFloat() / totalPages.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        viewModelScope.launch {
+            repository.updateReadingProgress(bookId, pageIndex, 0, progress)
+        }
+    }
+
+    fun nextChapter(): Boolean {
+        val state = uiState.value
+        if (state.currentChapterIndex + 1 < state.chapters.size) {
+            jumpTo(state.currentChapterIndex + 1, 0)
+            return true
+        }
+        return false
+    }
+
+    fun previousChapter(): Boolean {
+        val state = uiState.value
+        if (state.currentChapterIndex > 0) {
+            jumpTo(state.currentChapterIndex - 1, 0)
+            return true
+        }
+        return false
+    }
+
+    fun toggleBookmarkAtCurrent() {
+        val state = uiState.value
+        val book = state.book ?: return
+        val chapter = state.currentChapter ?: return
+        viewModelScope.launch {
+            repository.toggleBookmark(
+                book = book,
+                chapter = chapter,
+                paragraphIndex = state.currentParagraphIndex,
+                alreadyBookmarked = state.isCurrentParagraphBookmarked
+            )
+        }
+    }
+
+    fun addHighlightOrNote(
+        paragraphIndex: Int,
+        excerpt: String,
+        tone: HighlightTone,
+        note: String
+    ) {
+        val state = uiState.value
+        val book = state.book ?: return
+        val chapter = state.currentChapter ?: return
+        val type = if (note.isNotBlank()) AnnotationType.NOTE else AnnotationType.HIGHLIGHT
+        viewModelScope.launch {
+            repository.addAnnotation(
+                BookAnnotation(
+                    bookId = book.id,
+                    bookTitle = book.title,
+                    chapterIndex = chapter.index,
+                    chapterTitle = chapter.title,
+                    paragraphIndex = paragraphIndex,
+                    type = type,
+                    excerpt = excerpt.take(280),
+                    note = note.trim(),
+                    tone = tone,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun deleteAnnotation(annotationId: Long) {
+        viewModelScope.launch {
+            repository.deleteAnnotation(annotationId)
+        }
+    }
+
+    fun searchInBook(query: String) {
+        searchQueryFlow.value = query
+        viewModelScope.launch {
+            searchHitsFlow.value = repository.searchInBook(bookId, query)
+        }
+    }
+
+    fun clearActiveHighlight() {
+        activeHighlightQueryFlow.value = ""
+    }
+
+    fun toggleAutoScroll() {
+        isAutoScrollingFlow.value = !isAutoScrollingFlow.value
+    }
+
+    fun stopAutoScroll() {
+        isAutoScrollingFlow.value = false
+    }
+
+    // --- TTS Controls ---
+
+    fun startTtsFrom(paragraphIndex: Int = uiState.value.currentParagraphIndex) {
+        val state = uiState.value
+        val chapter = state.currentChapter ?: return
+        val paragraphs = chapter.paragraphs
+        if (paragraphs.isEmpty()) return
+
+        val safeIdx = paragraphIndex.coerceIn(0, paragraphs.lastIndex)
+        currentParagraphIndexFlow.value = safeIdx
+        speakRecursive(state.currentChapterIndex, safeIdx)
+    }
+
+    private fun speakRecursive(chapterIndex: Int, paragraphIndex: Int) {
+        val state = uiState.value
+        val chapter = state.chapters.getOrNull(chapterIndex) ?: run {
+            ttsController.stop()
+            return
+        }
+        val paragraphs = chapter.paragraphs
+        if (paragraphIndex !in paragraphs.indices) {
+            if (chapterIndex + 1 < state.chapters.size) {
+                jumpTo(chapterIndex + 1, 0)
+                speakRecursive(chapterIndex + 1, 0)
+            } else {
+                ttsController.stop()
+            }
+            return
+        }
+
+        currentChapterIndexFlow.value = chapterIndex
+        currentParagraphIndexFlow.value = paragraphIndex
+        persistProgress(chapterIndex, paragraphIndex)
+
+        ttsController.speakParagraph(
+            text = paragraphs[paragraphIndex],
+            paragraphIndex = paragraphIndex,
+            rate = state.settings.ttsRate,
+            pitch = state.settings.ttsPitch
+        ) { finishedIdx ->
+            viewModelScope.launch {
+                if (ttsController.state.value.isSpeaking) {
+                    speakRecursive(chapterIndex, finishedIdx + 1)
+                }
+            }
+        }
+    }
+
+    fun toggleTts() {
+        if (ttsController.state.value.isSpeaking) {
+            ttsController.stop()
+        } else {
+            startTtsFrom(uiState.value.currentParagraphIndex)
+        }
+    }
+
+    fun ttsSkipParagraph(delta: Int) {
+        val current = uiState.value.currentParagraphIndex
+        val target = (current + delta).coerceAtLeast(0)
+        startTtsFrom(target)
+    }
+
+    fun setSleepTimer(minutes: Int?) {
+        sleepTimerJob?.cancel()
+        if (minutes == null || minutes <= 0) {
+            ttsController.updateSleepTimerDisplay(null)
+            return
+        }
+        ttsController.updateSleepTimerDisplay(minutes)
+        sleepTimerJob = viewModelScope.launch {
+            var remaining = minutes
+            while (remaining > 0) {
+                delay(60_000L)
+                remaining--
+                ttsController.updateSleepTimerDisplay(if (remaining > 0) remaining else null)
+            }
+            ttsController.stop()
+            isAutoScrollingFlow.value = false
+        }
+    }
+
+    private fun persistProgress(chapterIndex: Int, paragraphIndex: Int) {
+        val chapters = uiState.value.chapters
+        if (chapters.isEmpty()) return
+        val pCount = chapters.getOrNull(chapterIndex)?.paragraphs?.size?.coerceAtLeast(1) ?: 1
+        val progress = ((chapterIndex + (paragraphIndex + 1f) / pCount) / chapters.size.toFloat()).coerceIn(0f, 1f)
+        viewModelScope.launch {
+            repository.updateReadingProgress(bookId, chapterIndex, paragraphIndex, progress)
+        }
+    }
+
+    fun flushReadingSession() {
+        val book = uiState.value.book ?: return
+        val elapsedSec = ((System.currentTimeMillis() - sessionStartedAt) / 1000L).toInt()
+        if (elapsedSec >= 5) {
+            viewModelScope.launch {
+                repository.recordReadingSession(
+                    bookId = book.id,
+                    bookTitle = book.title,
+                    startedAt = sessionStartedAt,
+                    durationSeconds = elapsedSec,
+                    pagesTurned = pagesTurnedCount.coerceAtLeast(1)
+                )
+            }
+            sessionStartedAt = System.currentTimeMillis()
+            pagesTurnedCount = 0
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        sleepTimerJob?.cancel()
+        ttsController.stop()
+    }
+
+    companion object {
+        fun factory(
+            bookId: Long,
+            repository: LibraryRepository,
+            preferences: ReaderPreferencesRepository,
+            ttsController: TtsController
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return ReaderViewModel(bookId, repository, preferences, ttsController) as T
+            }
+        }
+    }
+}

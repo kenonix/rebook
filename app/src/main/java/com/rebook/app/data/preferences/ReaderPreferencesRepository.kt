@@ -1,0 +1,126 @@
+package com.rebook.app.data.preferences
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.rebook.app.domain.model.AppThemeMode
+import com.rebook.app.domain.model.ReaderFontFamily
+import com.rebook.app.domain.model.ReaderSettings
+import com.rebook.app.domain.model.ReaderTheme
+import com.rebook.app.domain.model.ReadingMode
+import com.rebook.app.domain.model.TextAlignMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "rebook_prefs")
+
+class ReaderPreferencesRepository(private val context: Context) {
+
+    private object Keys {
+        val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
+        val READER_THEME = stringPreferencesKey("reader_theme")
+        val FONT_FAMILY = stringPreferencesKey("font_family")
+        val FONT_SIZE_SP = floatPreferencesKey("font_size_sp")
+        val LINE_HEIGHT_MULTIPLIER = floatPreferencesKey("line_height_multiplier")
+        val PARAGRAPH_SPACING_DP = floatPreferencesKey("paragraph_spacing_dp")
+        val HORIZONTAL_MARGIN_DP = floatPreferencesKey("horizontal_margin_dp")
+        val READING_MODE = stringPreferencesKey("reading_mode")
+        val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
+        val BRIGHTNESS = floatPreferencesKey("brightness")
+        val WARMTH_ALPHA = floatPreferencesKey("warmth_alpha")
+        val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        val VOLUME_KEY_NAV = booleanPreferencesKey("volume_key_nav")
+        val BIONIC_READING = booleanPreferencesKey("bionic_reading")
+        val FOCUS_MODE = booleanPreferencesKey("focus_mode")
+        val AUTO_SCROLL_SPEED = floatPreferencesKey("auto_scroll_speed")
+        val TTS_RATE = floatPreferencesKey("tts_rate")
+        val TTS_PITCH = floatPreferencesKey("tts_pitch")
+        val DAILY_GOAL_MINUTES = intPreferencesKey("daily_goal_minutes")
+    }
+
+    val settingsFlow: Flow<ReaderSettings> = context.dataStore.data.map { prefs ->
+        ReaderSettings(
+            appThemeMode = prefs[Keys.APP_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
+                ?: AppThemeMode.SYSTEM,
+            readerTheme = prefs[Keys.READER_THEME]?.let { runCatching { ReaderTheme.valueOf(it) }.getOrNull() }
+                ?: ReaderTheme.PAPER,
+            fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
+                ?: ReaderFontFamily.SERIF,
+            fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 17f,
+            lineHeightMultiplier = prefs[Keys.LINE_HEIGHT_MULTIPLIER] ?: 1.65f,
+            paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
+            horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
+            readingMode = prefs[Keys.READING_MODE]?.let { runCatching { ReadingMode.valueOf(it) }.getOrNull() }
+                ?: ReadingMode.SCROLL,
+            textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
+                ?: TextAlignMode.LEFT,
+            brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
+            warmthAlpha = prefs[Keys.WARMTH_ALPHA] ?: 0f,
+            keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
+            volumeKeyNavigation = prefs[Keys.VOLUME_KEY_NAV] ?: true,
+            bionicReading = prefs[Keys.BIONIC_READING] ?: false,
+            focusMode = prefs[Keys.FOCUS_MODE] ?: false,
+            autoScrollSpeed = prefs[Keys.AUTO_SCROLL_SPEED] ?: 1.0f,
+            ttsRate = prefs[Keys.TTS_RATE] ?: 1.0f,
+            ttsPitch = prefs[Keys.TTS_PITCH] ?: 1.0f,
+            dailyGoalMinutes = prefs[Keys.DAILY_GOAL_MINUTES] ?: 30
+        )
+    }
+
+    suspend fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
+        context.dataStore.edit { prefs ->
+            val current = ReaderSettings(
+                appThemeMode = prefs[Keys.APP_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
+                    ?: AppThemeMode.SYSTEM,
+                readerTheme = prefs[Keys.READER_THEME]?.let { runCatching { ReaderTheme.valueOf(it) }.getOrNull() }
+                    ?: ReaderTheme.PAPER,
+                fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
+                    ?: ReaderFontFamily.SERIF,
+                fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 17f,
+                lineHeightMultiplier = prefs[Keys.LINE_HEIGHT_MULTIPLIER] ?: 1.65f,
+                paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
+                horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
+                readingMode = prefs[Keys.READING_MODE]?.let { runCatching { ReadingMode.valueOf(it) }.getOrNull() }
+                    ?: ReadingMode.SCROLL,
+                textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
+                    ?: TextAlignMode.LEFT,
+                brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
+                warmthAlpha = prefs[Keys.WARMTH_ALPHA] ?: 0f,
+                keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
+                volumeKeyNavigation = prefs[Keys.VOLUME_KEY_NAV] ?: true,
+                bionicReading = prefs[Keys.BIONIC_READING] ?: false,
+                focusMode = prefs[Keys.FOCUS_MODE] ?: false,
+                autoScrollSpeed = prefs[Keys.AUTO_SCROLL_SPEED] ?: 1.0f,
+                ttsRate = prefs[Keys.TTS_RATE] ?: 1.0f,
+                ttsPitch = prefs[Keys.TTS_PITCH] ?: 1.0f,
+                dailyGoalMinutes = prefs[Keys.DAILY_GOAL_MINUTES] ?: 30
+            )
+            val updated = transform(current)
+            prefs[Keys.APP_THEME_MODE] = updated.appThemeMode.name
+            prefs[Keys.READER_THEME] = updated.readerTheme.name
+            prefs[Keys.FONT_FAMILY] = updated.fontFamily.name
+            prefs[Keys.FONT_SIZE_SP] = updated.fontSizeSp
+            prefs[Keys.LINE_HEIGHT_MULTIPLIER] = updated.lineHeightMultiplier
+            prefs[Keys.PARAGRAPH_SPACING_DP] = updated.paragraphSpacingDp
+            prefs[Keys.HORIZONTAL_MARGIN_DP] = updated.horizontalMarginDp
+            prefs[Keys.READING_MODE] = updated.readingMode.name
+            prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
+            prefs[Keys.BRIGHTNESS] = updated.brightness
+            prefs[Keys.WARMTH_ALPHA] = updated.warmthAlpha
+            prefs[Keys.KEEP_SCREEN_ON] = updated.keepScreenOn
+            prefs[Keys.VOLUME_KEY_NAV] = updated.volumeKeyNavigation
+            prefs[Keys.BIONIC_READING] = updated.bionicReading
+            prefs[Keys.FOCUS_MODE] = updated.focusMode
+            prefs[Keys.AUTO_SCROLL_SPEED] = updated.autoScrollSpeed
+            prefs[Keys.TTS_RATE] = updated.ttsRate
+            prefs[Keys.TTS_PITCH] = updated.ttsPitch
+            prefs[Keys.DAILY_GOAL_MINUTES] = updated.dailyGoalMinutes
+        }
+    }
+}

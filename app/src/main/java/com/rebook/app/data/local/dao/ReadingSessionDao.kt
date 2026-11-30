@@ -1,0 +1,17 @@
+package com.rebook.app.data.local.dao
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import com.rebook.app.data.local.entity.ReadingSessionEntity
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface ReadingSessionDao {
+    @Query("SELECT * FROM reading_sessions ORDER BY startedAt DESC")
+    fun observeAllSessions(): Flow<List<ReadingSessionEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSession(session: ReadingSessionEntity): Long
+}
