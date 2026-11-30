@@ -6,6 +6,7 @@ import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
 import java.io.InputStream
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipInputStream
 
@@ -82,23 +83,67 @@ object EpubParser {
         fileName: String,
         fileSizeBytes: Long
     ): ParsedBook {
-        val entries = mutableMapOf<String, ByteArray>()
+        val textEntries = mutableMapOf<String, ByteArray>()
+        val imageEntries = mutableMapOf<String, ByteArray>()
+
+        // Memory-safe streaming: only load text/xml/html entries and small candidate covers (skip fonts/media/huge assets)
         ZipInputStream(inputStream).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
+                val name = entry.name
                 if (!entry.isDirectory) {
-                    entries[entry.name] = zis.readBytes()
+                    val lower = name.lowercase()
+                    when {
+                        isTextOrXmlEntry(lower) -> {
+                            if (entry.size <= 6_000_000L) {
+                                textEntries[name] = zis.readBytes()
+                            }
+                        }
+                        isImageEntry(lower) && imageEntries.size < 16 -> {
+                            if (entry.size <= 4_000_000L) {
+                                imageEntries[name] = zis.readBytes()
+                            }
+                        }
+                    }
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
 
-        val containerXml = entries["META-INF/container.xml"]
-        val opfPath = containerXml?.let { parseRootFilePath(it) }
-            ?: entries.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+        val lowerLookup = textEntries.keys.associateBy { it.lowercase().trimStart('/') }
 
-        val opfBytes = opfPath?.let { entries[it] }
+        fun findEntryBytes(baseDir: String, rawHref: String): ByteArray? {
+            val clean = rawHref.substringBefore('#').substringBefore('?')
+            val decoded = runCatching { URLDecoder.decode(clean, "UTF-8") }.getOrDefault(clean)
+            val candidates = listOf(
+                resolveZipPath(baseDir, clean),
+                resolveZipPath(baseDir, decoded),
+                clean.trimStart('/'),
+                decoded.trimStart('/')
+            )
+            for (c in candidates) {
+                textEntries[c]?.let { return it }
+                lowerLookup[c.lowercase().trimStart('/')]?.let { key ->
+                    textEntries[key]?.let { return it }
+                }
+            }
+            val fileNameOnly = decoded.substringAfterLast('/').lowercase()
+            if (fileNameOnly.isNotBlank()) {
+                val matchedKey = textEntries.keys.firstOrNull {
+                    it.substringAfterLast('/').equals(fileNameOnly, ignoreCase = true)
+                }
+                if (matchedKey != null) return textEntries[matchedKey]
+            }
+            return null
+        }
+
+        val containerXml = textEntries["META-INF/container.xml"]
+            ?: lowerLookup["meta-inf/container.xml"]?.let { textEntries[it] }
+        val opfPath = containerXml?.let { parseRootFilePath(it) }
+            ?: textEntries.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+
+        val opfBytes = opfPath?.let { findEntryBytes("", it) }
         val opfBaseDir = opfPath?.substringBeforeLast('/', "")?.let {
             if (it.isEmpty()) "" else "$it/"
         }.orEmpty()
@@ -116,36 +161,46 @@ object EpubParser {
             spineIds.addAll(opfMeta.spineIds)
         }
 
-        val coverBytes = findCoverBytes(opfMeta, opfBaseDir, entries)
+        val coverBytes = findCoverBytes(opfMeta, opfBaseDir, imageEntries)
         val coverPath = coverBytes?.let { CoverExtractor.saveCoverBytes(context, cacheKey, it) }
 
         val chapters = mutableListOf<ParsedChapter>()
-        val orderedHrefs = if (spineIds.isNotEmpty()) {
-            spineIds.mapNotNull { manifest[it] }
-        } else {
-            entries.keys
-                .filter { it.endsWith(".xhtml", true) || it.endsWith(".html", true) || it.endsWith(".htm", true) }
-                .sorted()
+        val spineHrefs = spineIds.mapNotNull { manifest[it] }
+
+        fun appendHtmlChapters(hrefs: List<String>, useBaseDir: Boolean) {
+            hrefs.forEach { href ->
+                val bytes = if (useBaseDir) findEntryBytes(opfBaseDir, href) else textEntries[href]
+                if (bytes == null) return@forEach
+                val html = bytes.toString(StandardCharsets.UTF_8)
+                val extractedTitle = extractHtmlTitle(html)
+                val cleanedText = stripHtmlToParagraphs(html)
+                if (cleanedText.isNotBlank()) {
+                    val chapterIdx = chapters.size
+                    chapters.add(
+                        ParsedChapter(
+                            index = chapterIdx,
+                            title = extractedTitle?.ifBlank { null } ?: "Chapter ${chapterIdx + 1}",
+                            content = cleanedText,
+                            wordCount = BookImportDispatcher.countWords(cleanedText)
+                        )
+                    )
+                }
+            }
         }
 
-        orderedHrefs.forEach { href ->
-            val cleanHref = href.substringBefore('#')
-            val resolvedPath = resolveZipPath(opfBaseDir, cleanHref)
-            val bytes = entries[resolvedPath] ?: entries[cleanHref] ?: return@forEach
-            val html = bytes.toString(StandardCharsets.UTF_8)
-            val extractedTitle = extractHtmlTitle(html)
-            val cleanedText = stripHtmlToParagraphs(html)
-            if (cleanedText.isNotBlank()) {
-                val chapterIdx = chapters.size
-                chapters.add(
-                    ParsedChapter(
-                        index = chapterIdx,
-                        title = extractedTitle?.ifBlank { null } ?: "Chapter ${chapterIdx + 1}",
-                        content = cleanedText,
-                        wordCount = BookImportDispatcher.countWords(cleanedText)
-                    )
-                )
-            }
+        if (spineHrefs.isNotEmpty()) {
+            appendHtmlChapters(spineHrefs, useBaseDir = true)
+        }
+
+        // Fallback: if spine hrefs didn't match or yielded no text, scan all HTML/XHTML files in archive
+        if (chapters.isEmpty()) {
+            val htmlKeys = textEntries.keys
+                .filter {
+                    val l = it.lowercase()
+                    l.endsWith(".xhtml") || l.endsWith(".html") || l.endsWith(".htm")
+                }
+                .sorted()
+            appendHtmlChapters(htmlKeys, useBaseDir = false)
         }
 
         if (chapters.isEmpty()) {
@@ -153,8 +208,8 @@ object EpubParser {
                 ParsedChapter(
                     index = 0,
                     title = title,
-                    content = "No readable text content was found in this EPUB archive.",
-                    wordCount = 10
+                    content = "이 EPUB 파일에서 읽을 수 있는 텍스트 본문을 찾지 못했습니다. (이미지 전용 또는 DRM 보호 EPUB일 수 있습니다.)",
+                    wordCount = 16
                 )
             )
         }
@@ -167,6 +222,16 @@ object EpubParser {
             chapters = chapters,
             coverPath = coverPath
         )
+    }
+
+    private fun isTextOrXmlEntry(lowerName: String): Boolean {
+        return lowerName.endsWith(".xml") ||
+            lowerName.endsWith(".opf") ||
+            lowerName.endsWith(".ncx") ||
+            lowerName.endsWith(".xhtml") ||
+            lowerName.endsWith(".html") ||
+            lowerName.endsWith(".htm") ||
+            lowerName.endsWith(".txt")
     }
 
     private data class OpfData(
@@ -294,16 +359,18 @@ object EpubParser {
     }
 
     private fun stripHtmlToParagraphs(html: String): String {
-        val body = Regex("<body[^>]*>(.*)</body>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(html)?.groupValues?.getOrNull(1) ?: html
+        val body = Regex("<body[^>]*>(.*?)</body>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html)?.groupValues?.getOrNull(1)
+            ?: html.replace(Regex("<head[^>]*>.*?</head>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
 
-        val withoutScripts = body
+        val withoutNoise = body
             .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
             .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+            .replace(Regex("<svg[^>]*>.*?</svg>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
 
-        val withBreaks = withoutScripts
+        val withBreaks = withoutNoise
             .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-            .replace(Regex("</(p|div|h[1-6]|li|blockquote|section|article)>", RegexOption.IGNORE_CASE), "\n\n")
+            .replace(Regex("</(p|div|h[1-6]|li|tr|blockquote|section|article)>", RegexOption.IGNORE_CASE), "\n\n")
             .replace(Regex("<[^>]+>"), "")
 
         val decoded = decodeHtmlEntities(withBreaks)
@@ -329,6 +396,9 @@ object EpubParser {
             .replace("&mdash;", "—")
             .replace("&ndash;", "–")
             .replace("&hellip;", "…")
+            .replace(Regex("&#x([0-9a-fA-F]+);")) { match ->
+                match.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: match.value
+            }
             .replace(Regex("&#(\\d+);")) { match ->
                 match.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: match.value
             }

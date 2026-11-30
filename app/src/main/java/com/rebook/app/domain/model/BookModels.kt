@@ -94,10 +94,20 @@ data class Chapter(
     val wordCount: Int
 ) {
     val paragraphs: List<String> by lazy {
-        content
+        val primary = content
+            .replace("\r\n", "\n")
             .split(Regex("\\n\\s*\\n"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        if (primary.size <= 1 && content.contains('\n')) {
+            content
+                .replace("\r\n", "\n")
+                .split('\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        } else {
+            primary
+        }
     }
 }
 

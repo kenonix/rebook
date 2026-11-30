@@ -39,7 +39,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
@@ -228,17 +230,17 @@ fun ReaderScreen(
         }
     }
 
-    // Scroll to active TTS paragraph or jumped paragraph
+    // Scroll to active TTS paragraph or jumped chapter
     LaunchedEffect(state.currentChapterIndex, state.ttsState.currentParagraphIndex) {
-        val target = if (state.ttsState.isSpeaking && state.ttsState.currentParagraphIndex >= 0) {
-            state.ttsState.currentParagraphIndex + 1
-        } else {
-            state.currentParagraphIndex + 1
-        }
         if (state.settings.readingMode == ReadingMode.SCROLL) {
+            val target = if (state.ttsState.isSpeaking && state.ttsState.currentParagraphIndex >= 0) {
+                state.ttsState.currentParagraphIndex + 1
+            } else {
+                state.currentParagraphIndex + 1
+            }
             listState.animateScrollToItem(target.coerceAtLeast(0))
-        } else {
-            pagedParagraphStart = state.currentParagraphIndex
+        } else if (state.ttsState.isSpeaking && state.ttsState.currentParagraphIndex >= 0) {
+            pagedParagraphStart = state.ttsState.currentParagraphIndex
         }
     }
 
@@ -257,11 +259,48 @@ fun ReaderScreen(
             .fillMaxSize()
             .background(surfaceColors.background)
     ) {
-        if (state.isLoading || state.currentChapter == null) {
-            CircularProgressIndicator(
+        if (state.errorMessage != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = state.errorMessage!!,
+                    color = surfaceColors.ink,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ChapterNavButton(
+                        label = "뒤로",
+                        ink = surfaceColors.ink,
+                        border = surfaceColors.chromeBorder,
+                        onClick = onBack
+                    )
+                    ChapterNavButton(
+                        label = "다시 시도",
+                        ink = surfaceColors.ink,
+                        border = surfaceColors.chromeBorder,
+                        onClick = viewModel::retryHydration
+                    )
+                }
+            }
+        } else if (state.isLoading || state.currentChapter == null) {
+            Column(
                 modifier = Modifier.align(Alignment.Center),
-                color = surfaceColors.ink
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(color = surfaceColors.ink)
+                Text(
+                    text = "책 본문을 불러오는 중…",
+                    color = surfaceColors.mutedInk,
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
         } else {
             val chapter = state.currentChapter!!
             val paragraphs = chapter.paragraphs
@@ -406,6 +445,11 @@ fun ReaderScreen(
                     }
                 }
 
+                val pagedScrollState = rememberScrollState()
+                LaunchedEffect(safeStart, state.currentChapterIndex) {
+                    pagedScrollState.scrollTo(0)
+                }
+
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
@@ -420,6 +464,7 @@ fun ReaderScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
+                            .verticalScroll(pagedScrollState)
                             .padding(
                                 start = state.settings.horizontalMarginDp.dp,
                                 end = state.settings.horizontalMarginDp.dp,

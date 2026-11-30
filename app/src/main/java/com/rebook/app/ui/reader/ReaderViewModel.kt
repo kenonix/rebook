@@ -35,7 +35,8 @@ data class ReaderUiState(
     val searchQuery: String = "",
     val searchHits: List<SearchHit> = emptyList(),
     val activeHighlightQuery: String = "",
-    val isLoading: Boolean = true
+    val isLoading: Boolean = true,
+    val errorMessage: String? = null
 ) {
     val currentChapter: Chapter? get() = chapters.getOrNull(currentChapterIndex)
 
@@ -69,6 +70,7 @@ class ReaderViewModel(
     private val searchQueryFlow = MutableStateFlow("")
     private val searchHitsFlow = MutableStateFlow<List<SearchHit>>(emptyList())
     private val activeHighlightQueryFlow = MutableStateFlow("")
+    private val errorMessageFlow = MutableStateFlow<String?>(null)
 
     private var initializedPosition = false
     private var sessionStartedAt = System.currentTimeMillis()
@@ -76,8 +78,16 @@ class ReaderViewModel(
     private var sleepTimerJob: Job? = null
 
     init {
+        retryHydration()
+    }
+
+    fun retryHydration() {
         viewModelScope.launch {
+            errorMessageFlow.value = null
             repository.ensureBookContentHydrated(bookId)
+                .onFailure { err ->
+                    errorMessageFlow.value = "책을 여는 중 오류가 발생했습니다: ${err.message ?: "파일을 읽을 수 없습니다."}"
+                }
         }
     }
 
@@ -91,11 +101,11 @@ class ReaderViewModel(
             currentParagraphIndexFlow,
             ttsController.state,
             isAutoScrollingFlow,
-            combine(searchQueryFlow, searchHitsFlow, activeHighlightQueryFlow) { q, hits, active ->
-                Triple(q, hits, active)
+            combine(searchQueryFlow, searchHitsFlow, activeHighlightQueryFlow, errorMessageFlow) { q, hits, active, err ->
+                SearchAndError(q, hits, active, err)
             }
-        ) { chIdx, pIdx, tts, autoScroll, searchTriple ->
-            ReaderVolatileState(chIdx, pIdx, tts, autoScroll, searchTriple.first, searchTriple.second, searchTriple.third)
+        ) { chIdx, pIdx, tts, autoScroll, se ->
+            ReaderVolatileState(chIdx, pIdx, tts, autoScroll, se.query, se.hits, se.active, se.error)
         }
     ) { book, chapters, annotations, settings, v ->
         if (book != null && !initializedPosition && chapters.isNotEmpty()) {
@@ -117,12 +127,20 @@ class ReaderViewModel(
             searchQuery = v.searchQuery,
             searchHits = v.searchHits,
             activeHighlightQuery = v.activeHighlightQuery,
-            isLoading = book == null
+            isLoading = book == null,
+            errorMessage = v.errorMessage
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = ReaderUiState()
+    )
+
+    private data class SearchAndError(
+        val query: String,
+        val hits: List<SearchHit>,
+        val active: String,
+        val error: String?
     )
 
     private data class ReaderVolatileState(
@@ -132,7 +150,8 @@ class ReaderViewModel(
         val isAutoScrolling: Boolean,
         val searchQuery: String,
         val searchHits: List<SearchHit>,
-        val activeHighlightQuery: String
+        val activeHighlightQuery: String,
+        val errorMessage: String?
     )
 
     fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
