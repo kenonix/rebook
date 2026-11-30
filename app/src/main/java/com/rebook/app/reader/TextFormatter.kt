@@ -7,7 +7,48 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 
+data class PagedChunk(
+    val originalParagraphIndex: Int,
+    val text: String
+)
+
 object TextFormatter {
+
+    /**
+     * Splits a chapter's paragraphs into horizontal-page slices.
+     * When [splitLongParagraphs] is true, long paragraphs (>320 chars) are split at sentence boundaries
+     * so each horizontal page fits comfortably without clipping.
+     */
+    fun buildPagedChunks(
+        paragraphs: List<String>,
+        splitLongParagraphs: Boolean,
+        maxChunkChars: Int = 320
+    ): List<PagedChunk> {
+        if (!splitLongParagraphs) {
+            return paragraphs.mapIndexed { idx, p -> PagedChunk(idx, p) }
+        }
+        val chunks = mutableListOf<PagedChunk>()
+        paragraphs.forEachIndexed { idx, paragraph ->
+            if (paragraph.length <= maxChunkChars) {
+                chunks.add(PagedChunk(idx, paragraph))
+            } else {
+                val sentences = paragraph.split(Regex("(?<=[.!?。！？])\\s+"))
+                val buf = StringBuilder()
+                for (sentence in sentences) {
+                    if (buf.isNotEmpty() && buf.length + sentence.length > maxChunkChars) {
+                        chunks.add(PagedChunk(idx, buf.toString().trim()))
+                        buf.clear()
+                    }
+                    if (buf.isNotEmpty()) buf.append(' ')
+                    buf.append(sentence)
+                }
+                if (buf.isNotEmpty()) {
+                    chunks.add(PagedChunk(idx, buf.toString().trim()))
+                }
+            }
+        }
+        return chunks
+    }
 
     /**
      * Builds styled text with optional Bionic Reading prefix bolding

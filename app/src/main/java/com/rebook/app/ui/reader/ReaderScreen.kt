@@ -18,10 +18,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -69,7 +71,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -108,6 +114,7 @@ fun ReaderScreen(
             surfaceColors = surfaceColors,
             warmthAlpha = state.settings.warmthAlpha,
             volumeKeyNavigation = state.settings.volumeKeyNavigation,
+            pdfTwoPageInLandscape = state.settings.pdfTwoPageInLandscape,
             onPageChanged = viewModel::onPdfPageChanged,
             onBack = {
                 viewModel.flushReadingSession()
@@ -156,23 +163,32 @@ fun ReaderScreen(
     }
 
     // Volume key page turning
-    DisposableEffect(state.settings.volumeKeyNavigation, state.settings.readingMode, state.currentChapterIndex) {
+    DisposableEffect(
+        state.settings.volumeKeyNavigation,
+        state.settings.readingMode,
+        state.settings.pagedParagraphsPerPage,
+        state.settings.splitLongParagraphsInPaged,
+        state.currentChapterIndex
+    ) {
         if (state.settings.volumeKeyNavigation) {
             registerVolumeKeyHandler { isVolumeDown ->
                 if (state.settings.readingMode == ReadingMode.PAGED) {
-                    val paragraphs = state.currentChapter?.paragraphs.orEmpty()
-                    val step = 3
+                    val chunks = TextFormatter.buildPagedChunks(
+                        paragraphs = state.currentChapter?.paragraphs.orEmpty(),
+                        splitLongParagraphs = state.settings.splitLongParagraphsInPaged
+                    )
+                    val step = state.settings.pagedParagraphsPerPage.coerceIn(1, 8)
                     if (isVolumeDown) {
-                        if (pagedParagraphStart + step < paragraphs.size) {
+                        if (pagedParagraphStart + step < chunks.size) {
                             pagedParagraphStart += step
-                            viewModel.onParagraphVisible(pagedParagraphStart)
+                            chunks.getOrNull(pagedParagraphStart)?.let { viewModel.onParagraphVisible(it.originalParagraphIndex) }
                         } else {
                             viewModel.nextChapter()
                         }
                     } else {
                         if (pagedParagraphStart - step >= 0) {
                             pagedParagraphStart -= step
-                            viewModel.onParagraphVisible(pagedParagraphStart)
+                            chunks.getOrNull(pagedParagraphStart)?.let { viewModel.onParagraphVisible(it.originalParagraphIndex) }
                         } else {
                             viewModel.previousChapter()
                         }
@@ -346,42 +362,61 @@ fun ReaderScreen(
                         }
                     }
 
-                    // Chapter footer navigation
+                    // End of chapter spacer
                     item(key = "chapter_footer") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 24.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            if (state.currentChapterIndex > 0) {
-                                ChapterNavButton(
-                                    label = "Previous",
-                                    ink = surfaceColors.ink,
-                                    border = surfaceColors.chromeBorder,
-                                    onClick = { viewModel.previousChapter() }
-                                )
-                            } else {
-                                Spacer(modifier = Modifier.width(1.dp))
-                            }
-                            if (state.currentChapterIndex + 1 < state.chapters.size) {
-                                ChapterNavButton(
-                                    label = "Next Chapter →",
-                                    ink = surfaceColors.ink,
-                                    border = surfaceColors.chromeBorder,
-                                    onClick = { viewModel.nextChapter() }
-                                )
-                            }
-                        }
+                        Spacer(modifier = Modifier.height(24.dp))
                     }
                 }
             } else {
-                // Paged Mode: clean 3-paragraph page slices with tap-zone navigation
-                val pageSize = 3
-                val safeStart = pagedParagraphStart.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
-                val slice = paragraphs.subList(safeStart, (safeStart + pageSize).coerceAtMost(paragraphs.size))
+                // Paged Mode: configurable paragraph splitting + screen-zone touch turning (no buttons)
+                val pagedChunks = remember(paragraphs, state.settings.splitLongParagraphsInPaged) {
+                    TextFormatter.buildPagedChunks(
+                        paragraphs = paragraphs,
+                        splitLongParagraphs = state.settings.splitLongParagraphsInPaged
+                    )
+                }
+                val pageSize = state.settings.pagedParagraphsPerPage.coerceIn(1, 8)
+                val safeStart = pagedParagraphStart.coerceIn(0, (pagedChunks.size - 1).coerceAtLeast(0))
+                val slice = pagedChunks.subList(safeStart, (safeStart + pageSize).coerceAtMost(pagedChunks.size))
 
-                Box(modifier = Modifier.fillMaxSize()) {
+                fun handleZoneTap(tapRootX: Float, screenWidthPx: Float) {
+                    val ratio = if (screenWidthPx > 0f) tapRootX / screenWidthPx else 0.5f
+                    when {
+                        ratio < 0.28f -> {
+                            if (safeStart - pageSize >= 0) {
+                                pagedParagraphStart = safeStart - pageSize
+                                pagedChunks.getOrNull(pagedParagraphStart)?.let {
+                                    viewModel.onParagraphVisible(it.originalParagraphIndex)
+                                }
+                            } else {
+                                viewModel.previousChapter()
+                            }
+                        }
+                        ratio > 0.72f -> {
+                            if (safeStart + pageSize < pagedChunks.size) {
+                                pagedParagraphStart = safeStart + pageSize
+                                pagedChunks.getOrNull(pagedParagraphStart)?.let {
+                                    viewModel.onParagraphVisible(it.originalParagraphIndex)
+                                }
+                            } else {
+                                viewModel.nextChapter()
+                            }
+                        }
+                        else -> showHud = !showHud
+                    }
+                }
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(safeStart, pageSize, pagedChunks.size) {
+                            val totalW = size.width.toFloat()
+                            detectTapGestures(
+                                onTap = { offset -> handleZoneTap(offset.x, totalW) }
+                            )
+                        }
+                ) {
+                    val screenWidthPx = with(LocalDensity.current) { maxWidth.toPx() }
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -402,15 +437,23 @@ fun ReaderScreen(
                                 fontSize = (state.settings.fontSizeSp + 4f).sp
                             )
                         }
-                        slice.forEachIndexed { localIdx, paragraph ->
-                            val actualIdx = safeStart + localIdx
-                            val formatted = remember(paragraph, state.settings.bionicReading, state.activeHighlightQuery) {
+                        slice.forEach { chunk ->
+                            val highlight = chapterAnnotations.firstOrNull {
+                                it.paragraphIndex == chunk.originalParagraphIndex && it.type != AnnotationType.BOOKMARK
+                            }
+                            val bgColor = if (highlight != null) {
+                                Color(if (surfaceColors.isDark) highlight.tone.hexDark else highlight.tone.hexLight)
+                            } else {
+                                Color.Transparent
+                            }
+                            val formatted = remember(chunk.text, state.settings.bionicReading, state.activeHighlightQuery) {
                                 TextFormatter.formatParagraph(
-                                    text = paragraph,
+                                    text = chunk.text,
                                     bionicReading = state.settings.bionicReading,
                                     highlightQuery = state.activeHighlightQuery
                                 )
                             }
+                            var itemRootX by remember { mutableStateOf(0f) }
                             Text(
                                 text = formatted,
                                 color = surfaceColors.ink,
@@ -418,57 +461,27 @@ fun ReaderScreen(
                                 fontSize = state.settings.fontSizeSp.sp,
                                 lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
                                 textAlign = textAlign,
-                                modifier = Modifier.combinedClickable(
-                                    onClick = { showHud = !showHud },
-                                    onLongClick = { selectedParagraphForAction = actualIdx to paragraph }
-                                )
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(bgColor)
+                                    .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
+                                    .pointerInput(chunk, safeStart, pageSize, screenWidthPx) {
+                                        detectTapGestures(
+                                            onTap = { localOffset ->
+                                                handleZoneTap(itemRootX + localOffset.x, screenWidthPx)
+                                            },
+                                            onLongPress = {
+                                                selectedParagraphForAction = chunk.originalParagraphIndex to chunk.text
+                                            }
+                                        )
+                                    }
+                                    .padding(
+                                        horizontal = if (bgColor != Color.Transparent) 6.dp else 0.dp,
+                                        vertical = if (bgColor != Color.Transparent) 4.dp else 0.dp
+                                    )
                             )
                         }
-                    }
-
-                    // Tap zones (left 22% prev, center toggle HUD, right 22% next)
-                    Row(modifier = Modifier.fillMaxSize()) {
-                        Box(
-                            modifier = Modifier
-                                .weight(0.22f)
-                                .fillMaxSize()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {
-                                    if (safeStart - pageSize >= 0) {
-                                        pagedParagraphStart = safeStart - pageSize
-                                        viewModel.onParagraphVisible(pagedParagraphStart)
-                                    } else {
-                                        viewModel.previousChapter()
-                                    }
-                                }
-                        )
-                        Box(
-                            modifier = Modifier
-                                .weight(0.56f)
-                                .fillMaxSize()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) { showHud = !showHud }
-                        )
-                        Box(
-                            modifier = Modifier
-                                .weight(0.22f)
-                                .fillMaxSize()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {
-                                    if (safeStart + pageSize < paragraphs.size) {
-                                        pagedParagraphStart = safeStart + pageSize
-                                        viewModel.onParagraphVisible(pagedParagraphStart)
-                                    } else {
-                                        viewModel.nextChapter()
-                                    }
-                                }
-                        )
                     }
                 }
             }
@@ -617,32 +630,13 @@ fun ReaderScreen(
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         if (state.chapters.size > 1) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                IconButton(
-                                    onClick = { viewModel.previousChapter() },
-                                    enabled = state.currentChapterIndex > 0,
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.Outlined.ChevronLeft, contentDescription = "Prev", tint = surfaceColors.ink)
-                                }
-                                Slider(
-                                    value = state.currentChapterIndex.toFloat(),
-                                    onValueChange = { viewModel.jumpTo(it.toInt(), 0) },
-                                    valueRange = 0f..(state.chapters.lastIndex.coerceAtLeast(1)).toFloat(),
-                                    steps = (state.chapters.size - 2).coerceAtLeast(0),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = { viewModel.nextChapter() },
-                                    enabled = state.currentChapterIndex < state.chapters.lastIndex,
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.Outlined.ChevronRight, contentDescription = "Next", tint = surfaceColors.ink)
-                                }
-                            }
+                            Slider(
+                                value = state.currentChapterIndex.toFloat(),
+                                onValueChange = { viewModel.jumpTo(it.toInt(), 0) },
+                                valueRange = 0f..(state.chapters.lastIndex.coerceAtLeast(1)).toFloat(),
+                                steps = (state.chapters.size - 2).coerceAtLeast(0),
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         } else {
                             RebookProgressBar(
                                 progress = state.overallProgress,

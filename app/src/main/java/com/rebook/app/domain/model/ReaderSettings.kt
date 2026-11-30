@@ -38,7 +38,10 @@ data class ReaderSettings(
     val lineHeightMultiplier: Float = 1.65f,
     val paragraphSpacingDp: Float = 14f,
     val horizontalMarginDp: Float = 22f,
-    val readingMode: ReadingMode = ReadingMode.SCROLL,
+    val readingMode: ReadingMode = ReadingMode.PAGED,
+    val pagedParagraphsPerPage: Int = 3,
+    val splitLongParagraphsInPaged: Boolean = true,
+    val pdfTwoPageInLandscape: Boolean = true,
     val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
     val brightness: Float = -1f, // -1f = system default
     val warmthAlpha: Float = 0f, // 0f..0.35f warm amber filter

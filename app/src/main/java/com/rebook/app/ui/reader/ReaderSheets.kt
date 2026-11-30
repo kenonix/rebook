@@ -205,6 +205,36 @@ fun TypographySettingsSheet(
                 }
             }
 
+            // Paged Reading (가로 페이지 문단 분할 설정)
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SliderRow(
+                        label = "가로 페이지당 문단 수",
+                        valueText = "${settings.pagedParagraphsPerPage}개",
+                        value = settings.pagedParagraphsPerPage.toFloat(),
+                        range = 1f..8f,
+                        onValueChange = { v ->
+                            onUpdateSettings { it.copy(pagedParagraphsPerPage = v.roundToInt().coerceIn(1, 8)) }
+                        }
+                    )
+                    RebookDivider()
+                    ToggleRow(
+                        label = "긴 문단 자동 분할 (가로 페이지)",
+                        checked = settings.splitLongParagraphsInPaged,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(splitLongParagraphsInPaged = v) } }
+                    )
+                    RebookDivider()
+                    ToggleRow(
+                        label = "PDF 가로 2페이지 양면 보기",
+                        checked = settings.pdfTwoPageInLandscape,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfTwoPageInLandscape = v) } }
+                    )
+                }
+            }
+
             // Quick Auto-Scroll toggle card
             RebookCard {
                 Row(

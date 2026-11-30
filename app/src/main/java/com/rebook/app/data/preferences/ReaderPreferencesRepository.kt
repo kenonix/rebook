@@ -31,6 +31,9 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PARAGRAPH_SPACING_DP = floatPreferencesKey("paragraph_spacing_dp")
         val HORIZONTAL_MARGIN_DP = floatPreferencesKey("horizontal_margin_dp")
         val READING_MODE = stringPreferencesKey("reading_mode")
+        val PAGED_PARAGRAPHS_PER_PAGE = intPreferencesKey("paged_paragraphs_per_page")
+        val SPLIT_LONG_PARAGRAPHS = booleanPreferencesKey("split_long_paragraphs_in_paged")
+        val PDF_TWO_PAGE_LANDSCAPE = booleanPreferencesKey("pdf_two_page_landscape")
         val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
         val BRIGHTNESS = floatPreferencesKey("brightness")
         val WARMTH_ALPHA = floatPreferencesKey("warmth_alpha")
@@ -57,7 +60,10 @@ class ReaderPreferencesRepository(private val context: Context) {
             paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
             horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
             readingMode = prefs[Keys.READING_MODE]?.let { runCatching { ReadingMode.valueOf(it) }.getOrNull() }
-                ?: ReadingMode.SCROLL,
+                ?: ReadingMode.PAGED,
+            pagedParagraphsPerPage = prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] ?: 3,
+            splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
+            pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
             textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                 ?: TextAlignMode.LEFT,
             brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
@@ -87,7 +93,10 @@ class ReaderPreferencesRepository(private val context: Context) {
                 paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
                 horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
                 readingMode = prefs[Keys.READING_MODE]?.let { runCatching { ReadingMode.valueOf(it) }.getOrNull() }
-                    ?: ReadingMode.SCROLL,
+                    ?: ReadingMode.PAGED,
+                pagedParagraphsPerPage = prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] ?: 3,
+                splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
+                pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
                 textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                     ?: TextAlignMode.LEFT,
                 brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
@@ -110,6 +119,9 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PARAGRAPH_SPACING_DP] = updated.paragraphSpacingDp
             prefs[Keys.HORIZONTAL_MARGIN_DP] = updated.horizontalMarginDp
             prefs[Keys.READING_MODE] = updated.readingMode.name
+            prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] = updated.pagedParagraphsPerPage
+            prefs[Keys.SPLIT_LONG_PARAGRAPHS] = updated.splitLongParagraphsInPaged
+            prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] = updated.pdfTwoPageInLandscape
             prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
             prefs[Keys.BRIGHTNESS] = updated.brightness
             prefs[Keys.WARMTH_ALPHA] = updated.warmthAlpha
