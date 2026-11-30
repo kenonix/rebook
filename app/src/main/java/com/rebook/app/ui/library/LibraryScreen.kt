@@ -1,5 +1,9 @@
 package com.rebook.app.ui.library
 
+import android.app.Activity
+import android.os.SystemClock
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,12 +56,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,9 +98,35 @@ fun LibraryScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = RebookTokens.colors
+    val context = LocalContext.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var densityMenuExpanded by remember { mutableStateOf(false) }
     var editingCollectionBook by remember { mutableStateOf<Book?>(null) }
+    var lastBackPressedAt by remember { mutableLongStateOf(0L) }
+    var lastTapAt by remember { mutableLongStateOf(0L) }
+
+    fun debounced(action: () -> Unit) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastTapAt >= 260L) {
+            lastTapAt = now
+            action()
+        }
+    }
+
+    // Traverse up folders all the way to Root; at Root require double-back within 2s to exit
+    BackHandler(enabled = true) {
+        if (state.isFolderTreeMode && state.currentFolderPath.isNotBlank()) {
+            viewModel.navigateUpFolder()
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastBackPressedAt < 2_000L) {
+                (context as? Activity)?.finish()
+            } else {
+                lastBackPressedAt = now
+                Toast.makeText(context, "한 번 더 누르면 앱이 종료됩니다", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -398,7 +430,7 @@ fun LibraryScreen(
                         FolderListRow(
                             node = node,
                             density = state.density,
-                            onClick = { viewModel.navigateToFolder(node.fullPath) }
+                            onClick = { debounced { viewModel.navigateToFolder(node.fullPath) } }
                         )
                     }
                 }
@@ -423,7 +455,7 @@ fun LibraryScreen(
                         BookListRow(
                             book = book,
                             density = state.density,
-                            onClick = { onOpenBook(book.id) },
+                            onClick = { debounced { onOpenBook(book.id) } },
                             onToggleFavorite = { viewModel.toggleFavorite(book) },
                             onEditCollection = { editingCollectionBook = book },
                             onDelete = { viewModel.deleteBook(book.id) }
@@ -473,7 +505,7 @@ fun LibraryScreen(
                         FolderGridCard(
                             node = node,
                             density = state.density,
-                            onClick = { viewModel.navigateToFolder(node.fullPath) }
+                            onClick = { debounced { viewModel.navigateToFolder(node.fullPath) } }
                         )
                     }
                 }
@@ -499,7 +531,7 @@ fun LibraryScreen(
                         BookGridCard(
                             book = book,
                             density = state.density,
-                            onClick = { onOpenBook(book.id) },
+                            onClick = { debounced { onOpenBook(book.id) } },
                             onToggleFavorite = { viewModel.toggleFavorite(book) }
                         )
                     }

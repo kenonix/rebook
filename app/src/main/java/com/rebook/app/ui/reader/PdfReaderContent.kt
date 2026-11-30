@@ -2,6 +2,7 @@ package com.rebook.app.ui.reader
 
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -44,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -108,6 +110,7 @@ fun PdfReaderContent(
     var currentPage by remember { mutableIntStateOf(book.currentChapterIndex.coerceAtLeast(0)) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var engineReady by remember { mutableStateOf<PdfPageCacheEngine?>(null) }
+    var lastTapAt by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(book.sourceUri) {
         val uriStr = book.sourceUri
@@ -221,6 +224,10 @@ fun PdfReaderContent(
                         .pointerInput(widthPx, pageCount, pageStep, currentPage) {
                             detectTapGestures(
                                 onTap = { offset ->
+                                    val now = SystemClock.elapsedRealtime()
+                                    if (now - lastTapAt < 180L) return@detectTapGestures
+                                    lastTapAt = now
+
                                     val ratio = if (widthPx > 0f) offset.x / widthPx else 0.5f
                                     when {
                                         ratio < 0.28f -> goPrev()

@@ -48,7 +48,7 @@ class LibraryViewModel(
     private val sortFlow = MutableStateFlow(LibrarySort.RECENT)
     private val layoutFlow = MutableStateFlow(LibraryLayout.LIST)
     private val densityFlow = MutableStateFlow(ViewDensity.MEDIUM)
-    private val isFolderTreeModeFlow = MutableStateFlow(false)
+    private val isFolderTreeModeFlow = MutableStateFlow(true)
     private val currentFolderPathFlow = MutableStateFlow("")
     private val searchQueryFlow = MutableStateFlow("")
     private val isImportingFlow = MutableStateFlow(false)

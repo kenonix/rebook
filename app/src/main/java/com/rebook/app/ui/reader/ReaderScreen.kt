@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -65,6 +66,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -418,7 +420,13 @@ fun ReaderScreen(
                 val safeStart = pagedParagraphStart.coerceIn(0, (pagedChunks.size - 1).coerceAtLeast(0))
                 val slice = pagedChunks.subList(safeStart, (safeStart + pageSize).coerceAtMost(pagedChunks.size))
 
+                var lastZoneTapAt by remember { mutableLongStateOf(0L) }
+
                 fun handleZoneTap(tapRootX: Float, screenWidthPx: Float) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastZoneTapAt < 180L) return
+                    lastZoneTapAt = now
+
                     val ratio = if (screenWidthPx > 0f) tapRootX / screenWidthPx else 0.5f
                     when {
                         ratio < 0.28f -> {
