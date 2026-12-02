@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
+import android.util.LruCache
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -106,6 +107,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.rebook.app.data.parser.EpubParser
 import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.BookFormat
@@ -485,6 +487,21 @@ fun ReaderScreen(
                     }
 
                     itemsIndexed(paragraphs, key = { idx, _ -> "${chapter.index}_$idx" }) { idx, paragraph ->
+                        val trimmedPara = paragraph.trim()
+                        if (trimmedPara.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && trimmedPara.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)) {
+                            val imgPath = trimmedPara
+                                .removePrefix(EpubParser.IMAGE_TOKEN_PREFIX)
+                                .removeSuffix(EpubParser.IMAGE_TOKEN_SUFFIX)
+                                .trim()
+                            EpubInlineImage(
+                                filePath = imgPath,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp)
+                            )
+                            return@itemsIndexed
+                        }
+
                         val paraAnns = chapterAnnotations.filter {
                             it.paragraphIndex == idx && it.type != AnnotationType.BOOKMARK && it.type != AnnotationType.POST_IT
                         }
@@ -735,6 +752,17 @@ fun ReaderScreen(
                                 )
                             }
                             activePage.slices.forEachIndexed { sliceIdx, slice ->
+                                if (!slice.imagePath.isNullOrBlank()) {
+                                    EpubInlineImage(
+                                        filePath = slice.imagePath,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f, fill = false)
+                                            .padding(vertical = 4.dp)
+                                    )
+                                    return@forEachIndexed
+                                }
+
                                 val paraAnns = chapterAnnotations.filter {
                                     it.paragraphIndex == slice.originalParagraphIndex &&
                                         it.type != AnnotationType.BOOKMARK &&
@@ -1223,6 +1251,7 @@ fun ReaderScreen(
             onSelectChapter = { idx -> viewModel.jumpTo(idx, 0) },
             onJumpToAnnotation = { ann -> viewModel.jumpTo(ann.chapterIndex, ann.paragraphIndex) },
             onDeleteAnnotation = viewModel::deleteAnnotation,
+            onReparseBook = { viewModel.retryHydration(forceReparse = true) },
             onDismiss = { showContentsSheet = false }
         )
     }
@@ -1283,6 +1312,47 @@ fun ReaderScreen(
             },
             onDelete = { viewModel.deleteAnnotation(postIt.id) },
             onDismiss = { viewingPostIt = null }
+        )
+    }
+}
+
+private val epubImageCache = object : LruCache<String, ImageBitmap>(20 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int =
+        ((value.width * value.height * 4) / 1024).coerceAtLeast(1)
+}
+
+@Composable
+private fun EpubInlineImage(
+    filePath: String,
+    modifier: Modifier = Modifier
+) {
+    val bitmap by produceState<ImageBitmap?>(initialValue = epubImageCache.get(filePath), filePath) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(filePath, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 1440) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    BitmapFactory.decodeFile(filePath, opts)?.asImageBitmap()?.also {
+                        epubImageCache.put(filePath, it)
+                    }
+                }.getOrNull()
+            }
+        }
+    }
+
+    val bmp = bitmap
+    if (bmp != null) {
+        Image(
+            bitmap = bmp,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = modifier.clip(RoundedCornerShape(4.dp))
         )
     }
 }

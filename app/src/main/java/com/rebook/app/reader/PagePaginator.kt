@@ -1,12 +1,16 @@
 package com.rebook.app.reader
 
+import android.graphics.BitmapFactory
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Constraints
+import com.rebook.app.data.parser.EpubParser
+import java.io.File
 
 data class PageTextSlice(
     val originalParagraphIndex: Int,
-    val text: String
+    val text: String,
+    val imagePath: String? = null
 )
 
 data class MeasuredPage(
@@ -72,6 +76,23 @@ object PagePaginator {
 
         paragraphs.forEachIndexed { pIdx, rawParagraph ->
             var pending = rawParagraph.trim()
+            if (pending.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && pending.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)) {
+                val imgPath = pending
+                    .removePrefix(EpubParser.IMAGE_TOKEN_PREFIX)
+                    .removeSuffix(EpubParser.IMAGE_TOKEN_SUFFIX)
+                    .trim()
+                val imgHeight = estimateImageHeightPx(imgPath, viewportWidthPx, viewportHeightPx)
+                if (imgHeight > remainingHeight && currentSlices.isNotEmpty()) {
+                    finishCurrentPage()
+                }
+                currentSlices.add(PageTextSlice(pIdx, "", imagePath = imgPath))
+                remainingHeight -= (imgHeight + paragraphSpacingPx)
+                if (remainingHeight < 90) {
+                    finishCurrentPage()
+                }
+                return@forEachIndexed
+            }
+
             var guard = 0
             while (pending.isNotEmpty() && guard < 200) {
                 guard++
@@ -141,5 +162,17 @@ object PagePaginator {
         }
 
         return pages
+    }
+
+    private fun estimateImageHeightPx(path: String, maxWidthPx: Int, maxHeightPx: Int): Int {
+        val file = File(path)
+        if (!file.exists()) return (maxHeightPx * 0.4f).toInt()
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        val w = opts.outWidth
+        val h = opts.outHeight
+        if (w <= 0 || h <= 0) return (maxHeightPx * 0.5f).toInt()
+        val scaledH = (maxWidthPx.toFloat() * (h.toFloat() / w.toFloat())).toInt()
+        return scaledH.coerceIn(120, (maxHeightPx * 0.88f).toInt().coerceAtLeast(160))
     }
 }

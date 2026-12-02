@@ -61,6 +61,7 @@ fun ContentsAndAnnotationsSheet(
     onSelectChapter: (Int) -> Unit,
     onJumpToAnnotation: (BookAnnotation) -> Unit,
     onDeleteAnnotation: (Long) -> Unit,
+    onReparseBook: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val colors = RebookTokens.colors
@@ -81,22 +82,32 @@ fun ContentsAndAnnotationsSheet(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RebookChip(
+                        label = "목차 (${chapters.size})",
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 }
+                    )
+                    RebookChip(
+                        label = "북마크 (${bookmarks.size})",
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 }
+                    )
+                    RebookChip(
+                        label = "메모 (${highlights.size})",
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 }
+                    )
+                }
                 RebookChip(
-                    label = "Contents (${chapters.size})",
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 }
-                )
-                RebookChip(
-                    label = "Bookmarks (${bookmarks.size})",
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 }
-                )
-                RebookChip(
-                    label = "Notes (${highlights.size})",
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 }
+                    label = "새로고침",
+                    onClick = {
+                        onReparseBook()
+                        onDismiss()
+                    }
                 )
             }
 

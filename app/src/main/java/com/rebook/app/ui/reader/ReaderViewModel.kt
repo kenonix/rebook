@@ -84,10 +84,10 @@ class ReaderViewModel(
         retryHydration()
     }
 
-    fun retryHydration() {
+    fun retryHydration(forceReparse: Boolean = false) {
         viewModelScope.launch {
             errorMessageFlow.value = null
-            repository.ensureBookContentHydrated(bookId)
+            repository.ensureBookContentHydrated(bookId, forceReparse = forceReparse)
                 .onFailure { err ->
                     errorMessageFlow.value = "책을 여는 중 오류가 발생했습니다: ${err.message ?: "파일을 읽을 수 없습니다."}"
                 }

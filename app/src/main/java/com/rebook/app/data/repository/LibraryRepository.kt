@@ -287,11 +287,11 @@ class LibraryRepository(
      * Stage-2 on-demand hydration: parses full chapters into Room only when the user
      * actually opens a lazy-indexed book.
      */
-    suspend fun ensureBookContentHydrated(bookId: Long): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun ensureBookContentHydrated(bookId: Long, forceReparse: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val book = bookDao.getBookById(bookId) ?: return@runCatching
             if (book.format == com.rebook.app.domain.model.BookFormat.PDF.name) return@runCatching
-            if (book.isContentParsed && bookDao.getChaptersForBook(bookId).isNotEmpty()) {
+            if (!forceReparse && book.isContentParsed && bookDao.getChaptersForBook(bookId).isNotEmpty()) {
                 return@runCatching
             }
             val uriString = book.sourceUri ?: return@runCatching
@@ -304,6 +304,9 @@ class LibraryRepository(
                     content = ch.content,
                     wordCount = ch.wordCount
                 )
+            }
+            if (forceReparse) {
+                bookDao.deleteChaptersForBook(bookId)
             }
             bookDao.hydrateBookChapters(bookId, chapterEntities, parsed.totalWords)
         }
