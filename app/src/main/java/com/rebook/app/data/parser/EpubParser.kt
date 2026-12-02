@@ -207,6 +207,37 @@ object EpubParser {
             spineIds.addAll(opfMeta.spineIds)
         }
 
+        // Parse official EPUB Table of Contents (EPUB 3 nav.xhtml + EPUB 2 toc.ncx) for authentic chapter names
+        val tocTitles = mutableMapOf<String, String>()
+        opfMeta?.navHref?.let { navHref ->
+            findEntryWithKey(opfBaseDir, navHref)?.let { (navPath, navBytes) ->
+                val navDir = navPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+                parseNavToc(navBytes.toString(StandardCharsets.UTF_8), navDir, tocTitles)
+            }
+        }
+        val ncxHref = opfMeta?.ncxHref
+            ?: manifest.values.firstOrNull { it.endsWith(".ncx", ignoreCase = true) }
+        if (ncxHref != null) {
+            findEntryWithKey(opfBaseDir, ncxHref)?.let { (ncxPath, ncxBytes) ->
+                val ncxDir = ncxPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+                parseNcxToc(ncxBytes, ncxDir, tocTitles)
+            }
+        } else {
+            textEntries.entries.firstOrNull { it.key.endsWith(".ncx", ignoreCase = true) }?.let { (ncxPath, ncxBytes) ->
+                val ncxDir = ncxPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+                parseNcxToc(ncxBytes, ncxDir, tocTitles)
+            }
+        }
+
+        fun resolveTocTitle(entryPath: String): String? {
+            val norm = entryPath.trimStart('/').lowercase()
+            tocTitles[norm]?.let { return it }
+            val decoded = runCatching { URLDecoder.decode(norm, "UTF-8") }.getOrDefault(norm)
+            tocTitles[decoded]?.let { return it }
+            val fileOnly = decoded.substringAfterLast('/')
+            return tocTitles.entries.firstOrNull { it.key.substringAfterLast('/') == fileOnly }?.value
+        }
+
         val coverPath = opfMeta?.coverHref?.let { findImageFilePath(opfBaseDir, it) }
             ?: savedImagePaths.entries.firstOrNull { it.key.lowercase().contains("cover") }?.value
             ?: savedImagePaths.values.firstOrNull()
@@ -221,16 +252,24 @@ object EpubParser {
                 val (entryPath, bytes) = found
                 val chapterDir = entryPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
                 val html = bytes.toString(StandardCharsets.UTF_8)
-                val extractedTitle = extractHtmlTitle(html)
+                val tocTitle = resolveTocTitle(entryPath)
+                val htmlHeading = extractHtmlHeadingOnly(html)
                 val cleanedText = stripHtmlToParagraphs(html) { src ->
                     findImageFilePath(chapterDir, src)
                 }
                 if (cleanedText.isNotBlank()) {
                     val chapterIdx = chapters.size
+                    val resolvedTitle = tocTitle
+                        ?: htmlHeading?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
+                        ?: if (cleanedText.startsWith(IMAGE_TOKEN_PREFIX) && cleanedText.endsWith(IMAGE_TOKEN_SUFFIX)) {
+                            if (chapterIdx == 0) "표지" else "삽화 ${chapterIdx + 1}"
+                        } else {
+                            "섹션 ${chapterIdx + 1}"
+                        }
                     chapters.add(
                         ParsedChapter(
                             index = chapterIdx,
-                            title = extractedTitle?.ifBlank { null } ?: "Chapter ${chapterIdx + 1}",
+                            title = resolvedTitle,
                             content = cleanedText,
                             wordCount = BookImportDispatcher.countWords(cleanedText)
                         )
@@ -264,14 +303,13 @@ object EpubParser {
             )
         }
 
-        val mergedChapters = mergeShortChapters(chapters)
-
+        // Preserve exact original EPUB spine order & chapters without arbitrary modification
         return ParsedBook(
             title = title,
             author = author,
             format = BookFormat.EPUB,
             fileSizeBytes = fileSizeBytes,
-            chapters = mergedChapters,
+            chapters = chapters,
             coverPath = coverPath
         )
     }
@@ -357,7 +395,9 @@ object EpubParser {
         val author: String,
         val manifest: Map<String, String>,
         val spineIds: List<String>,
-        val coverHref: String?
+        val coverHref: String?,
+        val navHref: String? = null,
+        val ncxHref: String? = null
     )
 
     private fun isImageEntry(lowerName: String): Boolean {
@@ -409,6 +449,9 @@ object EpubParser {
         val spine = mutableListOf<String>()
         var coverMetaId: String? = null
         var coverPropHref: String? = null
+        var navHref: String? = null
+        var ncxHref: String? = null
+        var spineTocId: String? = null
 
         runCatching {
             val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
@@ -433,12 +476,23 @@ object EpubParser {
                             val id = parser.getAttributeValue(null, "id")
                             val href = parser.getAttributeValue(null, "href")
                             val props = parser.getAttributeValue(null, "properties").orEmpty()
+                            val mediaType = parser.getAttributeValue(null, "media-type").orEmpty()
                             if (!id.isNullOrBlank() && !href.isNullOrBlank()) {
                                 manifest[id] = href
                                 if (props.contains("cover-image", ignoreCase = true)) {
                                     coverPropHref = href
                                 }
+                                if (props.contains("nav", ignoreCase = true)) {
+                                    navHref = href
+                                }
+                                if (mediaType.contains("dtbncx", ignoreCase = true) || href.endsWith(".ncx", ignoreCase = true)) {
+                                    ncxHref = href
+                                }
                             }
+                        }
+                        "spine" -> {
+                            val tocAttr = parser.getAttributeValue(null, "toc")
+                            if (!tocAttr.isNullOrBlank()) spineTocId = tocAttr
                         }
                         "itemref" -> {
                             val idref = parser.getAttributeValue(null, "idref")
@@ -451,7 +505,72 @@ object EpubParser {
         }
 
         val resolvedCoverHref = coverPropHref ?: coverMetaId?.let { manifest[it] }
-        return OpfData(title, author, manifest, spine, resolvedCoverHref)
+        val resolvedNcxHref = spineTocId?.let { manifest[it] } ?: ncxHref
+        return OpfData(title, author, manifest, spine, resolvedCoverHref, navHref, resolvedNcxHref)
+    }
+
+    private fun parseNcxToc(ncxBytes: ByteArray, ncxBaseDir: String, outMap: MutableMap<String, String>) {
+        runCatching {
+            val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+            val parser = factory.newPullParser()
+            parser.setInput(ByteArrayInputStream(ncxBytes), "UTF-8")
+
+            var currentLabel: String? = null
+            var inNavLabel = false
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        when (parser.name.lowercase()) {
+                            "navlabel" -> inNavLabel = true
+                            "text" -> if (inNavLabel) {
+                                currentLabel = parser.nextText().trim()
+                            }
+                            "content" -> {
+                                val src = parser.getAttributeValue(null, "src")
+                                val label = currentLabel
+                                if (!src.isNullOrBlank() && !label.isNullOrBlank()) {
+                                    val cleanSrc = src.substringBefore('#').substringBefore('?')
+                                    val resolved = resolveZipPath(ncxBaseDir, cleanSrc).trimStart('/').lowercase()
+                                    if (resolved.isNotBlank() && resolved !in outMap) {
+                                        outMap[resolved] = label
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        when (parser.name.lowercase()) {
+                            "navlabel" -> inNavLabel = false
+                            "navpoint" -> currentLabel = null
+                        }
+                    }
+                }
+                event = parser.next()
+            }
+        }
+    }
+
+    private fun parseNavToc(navHtml: String, navBaseDir: String, outMap: MutableMap<String, String>) {
+        val navBlock = Regex(
+            "<nav[^>]*epub:type\\s*=\\s*[\"']toc[\"'][^>]*>(.*?)</nav>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        ).find(navHtml)?.groupValues?.getOrNull(1) ?: navHtml
+
+        val linkRegex = Regex(
+            "<a[^>]*href\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        linkRegex.findAll(navBlock).forEach { match ->
+            val rawHref = match.groupValues[1].substringBefore('#').substringBefore('?').trim()
+            val label = decodeHtmlEntities(match.groupValues[2].replace(Regex("<[^>]+>"), "")).trim()
+            if (rawHref.isNotBlank() && label.isNotBlank()) {
+                val resolved = resolveZipPath(navBaseDir, rawHref).trimStart('/').lowercase()
+                if (resolved.isNotBlank() && resolved !in outMap) {
+                    outMap[resolved] = label
+                }
+            }
+        }
     }
 
     private fun resolveZipPath(baseDir: String, href: String): String {
@@ -467,14 +586,14 @@ object EpubParser {
         return parts.joinToString("/")
     }
 
-    private fun extractHtmlTitle(html: String): String? {
-        val h1Match = Regex("<h[1-3][^>]*>(.*?)</h[1-3]>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(html)
-        val raw = h1Match?.groupValues?.getOrNull(1)
-            ?: Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                .find(html)?.groupValues?.getOrNull(1)
-            ?: return null
-        return decodeHtmlEntities(raw.replace(Regex("<[^>]+>"), "")).trim().take(80)
+    private fun extractHtmlHeadingOnly(html: String): String? {
+        val hMatch = Regex("<h[1-3][^>]*>(.*?)</h[1-3]>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html) ?: return null
+        return decodeHtmlEntities(hMatch.groupValues[1].replace(Regex("<[^>]+>"), ""))
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(80)
+            .ifBlank { null }
     }
 
     private fun stripHtmlToParagraphs(
@@ -485,15 +604,22 @@ object EpubParser {
             .find(html)?.groupValues?.getOrNull(1)
             ?: html.replace(Regex("<head[^>]*>.*?</head>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
 
-        // Preserve <img src="..."> and SVG <image xlink:href="..." / href="..."> as dedicated image tokens BEFORE stripping tags
+        // Preserve <img src="..."> and SVG <image xlink:href="..." / href="..."> as dedicated image tokens BEFORE stripping tags.
+        // Deduplicate consecutive identical images (e.g. SVG wrapper + fallback <img> pointing to the same cover image).
         val imgRegex = Regex(
             "<(?:img|image)[^>]*?(?:src|xlink:href|href)\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?>",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
+        var lastEmittedImage: String? = null
         val withImages = imgRegex.replace(body) { match ->
             val rawSrc = match.groupValues[1]
             val localPath = resolveImagePath(rawSrc)
-            if (localPath != null) "\n\n$IMAGE_TOKEN_PREFIX$localPath$IMAGE_TOKEN_SUFFIX\n\n" else ""
+            if (localPath != null && localPath != lastEmittedImage) {
+                lastEmittedImage = localPath
+                "\n\n$IMAGE_TOKEN_PREFIX$localPath$IMAGE_TOKEN_SUFFIX\n\n"
+            } else {
+                ""
+            }
         }
 
         val withoutNoise = withImages

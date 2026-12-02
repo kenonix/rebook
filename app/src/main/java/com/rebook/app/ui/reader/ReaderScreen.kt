@@ -467,22 +467,21 @@ fun ReaderScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
                 ) {
-                    item(key = "chapter_header") {
-                        Column(modifier = Modifier.padding(bottom = 16.dp)) {
-                            Text(
-                                text = "CHAPTER ${chapter.index + 1} / ${state.chapters.size}",
-                                color = surfaceColors.mutedInk,
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = chapter.title,
-                                color = surfaceColors.ink,
-                                fontFamily = fontFamily,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = (state.settings.fontSizeSp + 5f).sp,
-                                lineHeight = ((state.settings.fontSizeSp + 5f) * 1.3f).sp
-                            )
+                    val firstScrollPara = paragraphs.firstOrNull()?.trim().orEmpty()
+                    val isScrollImageFirst = firstScrollPara.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && firstScrollPara.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)
+                    val scrollBodyHasTitle = chapter.title.isNotBlank() && firstScrollPara.startsWith(chapter.title, ignoreCase = true)
+                    if (!isScrollImageFirst && !scrollBodyHasTitle && !chapter.title.startsWith("섹션 ")) {
+                        item(key = "chapter_header") {
+                            Column(modifier = Modifier.padding(bottom = 16.dp)) {
+                                Text(
+                                    text = chapter.title,
+                                    color = surfaceColors.ink,
+                                    fontFamily = fontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = (state.settings.fontSizeSp + 5f).sp,
+                                    lineHeight = ((state.settings.fontSizeSp + 5f) * 1.3f).sp
+                                )
+                            }
                         }
                     }
 

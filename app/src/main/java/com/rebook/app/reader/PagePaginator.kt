@@ -53,7 +53,14 @@ object PagePaginator {
         val currentSlices = mutableListOf<PageTextSlice>()
         var isFirstPage = true
 
-        val titleHeight = if (chapterTitle.isNotBlank()) {
+        // Do NOT stamp a synthetic title header on image-only pages (e.g. cover/illustrations)
+        // or when the EPUB body itself already starts with that heading.
+        val firstPara = paragraphs.firstOrNull()?.trim().orEmpty()
+        val isFirstParaImage = firstPara.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && firstPara.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)
+        val bodyAlreadyHasTitle = chapterTitle.isNotBlank() && firstPara.startsWith(chapterTitle, ignoreCase = true)
+        val shouldShowTitleHeader = chapterTitle.isNotBlank() && !isFirstParaImage && !bodyAlreadyHasTitle && !chapterTitle.startsWith("섹션 ")
+
+        val titleHeight = if (shouldShowTitleHeader) {
             textMeasurer.measure(text = chapterTitle, style = titleStyle, constraints = constraints).size.height + titleBottomSpacingPx
         } else 0
 
@@ -64,7 +71,7 @@ object PagePaginator {
                 pages.add(
                     MeasuredPage(
                         pageIndex = pages.size,
-                        showChapterTitle = isFirstPage,
+                        showChapterTitle = isFirstPage && shouldShowTitleHeader,
                         slices = currentSlices.toList()
                     )
                 )
@@ -155,7 +162,7 @@ object PagePaginator {
             pages.add(
                 MeasuredPage(
                     pageIndex = pages.size,
-                    showChapterTitle = isFirstPage,
+                    showChapterTitle = isFirstPage && shouldShowTitleHeader,
                     slices = currentSlices.toList()
                 )
             )
