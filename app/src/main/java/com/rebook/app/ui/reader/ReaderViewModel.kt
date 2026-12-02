@@ -347,6 +347,12 @@ class ReaderViewModel(
         }
     }
 
+    fun updateAnnotation(updated: BookAnnotation) {
+        viewModelScope.launch {
+            repository.addAnnotation(updated)
+        }
+    }
+
     fun searchInBook(query: String) {
         searchQueryFlow.value = query
         viewModelScope.launch {

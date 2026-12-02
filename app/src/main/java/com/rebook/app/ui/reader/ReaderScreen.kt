@@ -45,7 +45,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Search
@@ -83,6 +86,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -90,9 +94,12 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +109,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.BookFormat
+import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReadingMode
@@ -110,6 +118,7 @@ import com.rebook.app.reader.CustomFontManager
 import com.rebook.app.reader.PagePaginator
 import com.rebook.app.reader.TextFormatter
 import com.rebook.app.ui.components.RebookBadge
+import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookProgressBar
 import com.rebook.app.ui.theme.toSurfaceColors
@@ -149,6 +158,7 @@ fun ReaderScreen(
             onAddPostIt = { pageIdx, text, tone ->
                 viewModel.addPostItNote(pageIdx, 0, "Page ${pageIdx + 1}", text, tone)
             },
+            onUpdateAnnotation = viewModel::updateAnnotation,
             onDeleteAnnotation = viewModel::deleteAnnotation,
             onPageChanged = viewModel::onPdfPageChanged,
             onBack = {
@@ -167,7 +177,42 @@ fun ReaderScreen(
     var showSearchDialog by remember { mutableStateOf(false) }
     var showNewPostItDialog by remember { mutableStateOf(false) }
     var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
-    var selectedParagraphForAction by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    var editingBlockAnnotation by remember { mutableStateOf<BookAnnotation?>(null) }
+
+    // Inline native cursor selection state (drag handles directly on text)
+    var selectionParagraphIndex by remember { mutableIntStateOf(-1) }
+    var selectionSliceKey by remember { mutableStateOf<String?>(null) }
+    var selectionRawText by remember { mutableStateOf("") }
+    var selectionTfv by remember { mutableStateOf(TextFieldValue("")) }
+    var selectionTone by remember { mutableStateOf(HighlightTone.AMBER) }
+
+    fun clearInlineSelection() {
+        selectionParagraphIndex = -1
+        selectionSliceKey = null
+        selectionRawText = ""
+        selectionTfv = TextFieldValue("")
+    }
+
+    fun startInlineCursorSelection(sliceKey: String, paragraphIndex: Int, text: String, charOffset: Int) {
+        val range = findWordRange(text, charOffset)
+        selectionSliceKey = sliceKey
+        selectionParagraphIndex = paragraphIndex
+        selectionRawText = text
+        selectionTfv = TextFieldValue(text = text, selection = range)
+        showHud = false
+    }
+
+    fun findClickedAnnotation(text: String, charOffset: Int, paraAnns: List<BookAnnotation>): BookAnnotation? {
+        for (ann in paraAnns) {
+            val ex = ann.excerpt.trim()
+            if (ex.isEmpty()) continue
+            val start = text.indexOf(ex)
+            val end = if (start >= 0) start + ex.length else text.length
+            val actualStart = if (start >= 0) start else 0
+            if (charOffset in actualStart..end) return ann
+        }
+        return null
+    }
 
     val scope = rememberCoroutineScope()
     var customFonts by remember { mutableStateOf(CustomFontManager.listInstalledFonts(context)) }
@@ -450,6 +495,8 @@ fun ReaderScreen(
                         } else 1f
 
                         val bgColor = if (isTtsActive) surfaceColors.chromeSurface else Color.Transparent
+                        val scrollSliceKey = "scroll_${chapter.index}_$idx"
+                        val isSelectingThis = selectionSliceKey == scrollSliceKey
 
                         val formatted = remember(paragraph, state.settings.bionicReading, state.activeHighlightQuery, paraAnns, surfaceColors.isDark) {
                             TextFormatter.formatParagraph(
@@ -467,30 +514,72 @@ fun ReaderScreen(
                                 .alpha(focusAlpha)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(bgColor)
-                                .combinedClickable(
-                                    onClick = { showHud = !showHud },
-                                    onLongClick = { selectedParagraphForAction = idx to paragraph }
-                                )
                                 .padding(
                                     horizontal = if (bgColor != Color.Transparent) 8.dp else 0.dp,
                                     vertical = if (bgColor != Color.Transparent) 6.dp else 0.dp
                                 )
                         ) {
-                            Text(
-                                text = formatted,
-                                color = surfaceColors.ink,
-                                fontFamily = fontFamily,
-                                fontSize = state.settings.fontSizeSp.sp,
-                                letterSpacing = letterSpacingSp,
-                                lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
-                                textAlign = textAlign
-                            )
+                            if (isSelectingThis) {
+                                BasicTextField(
+                                    value = selectionTfv,
+                                    onValueChange = { nv ->
+                                        selectionTfv = nv.copy(text = selectionRawText)
+                                    },
+                                    readOnly = true,
+                                    textStyle = TextStyle(
+                                        color = surfaceColors.ink,
+                                        fontFamily = fontFamily,
+                                        fontSize = state.settings.fontSizeSp.sp,
+                                        letterSpacing = letterSpacingSp,
+                                        lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
+                                        textAlign = textAlign
+                                    ),
+                                    cursorBrush = SolidColor(surfaceColors.ink),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+                                Text(
+                                    text = formatted,
+                                    color = surfaceColors.ink,
+                                    fontFamily = fontFamily,
+                                    fontSize = state.settings.fontSizeSp.sp,
+                                    letterSpacing = letterSpacingSp,
+                                    lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
+                                    textAlign = textAlign,
+                                    onTextLayout = { layoutResult = it },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pointerInput(paragraph, paraAnns) {
+                                            detectTapGestures(
+                                                onTap = { pos ->
+                                                    if (selectionSliceKey != null) {
+                                                        clearInlineSelection()
+                                                        return@detectTapGestures
+                                                    }
+                                                    val offset = layoutResult?.getOffsetForPosition(pos) ?: -1
+                                                    val hit = if (offset >= 0) findClickedAnnotation(paragraph, offset, paraAnns) else null
+                                                    if (hit != null) {
+                                                        editingBlockAnnotation = hit
+                                                    } else {
+                                                        showHud = !showHud
+                                                    }
+                                                },
+                                                onLongPress = { pos ->
+                                                    val offset = layoutResult?.getOffsetForPosition(pos) ?: 0
+                                                    startInlineCursorSelection(scrollSliceKey, idx, paragraph, offset)
+                                                }
+                                            )
+                                        }
+                                )
+                            }
                             if (noteAnn != null) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "Note: ${noteAnn.note}",
                                     color = surfaceColors.mutedInk,
-                                    style = MaterialTheme.typography.labelMedium
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.clickable { editingBlockAnnotation = noteAnn }
                                 )
                             }
                         }
@@ -645,12 +734,15 @@ fun ReaderScreen(
                                     modifier = Modifier.padding(bottom = 4.dp)
                                 )
                             }
-                            activePage.slices.forEach { slice ->
+                            activePage.slices.forEachIndexed { sliceIdx, slice ->
                                 val paraAnns = chapterAnnotations.filter {
                                     it.paragraphIndex == slice.originalParagraphIndex &&
                                         it.type != AnnotationType.BOOKMARK &&
                                         it.type != AnnotationType.POST_IT
                                 }
+                                val pagedSliceKey = "paged_${chapter.index}_${safePageIdx}_$sliceIdx"
+                                val isSelectingThis = selectionSliceKey == pagedSliceKey
+
                                 val formatted = remember(
                                     slice.text,
                                     state.settings.bionicReading,
@@ -666,25 +758,57 @@ fun ReaderScreen(
                                         isDarkSurface = surfaceColors.isDark
                                     )
                                 }
-                                var itemRootX by remember { mutableStateOf(0f) }
-                                Text(
-                                    text = formatted,
-                                    color = surfaceColors.ink,
-                                    style = bodyStyle,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
-                                        .pointerInput(slice, safePageIdx, measuredPages.size, screenWidthPx, isRtl) {
-                                            detectTapGestures(
-                                                onTap = { localOffset ->
-                                                    handleZoneTap(itemRootX + localOffset.x)
-                                                },
-                                                onLongPress = {
-                                                    selectedParagraphForAction = slice.originalParagraphIndex to slice.text
-                                                }
-                                            )
-                                        }
-                                )
+
+                                if (isSelectingThis) {
+                                    BasicTextField(
+                                        value = selectionTfv,
+                                        onValueChange = { nv ->
+                                            selectionTfv = nv.copy(text = selectionRawText)
+                                        },
+                                        readOnly = true,
+                                        textStyle = bodyStyle.copy(color = surfaceColors.ink),
+                                        cursorBrush = SolidColor(surfaceColors.ink),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    var itemRootX by remember { mutableStateOf(0f) }
+                                    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+                                    Text(
+                                        text = formatted,
+                                        color = surfaceColors.ink,
+                                        style = bodyStyle,
+                                        onTextLayout = { layoutResult = it },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
+                                            .pointerInput(slice, paraAnns, safePageIdx, measuredPages.size, screenWidthPx, isRtl) {
+                                                detectTapGestures(
+                                                    onTap = { localOffset ->
+                                                        if (selectionSliceKey != null) {
+                                                            clearInlineSelection()
+                                                            return@detectTapGestures
+                                                        }
+                                                        val charIdx = layoutResult?.getOffsetForPosition(localOffset) ?: -1
+                                                        val hit = if (charIdx >= 0) findClickedAnnotation(slice.text, charIdx, paraAnns) else null
+                                                        if (hit != null) {
+                                                            editingBlockAnnotation = hit
+                                                        } else {
+                                                            handleZoneTap(itemRootX + localOffset.x)
+                                                        }
+                                                    },
+                                                    onLongPress = { localOffset ->
+                                                        val charIdx = layoutResult?.getOffsetForPosition(localOffset) ?: 0
+                                                        startInlineCursorSelection(
+                                                            pagedSliceKey,
+                                                            slice.originalParagraphIndex,
+                                                            slice.text,
+                                                            charIdx
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                    )
+                                }
                             }
                         }
                     }
@@ -757,6 +881,121 @@ fun ReaderScreen(
                         color = surfaceColors.mutedInk,
                         style = MaterialTheme.typography.labelSmall
                     )
+                }
+            }
+
+            // Floating Inline Cursor Selection Toolbar (밑줄 / 형광펜 / 색상 / 포스트잇 / 복사)
+            if (selectionSliceKey != null && selectionRawText.isNotEmpty()) {
+                val selStart = selectionTfv.selection.min.coerceIn(0, selectionRawText.length)
+                val selEnd = selectionTfv.selection.max.coerceIn(selStart, selectionRawText.length)
+                val selectedSubstring = if (selEnd > selStart) {
+                    selectionRawText.substring(selStart, selEnd).trim()
+                } else {
+                    selectionRawText.trim()
+                }
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(surfaceColors.chromeSurface)
+                        .border(1.dp, surfaceColors.chromeBorder, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "커서를 드래그해 블럭 선택 (${selectedSubstring.length}자)",
+                            color = surfaceColors.mutedInk,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            HighlightTone.entries.forEach { tone ->
+                                val isSel = selectionTone == tone
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tone.hexLight).copy(alpha = 0.9f))
+                                        .border(
+                                            if (isSel) 2.dp else 1.dp,
+                                            if (isSel) surfaceColors.ink else surfaceColors.chromeBorder,
+                                            CircleShape
+                                        )
+                                        .clickable { selectionTone = tone }
+                                )
+                            }
+                            IconButton(
+                                onClick = { clearInlineSelection() },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Cancel", tint = surfaceColors.ink, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        RebookChip(
+                            label = "밑줄",
+                            selected = true,
+                            onClick = {
+                                if (selectedSubstring.isNotBlank()) {
+                                    viewModel.addHighlightOrNote(
+                                        paragraphIndex = selectionParagraphIndex,
+                                        excerpt = selectedSubstring,
+                                        tone = selectionTone,
+                                        note = "",
+                                        asUnderline = true
+                                    )
+                                }
+                                clearInlineSelection()
+                            }
+                        )
+                        RebookChip(
+                            label = "형광펜",
+                            onClick = {
+                                if (selectedSubstring.isNotBlank()) {
+                                    viewModel.addHighlightOrNote(
+                                        paragraphIndex = selectionParagraphIndex,
+                                        excerpt = selectedSubstring,
+                                        tone = selectionTone,
+                                        note = "",
+                                        asUnderline = false
+                                    )
+                                }
+                                clearInlineSelection()
+                            }
+                        )
+                        RebookChip(
+                            label = "포스트잇",
+                            onClick = {
+                                clearInlineSelection()
+                                showNewPostItDialog = true
+                            }
+                        )
+                        RebookChip(
+                            label = "복사",
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("Rebook excerpt", selectedSubstring))
+                                Toast.makeText(context, "복사했습니다", Toast.LENGTH_SHORT).show()
+                                clearInlineSelection()
+                            }
+                        )
+                    }
                 }
             }
 
@@ -1000,30 +1239,13 @@ fun ReaderScreen(
         )
     }
 
-    selectedParagraphForAction?.let { (pIdx, pText) ->
-        ParagraphActionSheet(
-            paragraphIndex = pIdx,
-            paragraphText = pText,
-            onHighlightOrUnderline = { selectedBlock, tone, note, asUnderline ->
-                viewModel.addHighlightOrNote(pIdx, selectedBlock, tone, note, asUnderline)
-            },
-            onOpenPostIt = { showNewPostItDialog = true },
-            onBookmark = {
-                viewModel.onParagraphVisible(pIdx)
-                viewModel.toggleBookmarkAtCurrent()
-            },
-            onSpeakFromHere = { viewModel.startTtsFrom(pIdx) },
-            onCopy = { copiedText ->
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Rebook excerpt", copiedText))
-                Toast.makeText(context, "선택한 텍스트를 복사했습니다", Toast.LENGTH_SHORT).show()
-            },
-            onLookup = { selectedBlock ->
-                val query = Uri.encode(selectedBlock.split(Regex("\\s+")).take(6).joinToString(" "))
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=define+$query"))
-                runCatching { context.startActivity(intent) }
-            },
-            onDismiss = { selectedParagraphForAction = null }
+    editingBlockAnnotation?.let { block ->
+        AnnotationEditSheet(
+            annotation = block,
+            isPdfBlock = false,
+            onUpdate = viewModel::updateAnnotation,
+            onDelete = viewModel::deleteAnnotation,
+            onDismiss = { editingBlockAnnotation = null }
         )
     }
 
@@ -1063,6 +1285,17 @@ fun ReaderScreen(
             onDismiss = { viewingPostIt = null }
         )
     }
+}
+
+private fun findWordRange(text: String, offset: Int): TextRange {
+    if (text.isEmpty()) return TextRange.Zero
+    val safe = offset.coerceIn(0, text.lastIndex)
+    var start = safe
+    var end = safe
+    while (start > 0 && !text[start - 1].isWhitespace()) start--
+    while (end < text.length && !text[end].isWhitespace()) end++
+    if (end <= start) end = (start + 1).coerceAtMost(text.length)
+    return TextRange(start, end)
 }
 
 @Composable

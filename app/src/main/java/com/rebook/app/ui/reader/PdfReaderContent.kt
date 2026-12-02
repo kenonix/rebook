@@ -112,6 +112,7 @@ fun PdfReaderContent(
     onTogglePageTurnDirection: () -> Unit,
     onAddPdfUnderline: (pageIndex: Int, x1: Float, y1: Float, x2: Float, y2: Float, tone: HighlightTone) -> Unit,
     onAddPostIt: (pageIndex: Int, text: String, tone: HighlightTone) -> Unit,
+    onUpdateAnnotation: (BookAnnotation) -> Unit,
     onDeleteAnnotation: (Long) -> Unit,
     onPageChanged: (pageIndex: Int, totalPages: Int) -> Unit,
     onBack: () -> Unit,
@@ -136,6 +137,7 @@ fun PdfReaderContent(
 
     var showNewPostItDialog by remember { mutableStateOf(false) }
     var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
+    var editingPdfBlock by remember { mutableStateOf<BookAnnotation?>(null) }
 
     var pageCount by remember { mutableIntStateOf(book.totalChapters.coerceAtLeast(1)) }
     var currentPage by remember { mutableIntStateOf(book.currentChapterIndex.coerceAtLeast(0)) }
@@ -313,7 +315,7 @@ fun PdfReaderContent(
                                             }
                                         }
                                     }
-                                    .pointerInput(widthPx, pageCount, pageStep, currentPage, isRtl) {
+                                    .pointerInput(widthPx, heightPx, pageCount, pageStep, currentPage, isRtl, pageUnderlines) {
                                         detectTapGestures(
                                             onDoubleTap = {
                                                 if (zoomScale > 1.05f) {
@@ -327,6 +329,25 @@ fun PdfReaderContent(
                                                 val now = SystemClock.elapsedRealtime()
                                                 if (now - lastTapAt < 180L) return@detectTapGestures
                                                 lastTapAt = now
+
+                                                // Hit-test existing PDF underline/highlight blocks first
+                                                val normX = (offset.x / widthPx).coerceIn(0f, 1f)
+                                                val normY = (offset.y / heightPx).coerceIn(0f, 1f)
+                                                val hitBlock = pageUnderlines.firstOrNull { ann ->
+                                                    val parts = ann.note.split(",")
+                                                    if (parts.size == 4) {
+                                                        val x1 = parts[0].toFloatOrNull() ?: return@firstOrNull false
+                                                        val y1 = parts[1].toFloatOrNull() ?: return@firstOrNull false
+                                                        val x2 = parts[2].toFloatOrNull() ?: return@firstOrNull false
+                                                        val y2 = parts[3].toFloatOrNull() ?: return@firstOrNull false
+                                                        normX in (x1 - 0.015f)..(x2 + 0.015f) &&
+                                                            normY in (y1 - 0.015f)..(y2 + 0.015f)
+                                                    } else false
+                                                }
+                                                if (hitBlock != null) {
+                                                    editingPdfBlock = hitBlock
+                                                    return@detectTapGestures
+                                                }
 
                                                 val ratio = offset.x / widthPx
                                                 when {
@@ -716,6 +737,16 @@ fun PdfReaderContent(
             },
             onDelete = { onDeleteAnnotation(postIt.id) },
             onDismiss = { viewingPostIt = null }
+        )
+    }
+
+    editingPdfBlock?.let { block ->
+        AnnotationEditSheet(
+            annotation = block,
+            isPdfBlock = true,
+            onUpdate = onUpdateAnnotation,
+            onDelete = onDeleteAnnotation,
+            onDismiss = { editingPdfBlock = null }
         )
     }
 }

@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Pause
@@ -52,6 +53,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rebook.app.domain.model.AnnotationType
+import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
@@ -812,6 +815,149 @@ fun ParagraphActionSheet(
                         asUnderline -> "선택 블록 밑줄 저장"
                         else -> "선택 블록 형광펜 저장"
                     },
+                    color = colors.onAccentPrimary,
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Sheet opened when tapping an existing highlighted/underlined block (EPUB or PDF).
+ * Allows changing style (밑줄/형광펜), color, note, or deleting the block.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AnnotationEditSheet(
+    annotation: BookAnnotation,
+    isPdfBlock: Boolean = false,
+    onUpdate: (BookAnnotation) -> Unit,
+    onDelete: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    var selectedTone by remember(annotation.id) { mutableStateOf(annotation.tone) }
+    var asUnderline by remember(annotation.id) {
+        mutableStateOf(annotation.type == AnnotationType.UNDERLINE || annotation.type == AnnotationType.PDF_UNDERLINE)
+    }
+    var noteText by remember(annotation.id) {
+        mutableStateOf(if (isPdfBlock) "" else annotation.note)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        contentColor = colors.foreground
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("블럭 설정", style = MaterialTheme.typography.titleMedium)
+                RebookChip(
+                    label = "블럭 삭제",
+                    leadingIcon = Icons.Outlined.DeleteOutline,
+                    onClick = {
+                        onDelete(annotation.id)
+                        onDismiss()
+                    }
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(selectedTone.hexLight).copy(alpha = if (asUnderline) 0.22f else 0.45f))
+                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = annotation.excerpt,
+                    color = colors.foreground,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                if (!isPdfBlock) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        RebookChip(label = "밑줄", selected = asUnderline, onClick = { asUnderline = true })
+                        RebookChip(label = "형광펜", selected = !asUnderline, onClick = { asUnderline = false })
+                    }
+                } else {
+                    Text("블럭 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    HighlightTone.entries.forEach { tone ->
+                        val isSelected = selectedTone == tone
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(tone.hexLight).copy(alpha = 0.85f))
+                                .border(
+                                    width = if (isSelected) 2.dp else 1.dp,
+                                    color = if (isSelected) colors.foreground else colors.borderSubtle,
+                                    shape = CircleShape
+                                )
+                                .clickable { selectedTone = tone }
+                        )
+                    }
+                }
+            }
+
+            if (!isPdfBlock) {
+                OutlinedTextField(
+                    value = noteText,
+                    onValueChange = { noteText = it },
+                    placeholder = { Text("메모 수정 / 추가…") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 3
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.accentPrimary)
+                    .clickable {
+                        val updatedType = when {
+                            isPdfBlock -> AnnotationType.PDF_UNDERLINE
+                            noteText.isNotBlank() -> AnnotationType.NOTE
+                            asUnderline -> AnnotationType.UNDERLINE
+                            else -> AnnotationType.HIGHLIGHT
+                        }
+                        onUpdate(
+                            annotation.copy(
+                                type = updatedType,
+                                tone = selectedTone,
+                                note = if (isPdfBlock) annotation.note else noteText.trim()
+                            )
+                        )
+                        onDismiss()
+                    }
+                    .padding(vertical = 11.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = "변경 저장",
                     color = colors.onAccentPrimary,
                     style = MaterialTheme.typography.labelLarge
                 )
