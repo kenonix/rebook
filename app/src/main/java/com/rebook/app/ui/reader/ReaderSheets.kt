@@ -374,18 +374,8 @@ fun TypographySettingsSheet(
                         }
                     }
                     RebookDivider()
-                    SliderRow(
-                        label = "가로 페이지당 문단 수",
-                        valueText = "${settings.pagedParagraphsPerPage}개",
-                        value = settings.pagedParagraphsPerPage.toFloat(),
-                        range = 1f..8f,
-                        onValueChange = { v ->
-                            onUpdateSettings { it.copy(pagedParagraphsPerPage = v.roundToInt().coerceIn(1, 8)) }
-                        }
-                    )
-                    RebookDivider()
                     ToggleRow(
-                        label = "긴 문단 자동 분할 (가로 페이지)",
+                        label = "페이지 끝 문단 이어쓰기 (문단 나누기)",
                         checked = settings.splitLongParagraphsInPaged,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(splitLongParagraphsInPaged = v) } }
                     )
