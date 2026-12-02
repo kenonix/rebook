@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rebook.app.domain.model.HighlightTone
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.ReaderTheme
@@ -205,12 +206,29 @@ fun TypographySettingsSheet(
                 }
             }
 
-            // Paged Reading (가로 페이지 문단 분할 설정)
+            // Paged Reading (가로 페이지 문단 분할 & 넘김 방향 설정)
             RebookCard {
                 Column(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("책 넘김 방향", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PageTurnDirection.entries.forEach { dir ->
+                                RebookChip(
+                                    label = dir.label,
+                                    selected = settings.pageTurnDirection == dir,
+                                    onClick = { onUpdateSettings { it.copy(pageTurnDirection = dir) } }
+                                )
+                            }
+                        }
+                    }
+                    RebookDivider()
                     SliderRow(
                         label = "가로 페이지당 문단 수",
                         valueText = "${settings.pagedParagraphsPerPage}개",

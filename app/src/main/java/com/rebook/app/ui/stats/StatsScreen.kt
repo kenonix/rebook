@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rebook.app.domain.model.AppThemeMode
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookCard
 import com.rebook.app.ui.components.RebookChip
@@ -181,24 +182,46 @@ fun StatsScreen(
                 }
             }
 
-            // Workspace Theme
+            // Workspace Theme & Page Turn Direction
             item {
                 RebookCard {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("Workspace Theme", style = MaterialTheme.typography.titleSmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AppThemeMode.entries.forEach { mode ->
-                                RebookChip(
-                                    label = mode.label,
-                                    selected = state.appThemeMode == mode,
-                                    onClick = { viewModel.setAppTheme(mode) }
-                                )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Workspace Theme", style = MaterialTheme.typography.titleSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                AppThemeMode.entries.forEach { mode ->
+                                    RebookChip(
+                                        label = mode.label,
+                                        selected = state.appThemeMode == mode,
+                                        onClick = { viewModel.setAppTheme(mode) }
+                                    )
+                                }
+                            }
+                        }
+                        RebookDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("책 넘김 방향", style = MaterialTheme.typography.titleSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                PageTurnDirection.entries.forEach { dir ->
+                                    RebookChip(
+                                        label = dir.label,
+                                        selected = state.pageTurnDirection == dir,
+                                        onClick = { viewModel.setPageTurnDirection(dir) }
+                                    )
+                                }
                             }
                         }
                     }

@@ -25,6 +25,11 @@ enum class ReadingMode(val label: String) {
     SCROLL("Scroll")
 }
 
+enum class PageTurnDirection(val label: String) {
+    LTR("오른쪽 넘김"),
+    RTL("왼쪽 넘김")
+}
+
 enum class TextAlignMode(val label: String) {
     LEFT("Left"),
     JUSTIFY("Justify")
@@ -39,6 +44,7 @@ data class ReaderSettings(
     val paragraphSpacingDp: Float = 14f,
     val horizontalMarginDp: Float = 22f,
     val readingMode: ReadingMode = ReadingMode.PAGED,
+    val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR,
     val pagedParagraphsPerPage: Int = 3,
     val splitLongParagraphsInPaged: Boolean = true,
     val pdfTwoPageInLandscape: Boolean = true,

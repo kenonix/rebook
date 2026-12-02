@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.BookFormat
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
@@ -119,6 +120,13 @@ fun ReaderScreen(
             warmthAlpha = state.settings.warmthAlpha,
             volumeKeyNavigation = state.settings.volumeKeyNavigation,
             pdfTwoPageInLandscape = state.settings.pdfTwoPageInLandscape,
+            pageTurnDirection = state.settings.pageTurnDirection,
+            onTogglePageTurnDirection = {
+                viewModel.updateSettings { s ->
+                    val next = if (s.pageTurnDirection == PageTurnDirection.LTR) PageTurnDirection.RTL else PageTurnDirection.LTR
+                    s.copy(pageTurnDirection = next)
+                }
+            },
             onPageChanged = viewModel::onPdfPageChanged,
             onBack = {
                 viewModel.flushReadingSession()
@@ -421,6 +429,29 @@ fun ReaderScreen(
                 val slice = pagedChunks.subList(safeStart, (safeStart + pageSize).coerceAtMost(pagedChunks.size))
 
                 var lastZoneTapAt by remember { mutableLongStateOf(0L) }
+                val isRtl = state.settings.pageTurnDirection == PageTurnDirection.RTL
+
+                fun goPrevPage() {
+                    if (safeStart - pageSize >= 0) {
+                        pagedParagraphStart = safeStart - pageSize
+                        pagedChunks.getOrNull(pagedParagraphStart)?.let {
+                            viewModel.onParagraphVisible(it.originalParagraphIndex)
+                        }
+                    } else {
+                        viewModel.previousChapter()
+                    }
+                }
+
+                fun goNextPage() {
+                    if (safeStart + pageSize < pagedChunks.size) {
+                        pagedParagraphStart = safeStart + pageSize
+                        pagedChunks.getOrNull(pagedParagraphStart)?.let {
+                            viewModel.onParagraphVisible(it.originalParagraphIndex)
+                        }
+                    } else {
+                        viewModel.nextChapter()
+                    }
+                }
 
                 fun handleZoneTap(tapRootX: Float, screenWidthPx: Float) {
                     val now = SystemClock.elapsedRealtime()
@@ -429,26 +460,8 @@ fun ReaderScreen(
 
                     val ratio = if (screenWidthPx > 0f) tapRootX / screenWidthPx else 0.5f
                     when {
-                        ratio < 0.28f -> {
-                            if (safeStart - pageSize >= 0) {
-                                pagedParagraphStart = safeStart - pageSize
-                                pagedChunks.getOrNull(pagedParagraphStart)?.let {
-                                    viewModel.onParagraphVisible(it.originalParagraphIndex)
-                                }
-                            } else {
-                                viewModel.previousChapter()
-                            }
-                        }
-                        ratio > 0.72f -> {
-                            if (safeStart + pageSize < pagedChunks.size) {
-                                pagedParagraphStart = safeStart + pageSize
-                                pagedChunks.getOrNull(pagedParagraphStart)?.let {
-                                    viewModel.onParagraphVisible(it.originalParagraphIndex)
-                                }
-                            } else {
-                                viewModel.nextChapter()
-                            }
-                        }
+                        ratio < 0.28f -> if (isRtl) goNextPage() else goPrevPage()
+                        ratio > 0.72f -> if (isRtl) goPrevPage() else goNextPage()
                         else -> showHud = !showHud
                     }
                 }

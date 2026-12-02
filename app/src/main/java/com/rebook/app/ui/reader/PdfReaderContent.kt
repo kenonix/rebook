@@ -10,6 +10,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -65,7 +66,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rebook.app.domain.model.Book
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.reader.PdfPageCacheEngine
+import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.theme.ReaderSurfaceColors
 
@@ -91,6 +94,8 @@ fun PdfReaderContent(
     warmthAlpha: Float,
     volumeKeyNavigation: Boolean,
     pdfTwoPageInLandscape: Boolean,
+    pageTurnDirection: PageTurnDirection,
+    onTogglePageTurnDirection: () -> Unit,
     onPageChanged: (pageIndex: Int, totalPages: Int) -> Unit,
     onBack: () -> Unit,
     registerVolumeKeyHandler: (((Boolean) -> Boolean)?) -> Unit
@@ -98,6 +103,7 @@ fun PdfReaderContent(
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isRtl = pageTurnDirection == PageTurnDirection.RTL
 
     var showHud by remember { mutableStateOf(false) }
     var invertNight by remember { mutableStateOf(surfaceColors.isDark) }
@@ -221,7 +227,7 @@ fun PdfReaderContent(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(widthPx, pageCount, pageStep, currentPage) {
+                        .pointerInput(widthPx, pageCount, pageStep, currentPage, isRtl) {
                             detectTapGestures(
                                 onTap = { offset ->
                                     val now = SystemClock.elapsedRealtime()
@@ -230,8 +236,8 @@ fun PdfReaderContent(
 
                                     val ratio = if (widthPx > 0f) offset.x / widthPx else 0.5f
                                     when {
-                                        ratio < 0.28f -> goPrev()
-                                        ratio > 0.72f -> goNext()
+                                        ratio < 0.28f -> if (isRtl) goNext() else goPrev()
+                                        ratio > 0.72f -> if (isRtl) goPrev() else goNext()
                                         else -> showHud = !showHud
                                     }
                                 }
@@ -241,41 +247,51 @@ fun PdfReaderContent(
                             scaleX = zoomScale,
                             scaleY = zoomScale
                         )
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                        .padding(horizontal = if (isTwoPageSpread) 0.dp else 4.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     if (isTwoPageSpread) {
-                        val rightPage = currentPage + 1
+                        val firstPage = currentPage
+                        val secondPage = currentPage + 1
+                        val leftPageIndex = if (isRtl) secondPage else firstPage
+                        val rightPageIndex = if (isRtl) firstPage else secondPage
+
                         Row(
                             modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight(),
-                                contentAlignment = Alignment.Center
+                                contentAlignment = Alignment.CenterEnd
                             ) {
-                                FastPdfPageView(
-                                    engine = engine,
-                                    pageIndex = currentPage,
-                                    invertNight = invertNight,
-                                    surfaceColors = surfaceColors
-                                )
+                                if (leftPageIndex in 0 until pageCount) {
+                                    FastPdfPageView(
+                                        engine = engine,
+                                        pageIndex = leftPageIndex,
+                                        invertNight = invertNight,
+                                        surfaceColors = surfaceColors,
+                                        imageAlignment = Alignment.CenterEnd,
+                                        roundedCorners = false
+                                    )
+                                }
                             }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight(),
-                                contentAlignment = Alignment.Center
+                                contentAlignment = Alignment.CenterStart
                             ) {
-                                if (rightPage < pageCount) {
+                                if (rightPageIndex in 0 until pageCount) {
                                     FastPdfPageView(
                                         engine = engine,
-                                        pageIndex = rightPage,
+                                        pageIndex = rightPageIndex,
                                         invertNight = invertNight,
-                                        surfaceColors = surfaceColors
+                                        surfaceColors = surfaceColors,
+                                        imageAlignment = Alignment.CenterStart,
+                                        roundedCorners = false
                                     )
                                 }
                             }
@@ -285,7 +301,9 @@ fun PdfReaderContent(
                             engine = engine,
                             pageIndex = currentPage,
                             invertNight = invertNight,
-                            surfaceColors = surfaceColors
+                            surfaceColors = surfaceColors,
+                            imageAlignment = Alignment.Center,
+                            roundedCorners = true
                         )
                     }
                 }
@@ -369,6 +387,15 @@ fun PdfReaderContent(
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
+                    RebookBadge(
+                        text = if (isRtl) "← 좌넘김" else "우넘김 →",
+                        textColor = surfaceColors.ink,
+                        backgroundColor = surfaceColors.background,
+                        borderColor = surfaceColors.chromeBorder,
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .clickable(onClick = onTogglePageTurnDirection)
+                    )
                     IconButton(onClick = { manualTwoPageOverride = !isTwoPageSpread }) {
                         Icon(
                             imageVector = if (isTwoPageSpread) Icons.Outlined.AutoStories else Icons.Outlined.CropPortrait,
@@ -451,7 +478,9 @@ private fun FastPdfPageView(
     engine: PdfPageCacheEngine,
     pageIndex: Int,
     invertNight: Boolean,
-    surfaceColors: ReaderSurfaceColors
+    surfaceColors: ReaderSurfaceColors,
+    imageAlignment: Alignment = Alignment.Center,
+    roundedCorners: Boolean = true
 ) {
     // Synchronous 0ms cache lookup before launching any coroutine!
     var renderedBitmap by remember(engine, pageIndex) {
@@ -481,16 +510,17 @@ private fun FastPdfPageView(
         Image(
             bitmap = bmp,
             contentDescription = "Page ${pageIndex + 1}",
+            alignment = imageAlignment,
             contentScale = ContentScale.Fit,
             colorFilter = if (invertNight) ColorFilter.colorMatrix(INVERT_COLOR_MATRIX) else null,
             modifier = Modifier
                 .fillMaxSize()
-                .clip(RoundedCornerShape(4.dp))
+                .then(if (roundedCorners) Modifier.clip(RoundedCornerShape(4.dp)) else Modifier)
         )
     } else {
         Box(
             modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
+            contentAlignment = imageAlignment
         ) {
             Text(
                 text = "Page ${pageIndex + 1}",

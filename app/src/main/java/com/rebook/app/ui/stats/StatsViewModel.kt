@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
 import com.rebook.app.domain.model.AppThemeMode
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReadingSession
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -32,7 +33,8 @@ data class StatsUiState(
     val totalHighlights: Int = 0,
     val last7Days: List<DailyActivityPoint> = emptyList(),
     val recentSessions: List<ReadingSession> = emptyList(),
-    val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM
+    val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR
 )
 
 class StatsViewModel(
@@ -80,7 +82,8 @@ class StatsViewModel(
             totalHighlights = annotations.size,
             last7Days = last7,
             recentSessions = sessions.take(12),
-            appThemeMode = settings.appThemeMode
+            appThemeMode = settings.appThemeMode,
+            pageTurnDirection = settings.pageTurnDirection
         )
     }.stateIn(
         scope = viewModelScope,
@@ -97,6 +100,12 @@ class StatsViewModel(
     fun setAppTheme(mode: AppThemeMode) {
         viewModelScope.launch {
             preferences.updateSettings { it.copy(appThemeMode = mode) }
+        }
+    }
+
+    fun setPageTurnDirection(direction: PageTurnDirection) {
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(pageTurnDirection = direction) }
         }
     }
 
