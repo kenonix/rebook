@@ -1329,26 +1329,31 @@ private fun EpubInlineImage(
     filePath: String,
     modifier: Modifier = Modifier
 ) {
-    val bitmap by produceState<ImageBitmap?>(initialValue = epubImageCache.get(filePath), filePath) {
-        if (value == null) {
-            value = withContext(Dispatchers.IO) {
-                runCatching {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(filePath, bounds)
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-                    var sample = 1
-                    while (bounds.outWidth / (sample * 2) >= 1440) {
-                        sample *= 2
-                    }
-                    val opts = BitmapFactory.Options().apply {
-                        inSampleSize = sample
-                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
-                    }
-                    BitmapFactory.decodeFile(filePath, opts)?.asImageBitmap()?.also {
-                        epubImageCache.put(filePath, it)
-                    }
-                }.getOrNull()
-            }
+    var bitmap by remember(filePath) { mutableStateOf<ImageBitmap?>(epubImageCache.get(filePath)) }
+
+    LaunchedEffect(filePath) {
+        val cached = epubImageCache.get(filePath)
+        if (cached != null) {
+            bitmap = cached
+            return@LaunchedEffect
+        }
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(filePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= 1440) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeFile(filePath, opts)?.asImageBitmap()?.also {
+                    epubImageCache.put(filePath, it)
+                }
+            }.getOrNull()
         }
     }
 
