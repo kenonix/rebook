@@ -40,6 +40,7 @@ data class ReaderSettings(
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val readerTheme: ReaderTheme = ReaderTheme.PAPER,
     val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
+    val customFontPath: String? = null,
     val fontSizeSp: Float = 17f,
     val letterSpacingSp: Float = 0f,
     val lineHeightMultiplier: Float = 1.65f,

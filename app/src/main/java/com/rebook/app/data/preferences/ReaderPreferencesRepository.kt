@@ -28,6 +28,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
         val READER_THEME = stringPreferencesKey("reader_theme")
         val FONT_FAMILY = stringPreferencesKey("font_family")
+        val CUSTOM_FONT_PATH = stringPreferencesKey("custom_font_path")
         val FONT_SIZE_SP = floatPreferencesKey("font_size_sp")
         val LETTER_SPACING_SP = floatPreferencesKey("letter_spacing_sp")
         val LINE_HEIGHT_MULTIPLIER = floatPreferencesKey("line_height_multiplier")
@@ -63,6 +64,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 ?: ReaderTheme.PAPER,
             fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
                 ?: ReaderFontFamily.SERIF,
+            customFontPath = prefs[Keys.CUSTOM_FONT_PATH]?.ifBlank { null },
             fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 17f,
             letterSpacingSp = prefs[Keys.LETTER_SPACING_SP] ?: 0f,
             lineHeightMultiplier = prefs[Keys.LINE_HEIGHT_MULTIPLIER] ?: 1.65f,
@@ -103,6 +105,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                     ?: ReaderTheme.PAPER,
                 fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
                     ?: ReaderFontFamily.SERIF,
+                customFontPath = prefs[Keys.CUSTOM_FONT_PATH]?.ifBlank { null },
                 fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 17f,
                 letterSpacingSp = prefs[Keys.LETTER_SPACING_SP] ?: 0f,
                 lineHeightMultiplier = prefs[Keys.LINE_HEIGHT_MULTIPLIER] ?: 1.65f,
@@ -136,6 +139,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.APP_THEME_MODE] = updated.appThemeMode.name
             prefs[Keys.READER_THEME] = updated.readerTheme.name
             prefs[Keys.FONT_FAMILY] = updated.fontFamily.name
+            if (!updated.customFontPath.isNullOrBlank()) prefs[Keys.CUSTOM_FONT_PATH] = updated.customFontPath
+            else prefs.remove(Keys.CUSTOM_FONT_PATH)
             prefs[Keys.FONT_SIZE_SP] = updated.fontSizeSp
             prefs[Keys.LETTER_SPACING_SP] = updated.letterSpacingSp
             prefs[Keys.LINE_HEIGHT_MULTIPLIER] = updated.lineHeightMultiplier

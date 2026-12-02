@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -58,6 +59,7 @@ import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.ReaderTheme
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
+import com.rebook.app.reader.CustomFontItem
 import com.rebook.app.reader.TtsState
 import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookCard
@@ -73,8 +75,10 @@ import kotlin.math.roundToInt
 @Composable
 fun TypographySettingsSheet(
     settings: ReaderSettings,
+    customFonts: List<CustomFontItem>,
     isAutoScrolling: Boolean,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
+    onImportFontFolder: () -> Unit,
     onPickBackgroundImage: () -> Unit,
     onClearBackgroundImage: () -> Unit,
     onToggleAutoScroll: () -> Unit,
@@ -221,28 +225,56 @@ fun TypographySettingsSheet(
                 }
             }
 
-            // Font Family & Reading Mode
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RebookSectionHeader(title = "폰트")
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        ReaderFontFamily.entries.forEach { family ->
-                            RebookChip(
-                                label = family.label,
-                                selected = settings.fontFamily == family,
-                                onClick = { onUpdateSettings { it.copy(fontFamily = family) } }
-                            )
-                        }
+            // Font Family (Built-in + External TTF/OTF Folder) & Reading Mode
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RebookSectionHeader(
+                        title = "폰트 (${customFonts.size}개 외부 폰트)",
+                        modifier = Modifier.weight(1f)
+                    )
+                    RebookChip(
+                        label = "폰트 폴더 (TTF/OTF)",
+                        leadingIcon = Icons.Outlined.FolderOpen,
+                        onClick = onImportFontFolder
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ReaderFontFamily.entries.forEach { family ->
+                        RebookChip(
+                            label = family.label,
+                            selected = settings.customFontPath == null && settings.fontFamily == family,
+                            onClick = {
+                                onUpdateSettings { it.copy(fontFamily = family, customFontPath = null) }
+                            }
+                        )
+                    }
+                    customFonts.forEach { fontItem ->
+                        RebookChip(
+                            label = "${fontItem.displayName} (${fontItem.formatLabel})",
+                            selected = settings.customFontPath == fontItem.filePath,
+                            onClick = {
+                                onUpdateSettings { it.copy(customFontPath = fontItem.filePath) }
+                            }
+                        )
                     }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RebookSectionHeader(title = "보기 방식")
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("보기 방식", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ReadingMode.entries.forEach { mode ->
                             RebookChip(

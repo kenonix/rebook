@@ -75,6 +75,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,6 +104,7 @@ import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
+import com.rebook.app.reader.CustomFontManager
 import com.rebook.app.reader.TextFormatter
 import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookDivider
@@ -110,6 +112,7 @@ import com.rebook.app.ui.components.RebookProgressBar
 import com.rebook.app.ui.theme.toSurfaceColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -162,6 +165,31 @@ fun ReaderScreen(
     var showNewPostItDialog by remember { mutableStateOf(false) }
     var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
     var selectedParagraphForAction by remember { mutableStateOf<Pair<Int, String>?>(null) }
+
+    val scope = rememberCoroutineScope()
+    var customFonts by remember { mutableStateOf(CustomFontManager.listInstalledFonts(context)) }
+
+    val fontFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            scope.launch {
+                CustomFontManager.importFontFolder(context, treeUri)
+                    .onSuccess { count ->
+                        val updated = CustomFontManager.listInstalledFonts(context)
+                        customFonts = updated
+                        if (count > 0) {
+                            Toast.makeText(context, "${count}개 폰트(TTF/OTF)를 불러왔습니다", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "폴더에 TTF/OTF 폰트 파일이 없습니다", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(context, "폰트 불러오기 실패: ${err.message.orEmpty()}", Toast.LENGTH_SHORT).show()
+                    }
+            }
+        }
+    }
 
     val bgImagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -290,7 +318,10 @@ fun ReaderScreen(
         }
     }
 
-    val fontFamily = when (state.settings.fontFamily) {
+    val customFontFamily = remember(state.settings.customFontPath) {
+        CustomFontManager.loadFontFamily(state.settings.customFontPath)
+    }
+    val fontFamily = customFontFamily ?: when (state.settings.fontFamily) {
         ReaderFontFamily.SANS -> FontFamily.SansSerif
         ReaderFontFamily.SERIF -> FontFamily.Serif
         ReaderFontFamily.MONO -> FontFamily.Monospace
@@ -859,8 +890,10 @@ fun ReaderScreen(
     if (showTypographySheet) {
         TypographySettingsSheet(
             settings = state.settings,
+            customFonts = customFonts,
             isAutoScrolling = state.isAutoScrolling,
             onUpdateSettings = viewModel::updateSettings,
+            onImportFontFolder = { fontFolderPicker.launch(null) },
             onPickBackgroundImage = { bgImagePicker.launch(arrayOf("image/*")) },
             onClearBackgroundImage = viewModel::clearBackgroundImage,
             onToggleAutoScroll = viewModel::toggleAutoScroll,
