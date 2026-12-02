@@ -1,5 +1,6 @@
 package com.rebook.app.ui.reader
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -10,6 +11,7 @@ import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.Chapter
 import com.rebook.app.domain.model.HighlightTone
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.SearchHit
 import com.rebook.app.reader.TtsController
@@ -30,6 +32,7 @@ data class ReaderUiState(
     val currentParagraphIndex: Int = 0,
     val annotations: List<BookAnnotation> = emptyList(),
     val settings: ReaderSettings = ReaderSettings(),
+    val effectivePageTurnDirection: PageTurnDirection = PageTurnDirection.LTR,
     val ttsState: TtsState = TtsState(),
     val isAutoScrolling: Boolean = false,
     val searchQuery: String = "",
@@ -95,7 +98,7 @@ class ReaderViewModel(
         repository.observeBook(bookId),
         repository.observeChapters(bookId),
         repository.observeAnnotationsForBook(bookId),
-        preferences.settingsFlow,
+        combine(preferences.settingsFlow, repository.folderSettingsFlow) { s, f -> s to f },
         combine(
             currentChapterIndexFlow,
             currentParagraphIndexFlow,
@@ -107,7 +110,8 @@ class ReaderViewModel(
         ) { chIdx, pIdx, tts, autoScroll, se ->
             ReaderVolatileState(chIdx, pIdx, tts, autoScroll, se.query, se.hits, se.active, se.error)
         }
-    ) { book, chapters, annotations, settings, v ->
+    ) { book, chapters, annotations, settingsPair, v ->
+        val (settings, folderSettings) = settingsPair
         if (book != null && !initializedPosition && chapters.isNotEmpty()) {
             initializedPosition = true
             val safeCh = book.currentChapterIndex.coerceIn(0, chapters.lastIndex)
@@ -115,6 +119,7 @@ class ReaderViewModel(
             currentChapterIndexFlow.value = safeCh
             currentParagraphIndexFlow.value = safeP
         }
+        val effectiveDir = repository.resolveEffectiveDirection(book, folderSettings, settings.pageTurnDirection)
         ReaderUiState(
             book = book,
             chapters = chapters,
@@ -122,6 +127,7 @@ class ReaderViewModel(
             currentParagraphIndex = v.paragraphIndex,
             annotations = annotations,
             settings = settings,
+            effectivePageTurnDirection = effectiveDir,
             ttsState = v.ttsState,
             isAutoScrolling = v.isAutoScrolling,
             searchQuery = v.searchQuery,
@@ -230,12 +236,17 @@ class ReaderViewModel(
         paragraphIndex: Int,
         excerpt: String,
         tone: HighlightTone,
-        note: String
+        note: String,
+        asUnderline: Boolean = false
     ) {
         val state = uiState.value
         val book = state.book ?: return
         val chapter = state.currentChapter ?: return
-        val type = if (note.isNotBlank()) AnnotationType.NOTE else AnnotationType.HIGHLIGHT
+        val type = when {
+            note.isNotBlank() -> AnnotationType.NOTE
+            asUnderline -> AnnotationType.UNDERLINE
+            else -> AnnotationType.HIGHLIGHT
+        }
         viewModelScope.launch {
             repository.addAnnotation(
                 BookAnnotation(
@@ -251,6 +262,82 @@ class ReaderViewModel(
                     createdAt = System.currentTimeMillis()
                 )
             )
+        }
+    }
+
+    fun addPostItNote(
+        chapterOrPageIndex: Int,
+        paragraphIndex: Int,
+        locationTitle: String,
+        noteText: String,
+        tone: HighlightTone
+    ) {
+        val book = uiState.value.book ?: return
+        viewModelScope.launch {
+            repository.addAnnotation(
+                BookAnnotation(
+                    bookId = book.id,
+                    bookTitle = book.title,
+                    chapterIndex = chapterOrPageIndex,
+                    chapterTitle = locationTitle,
+                    paragraphIndex = paragraphIndex,
+                    type = AnnotationType.POST_IT,
+                    excerpt = noteText.take(160),
+                    note = noteText.trim(),
+                    tone = tone,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun addPdfUnderlineRegion(
+        pageIndex: Int,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        tone: HighlightTone
+    ) {
+        val book = uiState.value.book ?: return
+        val encodedRect = String.format("%.4f,%.4f,%.4f,%.4f", x1, y1, x2, y2)
+        viewModelScope.launch {
+            repository.addAnnotation(
+                BookAnnotation(
+                    bookId = book.id,
+                    bookTitle = book.title,
+                    chapterIndex = pageIndex,
+                    chapterTitle = "Page ${pageIndex + 1}",
+                    paragraphIndex = 0,
+                    type = AnnotationType.PDF_UNDERLINE,
+                    excerpt = "PDF 밑줄 (Page ${pageIndex + 1})",
+                    note = encodedRect,
+                    tone = tone,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun toggleBookPageTurnDirection() {
+        val currentEffective = uiState.value.effectivePageTurnDirection
+        val next = if (currentEffective == PageTurnDirection.LTR) PageTurnDirection.RTL else PageTurnDirection.LTR
+        viewModelScope.launch {
+            repository.setBookPageTurnDirection(bookId, next)
+        }
+    }
+
+    fun setBackgroundImage(uri: Uri) {
+        viewModelScope.launch {
+            repository.saveBackgroundImage(uri).onSuccess { path ->
+                preferences.updateSettings { it.copy(backgroundImagePath = path) }
+            }
+        }
+    }
+
+    fun clearBackgroundImage() {
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(backgroundImagePath = null) }
         }
     }
 

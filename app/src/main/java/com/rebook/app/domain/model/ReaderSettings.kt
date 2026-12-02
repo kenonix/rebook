@@ -15,9 +15,10 @@ enum class ReaderTheme(val label: String) {
 }
 
 enum class ReaderFontFamily(val label: String) {
-    SANS("Sans"),
-    SERIF("Serif"),
-    MONO("Mono")
+    SANS("고딕"),
+    SERIF("명조"),
+    MONO("고정폭"),
+    CURSIVE("필기체")
 }
 
 enum class ReadingMode(val label: String) {
@@ -40,9 +41,14 @@ data class ReaderSettings(
     val readerTheme: ReaderTheme = ReaderTheme.PAPER,
     val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
     val fontSizeSp: Float = 17f,
+    val letterSpacingSp: Float = 0f,
     val lineHeightMultiplier: Float = 1.65f,
     val paragraphSpacingDp: Float = 14f,
     val horizontalMarginDp: Float = 22f,
+    val verticalMarginDp: Float = 48f,
+    val customBackgroundHex: Long? = null,
+    val customTextColorHex: Long? = null,
+    val backgroundImagePath: String? = null,
     val readingMode: ReadingMode = ReadingMode.PAGED,
     val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR,
     val pagedParagraphsPerPage: Int = 3,

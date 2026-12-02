@@ -8,6 +8,7 @@ import com.rebook.app.data.local.dao.BookDao
 import com.rebook.app.data.local.dao.ReadingSessionDao
 import com.rebook.app.data.local.entity.BookEntity
 import com.rebook.app.data.local.entity.ChapterEntity
+import com.rebook.app.data.local.entity.FolderSettingsEntity
 import com.rebook.app.data.local.entity.ReadingSessionEntity
 import com.rebook.app.data.local.entity.toDomain
 import com.rebook.app.data.local.entity.toEntity
@@ -19,6 +20,7 @@ import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.Chapter
 import com.rebook.app.domain.model.HighlightTone
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReadingSession
 import com.rebook.app.domain.model.SearchHit
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +52,14 @@ class LibraryRepository(
     private val sessionDao: ReadingSessionDao
 ) {
     val booksFlow: Flow<List<Book>> = bookDao.observeAllBooks().map { list -> list.map { it.toDomain() } }
+    val folderSettingsFlow: Flow<Map<String, PageTurnDirection>> =
+        bookDao.observeAllFolderSettings().map { list ->
+            list.mapNotNull { entity ->
+                runCatching { PageTurnDirection.valueOf(entity.pageTurnDirection) }.getOrNull()?.let {
+                    entity.folderPath.trim('/') to it
+                }
+            }.toMap()
+        }
     val allAnnotationsFlow: Flow<List<BookAnnotation>> =
         annotationDao.observeAllAnnotations().map { list -> list.map { it.toDomain() } }
     val sessionsFlow: Flow<List<ReadingSession>> =
@@ -322,6 +332,51 @@ class LibraryRepository(
 
     suspend fun updateCollection(bookId: Long, collection: String) = withContext(Dispatchers.IO) {
         bookDao.updateCollection(bookId, collection.trim().ifBlank { "Inbox" })
+    }
+
+    suspend fun setBookPageTurnDirection(bookId: Long, direction: PageTurnDirection?) = withContext(Dispatchers.IO) {
+        bookDao.updateBookPageTurnDirection(bookId, direction?.name)
+    }
+
+    suspend fun setFolderPageTurnDirection(folderPath: String, direction: PageTurnDirection?) = withContext(Dispatchers.IO) {
+        val cleanPath = folderPath.trim('/')
+        if (direction == null) {
+            bookDao.deleteFolderSettings(cleanPath)
+        } else {
+            bookDao.upsertFolderSettings(FolderSettingsEntity(cleanPath, direction.name))
+        }
+    }
+
+    fun resolveEffectiveDirection(
+        book: Book?,
+        folderSettings: Map<String, PageTurnDirection>,
+        globalDefault: PageTurnDirection
+    ): PageTurnDirection {
+        if (book == null) return globalDefault
+        book.pageTurnDirectionOverride?.let { return it }
+        val normalizedPath = book.folderPath.trim('/')
+        if (normalizedPath.isNotEmpty()) {
+            // Longest matching folder path wins (e.g. "Library/Manga/OnePiece" -> "Library/Manga" -> "Library")
+            var cursor = normalizedPath
+            while (cursor.isNotEmpty()) {
+                folderSettings[cursor]?.let { return it }
+                cursor = if ('/' in cursor) cursor.substringBeforeLast('/') else ""
+            }
+        }
+        return folderSettings[""] ?: globalDefault
+    }
+
+    suspend fun saveBackgroundImage(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = java.io.File(context.filesDir, "backgrounds").apply { if (!exists()) mkdirs() }
+            val outFile = java.io.File(dir, "reader_bg_${System.currentTimeMillis()}.jpg")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                java.io.FileOutputStream(outFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: error("Cannot open selected image.")
+            outFile.absolutePath
+        }
     }
 
     suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {

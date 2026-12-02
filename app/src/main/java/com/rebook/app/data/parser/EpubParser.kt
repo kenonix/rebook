@@ -214,14 +214,75 @@ object EpubParser {
             )
         }
 
+        // Merge ultra-short spine fragments (< 450 chars) so chapters are never awkwardly 1-2 lines long
+        val mergedChapters = mergeShortChapters(chapters)
+
         return ParsedBook(
             title = title,
             author = author,
             format = BookFormat.EPUB,
             fileSizeBytes = fileSizeBytes,
-            chapters = chapters,
+            chapters = mergedChapters,
             coverPath = coverPath
         )
+    }
+
+    private fun mergeShortChapters(raw: List<ParsedChapter>): List<ParsedChapter> {
+        if (raw.size <= 1) return raw
+        val merged = mutableListOf<ParsedChapter>()
+        var accTitle: String? = null
+        val accContent = StringBuilder()
+
+        fun flush() {
+            val text = accContent.toString().trim()
+            if (text.isNotEmpty()) {
+                val idx = merged.size
+                merged.add(
+                    ParsedChapter(
+                        index = idx,
+                        title = accTitle?.ifBlank { null } ?: "Chapter ${idx + 1}",
+                        content = text,
+                        wordCount = BookImportDispatcher.countWords(text)
+                    )
+                )
+            }
+            accTitle = null
+            accContent.clear()
+        }
+
+        for (ch in raw) {
+            val trimmed = ch.content.trim()
+            if (trimmed.isEmpty()) continue
+
+            if (accContent.isEmpty()) {
+                accTitle = ch.title
+                accContent.append(trimmed)
+                if (accContent.length >= 600) {
+                    flush()
+                }
+            } else {
+                // If accumulated chunk is still very short (< 600 chars), attach next fragment
+                if (accContent.length < 600 || trimmed.length < 350) {
+                    accContent.append("\n\n")
+                    if (ch.title.isNotBlank() && !ch.title.startsWith("Chapter ") && !trimmed.startsWith(ch.title)) {
+                        accContent.append(ch.title).append("\n\n")
+                    }
+                    accContent.append(trimmed)
+                    if (accContent.length >= 900) {
+                        flush()
+                    }
+                } else {
+                    flush()
+                    accTitle = ch.title
+                    accContent.append(trimmed)
+                    if (accContent.length >= 600) {
+                        flush()
+                    }
+                }
+            }
+        }
+        flush()
+        return if (merged.isNotEmpty()) merged else raw
     }
 
     private fun isTextOrXmlEntry(lowerName: String): Boolean {
@@ -359,7 +420,7 @@ object EpubParser {
     }
 
     private fun stripHtmlToParagraphs(html: String): String {
-        val body = Regex("<body[^>]*>(.*?)</body>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val body = Regex("<body[^>]*>(.*)</body>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             .find(html)?.groupValues?.getOrNull(1)
             ?: html.replace(Regex("<head[^>]*>.*?</head>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
 
@@ -367,6 +428,8 @@ object EpubParser {
             .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
             .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
             .replace(Regex("<svg[^>]*>.*?</svg>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+            .replace(Regex("<rt[^>]*>.*?</rt>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+            .replace(Regex("<rp[^>]*>.*?</rp>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
 
         val withBreaks = withoutNoise
             .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")

@@ -8,6 +8,7 @@ import androidx.room.Transaction
 import androidx.room.Update
 import com.rebook.app.data.local.entity.BookEntity
 import com.rebook.app.data.local.entity.ChapterEntity
+import com.rebook.app.data.local.entity.FolderSettingsEntity
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -81,6 +82,21 @@ interface BookDao {
 
     @Query("UPDATE books SET collection = :collection WHERE id = :bookId")
     suspend fun updateCollection(bookId: Long, collection: String)
+
+    @Query("UPDATE books SET pageTurnDirectionOverride = :direction WHERE id = :bookId")
+    suspend fun updateBookPageTurnDirection(bookId: Long, direction: String?)
+
+    @Query("SELECT * FROM folder_settings")
+    fun observeAllFolderSettings(): Flow<List<FolderSettingsEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFolderSettings(settings: FolderSettingsEntity)
+
+    @Query("DELETE FROM folder_settings WHERE folderPath = :folderPath")
+    suspend fun deleteFolderSettings(folderPath: String)
+
+    @Query("DELETE FROM chapters WHERE bookId = :bookId")
+    suspend fun deleteChaptersForBook(bookId: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertChapters(chapters: List<ChapterEntity>)

@@ -10,7 +10,10 @@ enum class BookFormat(val label: String) {
 enum class AnnotationType {
     BOOKMARK,
     HIGHLIGHT,
-    NOTE
+    UNDERLINE,
+    NOTE,
+    POST_IT,
+    PDF_UNDERLINE
 }
 
 enum class HighlightTone(val label: String, val hexLight: Long, val hexDark: Long) {
@@ -74,6 +77,7 @@ data class Book(
     val isFavorite: Boolean = false,
     val isCompleted: Boolean = false,
     val isContentParsed: Boolean = true,
+    val pageTurnDirectionOverride: PageTurnDirection? = null,
     val addedAt: Long = System.currentTimeMillis(),
     val lastReadAt: Long = 0L,
     val sourceUri: String? = null

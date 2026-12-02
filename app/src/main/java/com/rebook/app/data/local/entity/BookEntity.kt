@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.BookFormat
+import com.rebook.app.domain.model.PageTurnDirection
 
 @Entity(tableName = "books")
 data class BookEntity(
@@ -24,6 +25,7 @@ data class BookEntity(
     val isFavorite: Boolean,
     val isCompleted: Boolean,
     val isContentParsed: Boolean = true,
+    val pageTurnDirectionOverride: String? = null,
     val addedAt: Long,
     val lastReadAt: Long,
     val sourceUri: String?
@@ -47,6 +49,7 @@ fun BookEntity.toDomain(): Book = Book(
     isFavorite = isFavorite,
     isCompleted = isCompleted,
     isContentParsed = isContentParsed,
+    pageTurnDirectionOverride = pageTurnDirectionOverride?.let { runCatching { PageTurnDirection.valueOf(it) }.getOrNull() },
     addedAt = addedAt,
     lastReadAt = lastReadAt,
     sourceUri = sourceUri
@@ -70,6 +73,7 @@ fun Book.toEntity(): BookEntity = BookEntity(
     isFavorite = isFavorite,
     isCompleted = isCompleted,
     isContentParsed = isContentParsed,
+    pageTurnDirectionOverride = pageTurnDirectionOverride?.name,
     addedAt = addedAt,
     lastReadAt = lastReadAt,
     sourceUri = sourceUri

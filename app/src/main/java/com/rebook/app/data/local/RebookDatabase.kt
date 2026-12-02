@@ -10,6 +10,7 @@ import com.rebook.app.data.local.dao.ReadingSessionDao
 import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
 import com.rebook.app.data.local.entity.ChapterEntity
+import com.rebook.app.data.local.entity.FolderSettingsEntity
 import com.rebook.app.data.local.entity.ReadingSessionEntity
 
 @Database(
@@ -17,9 +18,10 @@ import com.rebook.app.data.local.entity.ReadingSessionEntity
         BookEntity::class,
         ChapterEntity::class,
         AnnotationEntity::class,
-        ReadingSessionEntity::class
+        ReadingSessionEntity::class,
+        FolderSettingsEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class RebookDatabase : RoomDatabase() {

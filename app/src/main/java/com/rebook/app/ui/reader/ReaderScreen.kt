@@ -5,16 +5,20 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,6 +57,7 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -68,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,7 +81,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
@@ -88,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rebook.app.domain.model.AnnotationType
+import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.BookFormat
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
@@ -98,7 +108,9 @@ import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookProgressBar
 import com.rebook.app.ui.theme.toSurfaceColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -109,24 +121,29 @@ fun ReaderScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val surfaceColors = state.settings.readerTheme.toSurfaceColors()
+    val baseSurfaceColors = state.settings.readerTheme.toSurfaceColors()
+    val surfaceColors = baseSurfaceColors.copy(
+        background = state.settings.customBackgroundHex?.let { Color(it) } ?: baseSurfaceColors.background,
+        ink = state.settings.customTextColorHex?.let { Color(it) } ?: baseSurfaceColors.ink
+    )
 
     // Dedicated native PDF reader surface when opening PDF documents
     val loadedBook = state.book
     if (loadedBook != null && loadedBook.format == BookFormat.PDF) {
         PdfReaderContent(
             book = loadedBook,
+            annotations = state.annotations,
             surfaceColors = surfaceColors,
             warmthAlpha = state.settings.warmthAlpha,
             volumeKeyNavigation = state.settings.volumeKeyNavigation,
             pdfTwoPageInLandscape = state.settings.pdfTwoPageInLandscape,
-            pageTurnDirection = state.settings.pageTurnDirection,
-            onTogglePageTurnDirection = {
-                viewModel.updateSettings { s ->
-                    val next = if (s.pageTurnDirection == PageTurnDirection.LTR) PageTurnDirection.RTL else PageTurnDirection.LTR
-                    s.copy(pageTurnDirection = next)
-                }
+            pageTurnDirection = state.effectivePageTurnDirection,
+            onTogglePageTurnDirection = viewModel::toggleBookPageTurnDirection,
+            onAddPdfUnderline = viewModel::addPdfUnderlineRegion,
+            onAddPostIt = { pageIdx, text, tone ->
+                viewModel.addPostItNote(pageIdx, 0, "Page ${pageIdx + 1}", text, tone)
             },
+            onDeleteAnnotation = viewModel::deleteAnnotation,
             onPageChanged = viewModel::onPdfPageChanged,
             onBack = {
                 viewModel.flushReadingSession()
@@ -142,7 +159,26 @@ fun ReaderScreen(
     var showTtsSheet by remember { mutableStateOf(false) }
     var showContentsSheet by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
+    var showNewPostItDialog by remember { mutableStateOf(false) }
+    var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
     var selectedParagraphForAction by remember { mutableStateOf<Pair<Int, String>?>(null) }
+
+    val bgImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setBackgroundImage(uri)
+        }
+    }
+
+    val bgBitmap by produceState<ImageBitmap?>(initialValue = null, state.settings.backgroundImagePath) {
+        val path = state.settings.backgroundImagePath
+        value = if (!path.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+            }
+        } else null
+    }
 
     val listState = rememberLazyListState()
     var pagedParagraphStart by remember(state.currentChapterIndex) { mutableIntStateOf(0) }
@@ -258,17 +294,34 @@ fun ReaderScreen(
         ReaderFontFamily.SANS -> FontFamily.SansSerif
         ReaderFontFamily.SERIF -> FontFamily.Serif
         ReaderFontFamily.MONO -> FontFamily.Monospace
+        ReaderFontFamily.CURSIVE -> FontFamily.Cursive
     }
     val textAlign = when (state.settings.textAlignMode) {
         TextAlignMode.LEFT -> TextAlign.Start
         TextAlignMode.JUSTIFY -> TextAlign.Justify
     }
+    val isRtl = state.effectivePageTurnDirection == PageTurnDirection.RTL
+    val letterSpacingSp = state.settings.letterSpacingSp.sp
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(surfaceColors.background)
     ) {
+        bgBitmap?.let { bmp ->
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            // Subtle legibility scrim over custom background image
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(surfaceColors.background.copy(alpha = 0.55f))
+            )
+        }
         if (state.errorMessage != null) {
             Column(
                 modifier = Modifier
@@ -317,6 +370,9 @@ fun ReaderScreen(
             val chapterAnnotations = remember(state.annotations, state.currentChapterIndex) {
                 state.annotations.filter { it.chapterIndex == state.currentChapterIndex }
             }
+            val chapterPostIts = remember(chapterAnnotations) {
+                chapterAnnotations.filter { it.type == AnnotationType.POST_IT }
+            }
 
             if (state.settings.readingMode == ReadingMode.SCROLL) {
                 LazyColumn(
@@ -330,8 +386,8 @@ fun ReaderScreen(
                     contentPadding = PaddingValues(
                         start = state.settings.horizontalMarginDp.dp,
                         end = state.settings.horizontalMarginDp.dp,
-                        top = 88.dp,
-                        bottom = 112.dp
+                        top = (state.settings.verticalMarginDp + 36f).dp,
+                        bottom = (state.settings.verticalMarginDp + 52f).dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
                 ) {
@@ -355,25 +411,24 @@ fun ReaderScreen(
                     }
 
                     itemsIndexed(paragraphs, key = { idx, _ -> "${chapter.index}_$idx" }) { idx, paragraph ->
-                        val highlight = chapterAnnotations.firstOrNull {
-                            it.paragraphIndex == idx && it.type != AnnotationType.BOOKMARK
+                        val paraAnns = chapterAnnotations.filter {
+                            it.paragraphIndex == idx && it.type != AnnotationType.BOOKMARK && it.type != AnnotationType.POST_IT
                         }
+                        val noteAnn = paraAnns.firstOrNull { it.note.isNotBlank() }
                         val isTtsActive = state.ttsState.isSpeaking && state.ttsState.currentParagraphIndex == idx
                         val focusAlpha = if (state.settings.focusMode) {
                             if (idx == state.currentParagraphIndex || isTtsActive) 1f else 0.34f
                         } else 1f
 
-                        val bgColor = when {
-                            isTtsActive -> surfaceColors.chromeSurface
-                            highlight != null -> Color(if (surfaceColors.isDark) highlight.tone.hexDark else highlight.tone.hexLight)
-                            else -> Color.Transparent
-                        }
+                        val bgColor = if (isTtsActive) surfaceColors.chromeSurface else Color.Transparent
 
-                        val formatted = remember(paragraph, state.settings.bionicReading, state.activeHighlightQuery) {
+                        val formatted = remember(paragraph, state.settings.bionicReading, state.activeHighlightQuery, paraAnns, surfaceColors.isDark) {
                             TextFormatter.formatParagraph(
                                 text = paragraph,
                                 bionicReading = state.settings.bionicReading,
-                                highlightQuery = state.activeHighlightQuery
+                                highlightQuery = state.activeHighlightQuery,
+                                annotations = paraAnns,
+                                isDarkSurface = surfaceColors.isDark
                             )
                         }
 
@@ -397,13 +452,14 @@ fun ReaderScreen(
                                 color = surfaceColors.ink,
                                 fontFamily = fontFamily,
                                 fontSize = state.settings.fontSizeSp.sp,
+                                letterSpacing = letterSpacingSp,
                                 lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
                                 textAlign = textAlign
                             )
-                            if (highlight != null && highlight.note.isNotBlank()) {
+                            if (noteAnn != null) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "Note: ${highlight.note}",
+                                    text = "Note: ${noteAnn.note}",
                                     color = surfaceColors.mutedInk,
                                     style = MaterialTheme.typography.labelMedium
                                 )
@@ -429,7 +485,6 @@ fun ReaderScreen(
                 val slice = pagedChunks.subList(safeStart, (safeStart + pageSize).coerceAtMost(pagedChunks.size))
 
                 var lastZoneTapAt by remember { mutableLongStateOf(0L) }
-                val isRtl = state.settings.pageTurnDirection == PageTurnDirection.RTL
 
                 fun goPrevPage() {
                     if (safeStart - pageSize >= 0) {
@@ -489,8 +544,8 @@ fun ReaderScreen(
                             .padding(
                                 start = state.settings.horizontalMarginDp.dp,
                                 end = state.settings.horizontalMarginDp.dp,
-                                top = 84.dp,
-                                bottom = 76.dp
+                                top = (state.settings.verticalMarginDp + 30f).dp,
+                                bottom = (state.settings.verticalMarginDp + 30f).dp
                             ),
                         verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
                     ) {
@@ -504,19 +559,18 @@ fun ReaderScreen(
                             )
                         }
                         slice.forEach { chunk ->
-                            val highlight = chapterAnnotations.firstOrNull {
-                                it.paragraphIndex == chunk.originalParagraphIndex && it.type != AnnotationType.BOOKMARK
+                            val paraAnns = chapterAnnotations.filter {
+                                it.paragraphIndex == chunk.originalParagraphIndex &&
+                                    it.type != AnnotationType.BOOKMARK &&
+                                    it.type != AnnotationType.POST_IT
                             }
-                            val bgColor = if (highlight != null) {
-                                Color(if (surfaceColors.isDark) highlight.tone.hexDark else highlight.tone.hexLight)
-                            } else {
-                                Color.Transparent
-                            }
-                            val formatted = remember(chunk.text, state.settings.bionicReading, state.activeHighlightQuery) {
+                            val formatted = remember(chunk.text, state.settings.bionicReading, state.activeHighlightQuery, paraAnns, surfaceColors.isDark) {
                                 TextFormatter.formatParagraph(
                                     text = chunk.text,
                                     bionicReading = state.settings.bionicReading,
-                                    highlightQuery = state.activeHighlightQuery
+                                    highlightQuery = state.activeHighlightQuery,
+                                    annotations = paraAnns,
+                                    isDarkSurface = surfaceColors.isDark
                                 )
                             }
                             var itemRootX by remember { mutableStateOf(0f) }
@@ -525,14 +579,13 @@ fun ReaderScreen(
                                 color = surfaceColors.ink,
                                 fontFamily = fontFamily,
                                 fontSize = state.settings.fontSizeSp.sp,
+                                letterSpacing = letterSpacingSp,
                                 lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
                                 textAlign = textAlign,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(bgColor)
                                     .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
-                                    .pointerInput(chunk, safeStart, pageSize, screenWidthPx) {
+                                    .pointerInput(chunk, safeStart, pageSize, screenWidthPx, isRtl) {
                                         detectTapGestures(
                                             onTap = { localOffset ->
                                                 handleZoneTap(itemRootX + localOffset.x, screenWidthPx)
@@ -542,10 +595,43 @@ fun ReaderScreen(
                                             }
                                         )
                                     }
-                                    .padding(
-                                        horizontal = if (bgColor != Color.Transparent) 6.dp else 0.dp,
-                                        vertical = if (bgColor != Color.Transparent) 4.dp else 0.dp
-                                    )
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Floating Post-it sticky note chips for current chapter
+            if (chapterPostIts.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = if (showHud) 68.dp else 14.dp, end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    chapterPostIts.forEach { postIt ->
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(postIt.tone.hexLight).copy(alpha = 0.92f))
+                                .border(1.dp, Color.Black.copy(alpha = 0.18f), RoundedCornerShape(8.dp))
+                                .clickable { viewingPostIt = postIt }
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.StickyNote2,
+                                contentDescription = "Post-it",
+                                tint = Color(0xFF18181B),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = postIt.note.take(18),
+                                color = Color(0xFF18181B),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
                             )
                         }
                     }
@@ -661,14 +747,27 @@ fun ReaderScreen(
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
-                        IconButton(onClick = { showSearchDialog = true }) {
-                            Icon(Icons.Outlined.Search, contentDescription = "Search", tint = surfaceColors.ink)
+                        RebookBadge(
+                            text = if (isRtl) "← 좌넘김" else "우넘김 →",
+                            textColor = surfaceColors.ink,
+                            backgroundColor = surfaceColors.background,
+                            borderColor = surfaceColors.chromeBorder,
+                            modifier = Modifier
+                                .padding(end = 2.dp)
+                                .clickable(onClick = viewModel::toggleBookPageTurnDirection)
+                        )
+                        IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.StickyNote2, contentDescription = "Post-it", tint = surfaceColors.ink, modifier = Modifier.size(20.dp))
                         }
-                        IconButton(onClick = viewModel::toggleBookmarkAtCurrent) {
+                        IconButton(onClick = { showSearchDialog = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.Search, contentDescription = "Search", tint = surfaceColors.ink, modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(onClick = viewModel::toggleBookmarkAtCurrent, modifier = Modifier.size(36.dp)) {
                             Icon(
                                 imageVector = if (state.isCurrentParagraphBookmarked) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
                                 contentDescription = "Bookmark",
-                                tint = surfaceColors.ink
+                                tint = surfaceColors.ink,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -762,6 +861,8 @@ fun ReaderScreen(
             settings = state.settings,
             isAutoScrolling = state.isAutoScrolling,
             onUpdateSettings = viewModel::updateSettings,
+            onPickBackgroundImage = { bgImagePicker.launch(arrayOf("image/*")) },
+            onClearBackgroundImage = viewModel::clearBackgroundImage,
             onToggleAutoScroll = viewModel::toggleAutoScroll,
             onDismiss = { showTypographySheet = false }
         )
@@ -807,25 +908,63 @@ fun ReaderScreen(
         ParagraphActionSheet(
             paragraphIndex = pIdx,
             paragraphText = pText,
-            onHighlightAndNote = { tone, note ->
-                viewModel.addHighlightOrNote(pIdx, pText, tone, note)
+            onHighlightOrUnderline = { selectedBlock, tone, note, asUnderline ->
+                viewModel.addHighlightOrNote(pIdx, selectedBlock, tone, note, asUnderline)
             },
+            onOpenPostIt = { showNewPostItDialog = true },
             onBookmark = {
                 viewModel.onParagraphVisible(pIdx)
                 viewModel.toggleBookmarkAtCurrent()
             },
             onSpeakFromHere = { viewModel.startTtsFrom(pIdx) },
-            onCopy = {
+            onCopy = { copiedText ->
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Rebook excerpt", pText))
-                Toast.makeText(context, "Copied paragraph", Toast.LENGTH_SHORT).show()
+                cm.setPrimaryClip(ClipData.newPlainText("Rebook excerpt", copiedText))
+                Toast.makeText(context, "선택한 텍스트를 복사했습니다", Toast.LENGTH_SHORT).show()
             },
-            onLookup = {
-                val query = Uri.encode(pText.split(Regex("\\s+")).take(6).joinToString(" "))
+            onLookup = { selectedBlock ->
+                val query = Uri.encode(selectedBlock.split(Regex("\\s+")).take(6).joinToString(" "))
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=define+$query"))
                 runCatching { context.startActivity(intent) }
             },
             onDismiss = { selectedParagraphForAction = null }
+        )
+    }
+
+    if (showNewPostItDialog) {
+        val ch = state.currentChapter
+        PostItNoteDialog(
+            titleLabel = "${state.book?.title.orEmpty()} · ${ch?.title ?: "Ch ${state.currentChapterIndex + 1}"}",
+            onSave = { text, tone ->
+                viewModel.addPostItNote(
+                    chapterOrPageIndex = state.currentChapterIndex,
+                    paragraphIndex = state.currentParagraphIndex,
+                    locationTitle = ch?.title ?: "Ch ${state.currentChapterIndex + 1}",
+                    noteText = text,
+                    tone = tone
+                )
+            },
+            onDismiss = { showNewPostItDialog = false }
+        )
+    }
+
+    viewingPostIt?.let { postIt ->
+        PostItNoteDialog(
+            titleLabel = "${state.book?.title.orEmpty()} · ${postIt.chapterTitle}",
+            initialText = postIt.note,
+            initialTone = postIt.tone,
+            onSave = { newText, newTone ->
+                viewModel.deleteAnnotation(postIt.id)
+                viewModel.addPostItNote(
+                    chapterOrPageIndex = postIt.chapterIndex,
+                    paragraphIndex = postIt.paragraphIndex,
+                    locationTitle = postIt.chapterTitle,
+                    noteText = newText,
+                    tone = newTone
+                )
+            },
+            onDelete = { viewModel.deleteAnnotation(postIt.id) },
+            onDismiss = { viewingPostIt = null }
         )
     }
 }

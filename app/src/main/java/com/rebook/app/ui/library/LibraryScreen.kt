@@ -74,6 +74,7 @@ import com.rebook.app.domain.model.FolderNode
 import com.rebook.app.domain.model.LibraryFilter
 import com.rebook.app.domain.model.LibraryLayout
 import com.rebook.app.domain.model.LibrarySort
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ViewDensity
 import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookBookCover
@@ -412,7 +413,9 @@ fun LibraryScreen(
                     item(key = "breadcrumbs") {
                         FolderBreadcrumbBar(
                             currentPath = state.currentFolderPath,
-                            onNavigateToFolder = viewModel::navigateToFolder
+                            folderDirection = state.currentFolderDirection,
+                            onNavigateToFolder = viewModel::navigateToFolder,
+                            onCycleFolderDirection = viewModel::cycleCurrentFolderDirection
                         )
                     }
                     if (state.currentFolderPath.isNotBlank()) {
@@ -487,7 +490,9 @@ fun LibraryScreen(
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         FolderBreadcrumbBar(
                             currentPath = state.currentFolderPath,
-                            onNavigateToFolder = viewModel::navigateToFolder
+                            folderDirection = state.currentFolderDirection,
+                            onNavigateToFolder = viewModel::navigateToFolder,
+                            onCycleFolderDirection = viewModel::cycleCurrentFolderDirection
                         )
                     }
                     if (state.currentFolderPath.isNotBlank()) {
@@ -555,7 +560,9 @@ fun LibraryScreen(
 @Composable
 private fun FolderBreadcrumbBar(
     currentPath: String,
-    onNavigateToFolder: (String) -> Unit
+    folderDirection: PageTurnDirection?,
+    onNavigateToFolder: (String) -> Unit,
+    onCycleFolderDirection: () -> Unit
 ) {
     val colors = RebookTokens.colors
     val segments = remember(currentPath) {
@@ -565,35 +572,52 @@ private fun FolderBreadcrumbBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "Root",
-                color = if (segments.isEmpty()) colors.foreground else colors.foregroundMuted,
-                fontWeight = if (segments.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.clickable { onNavigateToFolder("") }
-            )
-            segments.forEachIndexed { idx, segment ->
-                Icon(
-                    imageVector = Icons.Outlined.ChevronRight,
-                    contentDescription = null,
-                    tint = colors.foregroundSubtle,
-                    modifier = Modifier.size(14.dp)
-                )
-                val targetPath = segments.take(idx + 1).joinToString("/")
-                val isLast = idx == segments.lastIndex
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Text(
-                    text = segment,
-                    color = if (isLast) colors.foreground else colors.foregroundMuted,
-                    fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                    text = "Root",
+                    color = if (segments.isEmpty()) colors.foreground else colors.foregroundMuted,
+                    fontWeight = if (segments.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
                     style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.clickable { onNavigateToFolder(targetPath) }
+                    modifier = Modifier.clickable { onNavigateToFolder("") }
                 )
+                segments.forEachIndexed { idx, segment ->
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        tint = colors.foregroundSubtle,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    val targetPath = segments.take(idx + 1).joinToString("/")
+                    val isLast = idx == segments.lastIndex
+                    Text(
+                        text = segment,
+                        color = if (isLast) colors.foreground else colors.foregroundMuted,
+                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.clickable { onNavigateToFolder(targetPath) }
+                    )
+                }
             }
+            Spacer(modifier = Modifier.width(8.dp))
+            RebookBadge(
+                text = when (folderDirection) {
+                    null -> "넘김: 기본"
+                    PageTurnDirection.LTR -> "우넘김 →"
+                    PageTurnDirection.RTL -> "← 좌넘김"
+                },
+                textColor = if (folderDirection != null) colors.foreground else colors.foregroundSubtle,
+                modifier = Modifier.clickable(onClick = onCycleFolderDirection)
+            )
         }
     }
 }

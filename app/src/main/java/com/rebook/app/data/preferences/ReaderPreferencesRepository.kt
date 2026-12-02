@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.rebook.app.domain.model.AppThemeMode
@@ -28,9 +29,14 @@ class ReaderPreferencesRepository(private val context: Context) {
         val READER_THEME = stringPreferencesKey("reader_theme")
         val FONT_FAMILY = stringPreferencesKey("font_family")
         val FONT_SIZE_SP = floatPreferencesKey("font_size_sp")
+        val LETTER_SPACING_SP = floatPreferencesKey("letter_spacing_sp")
         val LINE_HEIGHT_MULTIPLIER = floatPreferencesKey("line_height_multiplier")
         val PARAGRAPH_SPACING_DP = floatPreferencesKey("paragraph_spacing_dp")
         val HORIZONTAL_MARGIN_DP = floatPreferencesKey("horizontal_margin_dp")
+        val VERTICAL_MARGIN_DP = floatPreferencesKey("vertical_margin_dp")
+        val CUSTOM_BG_HEX = longPreferencesKey("custom_bg_hex")
+        val CUSTOM_TEXT_HEX = longPreferencesKey("custom_text_hex")
+        val BG_IMAGE_PATH = stringPreferencesKey("bg_image_path")
         val READING_MODE = stringPreferencesKey("reading_mode")
         val PAGE_TURN_DIRECTION = stringPreferencesKey("page_turn_direction")
         val PAGED_PARAGRAPHS_PER_PAGE = intPreferencesKey("paged_paragraphs_per_page")
@@ -58,9 +64,14 @@ class ReaderPreferencesRepository(private val context: Context) {
             fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
                 ?: ReaderFontFamily.SERIF,
             fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 17f,
+            letterSpacingSp = prefs[Keys.LETTER_SPACING_SP] ?: 0f,
             lineHeightMultiplier = prefs[Keys.LINE_HEIGHT_MULTIPLIER] ?: 1.65f,
             paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
             horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
+            verticalMarginDp = prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f,
+            customBackgroundHex = prefs[Keys.CUSTOM_BG_HEX],
+            customTextColorHex = prefs[Keys.CUSTOM_TEXT_HEX],
+            backgroundImagePath = prefs[Keys.BG_IMAGE_PATH]?.ifBlank { null },
             readingMode = prefs[Keys.READING_MODE]?.let { runCatching { ReadingMode.valueOf(it) }.getOrNull() }
                 ?: ReadingMode.PAGED,
             pageTurnDirection = prefs[Keys.PAGE_TURN_DIRECTION]?.let { runCatching { PageTurnDirection.valueOf(it) }.getOrNull() }
@@ -93,9 +104,14 @@ class ReaderPreferencesRepository(private val context: Context) {
                 fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
                     ?: ReaderFontFamily.SERIF,
                 fontSizeSp = prefs[Keys.FONT_SIZE_SP] ?: 17f,
+                letterSpacingSp = prefs[Keys.LETTER_SPACING_SP] ?: 0f,
                 lineHeightMultiplier = prefs[Keys.LINE_HEIGHT_MULTIPLIER] ?: 1.65f,
                 paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
                 horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
+                verticalMarginDp = prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f,
+                customBackgroundHex = prefs[Keys.CUSTOM_BG_HEX],
+                customTextColorHex = prefs[Keys.CUSTOM_TEXT_HEX],
+                backgroundImagePath = prefs[Keys.BG_IMAGE_PATH]?.ifBlank { null },
                 readingMode = prefs[Keys.READING_MODE]?.let { runCatching { ReadingMode.valueOf(it) }.getOrNull() }
                     ?: ReadingMode.PAGED,
                 pageTurnDirection = prefs[Keys.PAGE_TURN_DIRECTION]?.let { runCatching { PageTurnDirection.valueOf(it) }.getOrNull() }
@@ -121,9 +137,17 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.READER_THEME] = updated.readerTheme.name
             prefs[Keys.FONT_FAMILY] = updated.fontFamily.name
             prefs[Keys.FONT_SIZE_SP] = updated.fontSizeSp
+            prefs[Keys.LETTER_SPACING_SP] = updated.letterSpacingSp
             prefs[Keys.LINE_HEIGHT_MULTIPLIER] = updated.lineHeightMultiplier
             prefs[Keys.PARAGRAPH_SPACING_DP] = updated.paragraphSpacingDp
             prefs[Keys.HORIZONTAL_MARGIN_DP] = updated.horizontalMarginDp
+            prefs[Keys.VERTICAL_MARGIN_DP] = updated.verticalMarginDp
+            if (updated.customBackgroundHex != null) prefs[Keys.CUSTOM_BG_HEX] = updated.customBackgroundHex
+            else prefs.remove(Keys.CUSTOM_BG_HEX)
+            if (updated.customTextColorHex != null) prefs[Keys.CUSTOM_TEXT_HEX] = updated.customTextColorHex
+            else prefs.remove(Keys.CUSTOM_TEXT_HEX)
+            if (!updated.backgroundImagePath.isNullOrBlank()) prefs[Keys.BG_IMAGE_PATH] = updated.backgroundImagePath
+            else prefs.remove(Keys.BG_IMAGE_PATH)
             prefs[Keys.READING_MODE] = updated.readingMode.name
             prefs[Keys.PAGE_TURN_DIRECTION] = updated.pageTurnDirection.name
             prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] = updated.pagedParagraphsPerPage

@@ -5,7 +5,10 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import com.rebook.app.domain.model.AnnotationType
+import com.rebook.app.domain.model.BookAnnotation
 
 data class PagedChunk(
     val originalParagraphIndex: Int,
@@ -58,9 +61,11 @@ object TextFormatter {
         text: String,
         bionicReading: Boolean,
         highlightQuery: String = "",
-        highlightBg: Color = Color(0x66F59E0B)
+        highlightBg: Color = Color(0x66F59E0B),
+        annotations: List<BookAnnotation> = emptyList(),
+        isDarkSurface: Boolean = false
     ): AnnotatedString {
-        if (!bionicReading && highlightQuery.isBlank()) {
+        if (!bionicReading && highlightQuery.isBlank() && annotations.isEmpty()) {
             return AnnotatedString(text)
         }
 
@@ -86,6 +91,30 @@ object TextFormatter {
                 }
             } else {
                 append(text)
+            }
+
+            // Apply saved substring highlights & underlines
+            for (ann in annotations) {
+                if (ann.type != AnnotationType.HIGHLIGHT && ann.type != AnnotationType.UNDERLINE && ann.type != AnnotationType.NOTE) {
+                    continue
+                }
+                val excerpt = ann.excerpt.trim()
+                if (excerpt.isEmpty()) continue
+                val startIdx = text.indexOf(excerpt, ignoreCase = false)
+                val (s, e) = if (startIdx >= 0) {
+                    startIdx to (startIdx + excerpt.length).coerceAtMost(text.length)
+                } else {
+                    0 to text.length
+                }
+                val toneColor = Color(if (isDarkSurface) ann.tone.hexDark else ann.tone.hexLight)
+                val style = when (ann.type) {
+                    AnnotationType.UNDERLINE -> SpanStyle(
+                        textDecoration = TextDecoration.Underline,
+                        background = toneColor.copy(alpha = 0.25f)
+                    )
+                    else -> SpanStyle(background = toneColor)
+                }
+                addStyle(style = style, start = s, end = e)
             }
 
             if (highlightQuery.isNotBlank()) {

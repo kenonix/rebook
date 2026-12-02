@@ -8,9 +8,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -24,14 +27,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.BorderColor
 import androidx.compose.material.icons.outlined.Contrast
 import androidx.compose.material.icons.outlined.CropPortrait
+import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +59,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
@@ -65,7 +73,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.Book
+import com.rebook.app.domain.model.BookAnnotation
+import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.reader.PdfPageCacheEngine
 import com.rebook.app.ui.components.RebookBadge
@@ -84,18 +95,24 @@ private val INVERT_COLOR_MATRIX = ColorMatrix(
 /**
  * Ultra-fast PDF reader backed by [PdfPageCacheEngine]:
  * - Multi-worker parallel native PDFium rendering + aggressive ahead-of-time LRU caching (0ms flips)
- * - Screen-zone touch navigation (Left 28% prev, Center 44% HUD, Right 28% next)
- * - Automatic 2-page side-by-side spread in landscape orientation
+ * - Flush edge-to-edge 2-page spread in landscape orientation (zero center gap)
+ * - Pinch-to-zoom + smooth 2D panning (left/right/up/down) + double-tap zoom
+ * - Drag-to-underline block highlight mode + Post-it sticky notes (keyboard & handwriting)
+ * - Configurable per-book / per-folder LTR & RTL page turn direction
  */
 @Composable
 fun PdfReaderContent(
     book: Book,
+    annotations: List<BookAnnotation>,
     surfaceColors: ReaderSurfaceColors,
     warmthAlpha: Float,
     volumeKeyNavigation: Boolean,
     pdfTwoPageInLandscape: Boolean,
     pageTurnDirection: PageTurnDirection,
     onTogglePageTurnDirection: () -> Unit,
+    onAddPdfUnderline: (pageIndex: Int, x1: Float, y1: Float, x2: Float, y2: Float, tone: HighlightTone) -> Unit,
+    onAddPostIt: (pageIndex: Int, text: String, tone: HighlightTone) -> Unit,
+    onDeleteAnnotation: (Long) -> Unit,
     onPageChanged: (pageIndex: Int, totalPages: Int) -> Unit,
     onBack: () -> Unit,
     registerVolumeKeyHandler: (((Boolean) -> Boolean)?) -> Unit
@@ -112,11 +129,26 @@ fun PdfReaderContent(
     val pageStep = if (isTwoPageSpread) 2 else 1
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var underlinePenMode by remember { mutableStateOf(false) }
+    var dragStartNorm by remember { mutableStateOf<Offset?>(null) }
+    var dragEndNorm by remember { mutableStateOf<Offset?>(null) }
+
+    var showNewPostItDialog by remember { mutableStateOf(false) }
+    var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
+
     var pageCount by remember { mutableIntStateOf(book.totalChapters.coerceAtLeast(1)) }
     var currentPage by remember { mutableIntStateOf(book.currentChapterIndex.coerceAtLeast(0)) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var engineReady by remember { mutableStateOf<PdfPageCacheEngine?>(null) }
     var lastTapAt by remember { mutableLongStateOf(0L) }
+
+    val pagePostIts = remember(annotations, currentPage) {
+        annotations.filter { it.type == AnnotationType.POST_IT && it.chapterIndex == currentPage }
+    }
+    val pageUnderlines = remember(annotations, currentPage) {
+        annotations.filter { it.type == AnnotationType.PDF_UNDERLINE && it.chapterIndex == currentPage }
+    }
 
     LaunchedEffect(book.sourceUri) {
         val uriStr = book.sourceUri
@@ -141,22 +173,23 @@ fun PdfReaderContent(
 
     DisposableEffect(engineReady) {
         val activeEngine = engineReady
-        onDispose {
-            activeEngine?.close()
-        }
+        onDispose { activeEngine?.close() }
     }
 
     fun goNext() {
         val next = currentPage + pageStep
         if (next < pageCount) {
             currentPage = next
+            panOffset = Offset.Zero
         } else if (currentPage < pageCount - 1) {
             currentPage = pageCount - 1
+            panOffset = Offset.Zero
         }
     }
 
     fun goPrev() {
         currentPage = (currentPage - pageStep).coerceAtLeast(0)
+        panOffset = Offset.Zero
     }
 
     LaunchedEffect(currentPage, pageCount, isTwoPageSpread, engineReady) {
@@ -182,15 +215,10 @@ fun PdfReaderContent(
         modifier = Modifier
             .fillMaxSize()
             .background(surfaceColors.background)
-            .pointerInput(Unit) {
-                detectTransformGestures { _, _, zoom, _ ->
-                    if (zoom != 1f) {
-                        zoomScale = (zoomScale * zoom).coerceIn(1f, 3f)
-                    }
-                }
-            }
     ) {
-        val widthPx = with(LocalDensity.current) { maxWidth.toPx() }
+        val density = LocalDensity.current
+        val widthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val heightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val engine = engineReady
 
         when {
@@ -227,25 +255,95 @@ fun PdfReaderContent(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(widthPx, pageCount, pageStep, currentPage, isRtl) {
-                            detectTapGestures(
-                                onTap = { offset ->
-                                    val now = SystemClock.elapsedRealtime()
-                                    if (now - lastTapAt < 180L) return@detectTapGestures
-                                    lastTapAt = now
-
-                                    val ratio = if (widthPx > 0f) offset.x / widthPx else 0.5f
-                                    when {
-                                        ratio < 0.28f -> if (isRtl) goNext() else goPrev()
-                                        ratio > 0.72f -> if (isRtl) goPrev() else goNext()
-                                        else -> showHud = !showHud
-                                    }
+                        .then(
+                            if (underlinePenMode) {
+                                Modifier.pointerInput(currentPage, widthPx, heightPx) {
+                                    detectDragGestures(
+                                        onDragStart = { start ->
+                                            val norm = Offset(
+                                                (start.x / widthPx).coerceIn(0f, 1f),
+                                                (start.y / heightPx).coerceIn(0f, 1f)
+                                            )
+                                            dragStartNorm = norm
+                                            dragEndNorm = norm
+                                        },
+                                        onDrag = { change, _ ->
+                                            change.consume()
+                                            dragEndNorm = Offset(
+                                                (change.position.x / widthPx).coerceIn(0f, 1f),
+                                                (change.position.y / heightPx).coerceIn(0f, 1f)
+                                            )
+                                        },
+                                        onDragEnd = {
+                                            val s = dragStartNorm
+                                            val e = dragEndNorm
+                                            if (s != null && e != null) {
+                                                val x1 = minOf(s.x, e.x)
+                                                val y1 = minOf(s.y, e.y)
+                                                val x2 = maxOf(s.x, e.x)
+                                                val y2 = maxOf(s.y, e.y)
+                                                if (x2 - x1 > 0.02f && y2 - y1 > 0.008f) {
+                                                    onAddPdfUnderline(currentPage, x1, y1, x2, y2, HighlightTone.AMBER)
+                                                }
+                                            }
+                                            dragStartNorm = null
+                                            dragEndNorm = null
+                                        },
+                                        onDragCancel = {
+                                            dragStartNorm = null
+                                            dragEndNorm = null
+                                        }
+                                    )
                                 }
-                            )
-                        }
+                            } else {
+                                Modifier
+                                    .pointerInput(widthPx, heightPx) {
+                                        detectTransformGestures { _, pan, zoom, _ ->
+                                            val newScale = (zoomScale * zoom).coerceIn(1f, 3.5f)
+                                            zoomScale = newScale
+                                            if (newScale > 1.02f) {
+                                                val maxPanX = (widthPx * (newScale - 1f)) / 2f
+                                                val maxPanY = (heightPx * (newScale - 1f)) / 2f
+                                                panOffset = Offset(
+                                                    x = (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
+                                                    y = (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY)
+                                                )
+                                            } else {
+                                                panOffset = Offset.Zero
+                                            }
+                                        }
+                                    }
+                                    .pointerInput(widthPx, pageCount, pageStep, currentPage, isRtl) {
+                                        detectTapGestures(
+                                            onDoubleTap = {
+                                                if (zoomScale > 1.05f) {
+                                                    zoomScale = 1f
+                                                    panOffset = Offset.Zero
+                                                } else {
+                                                    zoomScale = 2f
+                                                }
+                                            },
+                                            onTap = { offset ->
+                                                val now = SystemClock.elapsedRealtime()
+                                                if (now - lastTapAt < 180L) return@detectTapGestures
+                                                lastTapAt = now
+
+                                                val ratio = offset.x / widthPx
+                                                when {
+                                                    ratio < 0.28f -> if (isRtl) goNext() else goPrev()
+                                                    ratio > 0.72f -> if (isRtl) goPrev() else goNext()
+                                                    else -> showHud = !showHud
+                                                }
+                                            }
+                                        )
+                                    }
+                            }
+                        )
                         .graphicsLayer(
                             scaleX = zoomScale,
-                            scaleY = zoomScale
+                            scaleY = zoomScale,
+                            translationX = panOffset.x,
+                            translationY = panOffset.y
                         )
                         .padding(horizontal = if (isTwoPageSpread) 0.dp else 4.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
@@ -306,7 +404,106 @@ fun PdfReaderContent(
                             roundedCorners = true
                         )
                     }
+
+                    // Render saved PDF underline/highlight blocks + active drag selection box
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        for (ann in pageUnderlines) {
+                            val parts = ann.note.split(",")
+                            if (parts.size == 4) {
+                                val x1 = (parts[0].toFloatOrNull() ?: continue) * size.width
+                                val y1 = (parts[1].toFloatOrNull() ?: continue) * size.height
+                                val x2 = (parts[2].toFloatOrNull() ?: continue) * size.width
+                                val y2 = (parts[3].toFloatOrNull() ?: continue) * size.height
+                                val baseColor = Color(ann.tone.hexLight)
+                                drawRect(
+                                    color = baseColor.copy(alpha = 0.28f),
+                                    topLeft = Offset(x1, y1),
+                                    size = Size((x2 - x1).coerceAtLeast(2f), (y2 - y1).coerceAtLeast(4f))
+                                )
+                                drawLine(
+                                    color = baseColor.copy(alpha = 0.95f),
+                                    start = Offset(x1, y2),
+                                    end = Offset(x2, y2),
+                                    strokeWidth = 5f
+                                )
+                            }
+                        }
+                        val s = dragStartNorm
+                        val e = dragEndNorm
+                        if (s != null && e != null) {
+                            val x1 = minOf(s.x, e.x) * size.width
+                            val y1 = minOf(s.y, e.y) * size.height
+                            val x2 = maxOf(s.x, e.x) * size.width
+                            val y2 = maxOf(s.y, e.y) * size.height
+                            drawRect(
+                                color = Color(0x55F59E0B),
+                                topLeft = Offset(x1, y1),
+                                size = Size((x2 - x1).coerceAtLeast(2f), (y2 - y1).coerceAtLeast(4f))
+                            )
+                        }
+                    }
                 }
+            }
+        }
+
+        // Floating Post-it sticky note pins on current PDF page
+        if (pagePostIts.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = if (showHud) 68.dp else 14.dp, end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                pagePostIts.forEach { postIt ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(postIt.tone.hexLight).copy(alpha = 0.92f))
+                            .border(1.dp, Color.Black.copy(alpha = 0.18f), RoundedCornerShape(8.dp))
+                            .clickable { viewingPostIt = postIt }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.StickyNote2,
+                            contentDescription = "Post-it",
+                            tint = Color(0xFF18181B),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = postIt.note.take(18),
+                            color = Color(0xFF18181B),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        // Active Underline Pen Banner
+        if (underlinePenMode) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = if (showHud) 100.dp else 36.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(surfaceColors.chromeSurface)
+                    .border(1.dp, surfaceColors.chromeBorder, RoundedCornerShape(999.dp))
+                    .clickable { underlinePenMode = false }
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Outlined.BorderColor, contentDescription = null, tint = surfaceColors.ink, modifier = Modifier.size(15.dp))
+                Text(
+                    text = "드래그로 블록 밑줄 긋기 (완료하려면 탭)",
+                    color = surfaceColors.ink,
+                    style = MaterialTheme.typography.labelMedium
+                )
             }
         }
 
@@ -358,10 +555,10 @@ fun PdfReaderContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = "Back",
@@ -393,24 +590,51 @@ fun PdfReaderContent(
                         backgroundColor = surfaceColors.background,
                         borderColor = surfaceColors.chromeBorder,
                         modifier = Modifier
-                            .padding(end = 4.dp)
+                            .padding(end = 2.dp)
                             .clickable(onClick = onTogglePageTurnDirection)
                     )
-                    IconButton(onClick = { manualTwoPageOverride = !isTwoPageSpread }) {
+                    IconButton(onClick = { underlinePenMode = !underlinePenMode }, modifier = Modifier.size(34.dp)) {
                         Icon(
-                            imageVector = if (isTwoPageSpread) Icons.Outlined.AutoStories else Icons.Outlined.CropPortrait,
-                            contentDescription = "Toggle 1-page / 2-page spread",
-                            tint = surfaceColors.ink
+                            Icons.Outlined.BorderColor,
+                            contentDescription = "Underline block",
+                            tint = if (underlinePenMode) Color(0xFFD97706) else surfaceColors.ink,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { zoomScale = (zoomScale - 0.25f).coerceAtLeast(1f) }) {
-                        Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = surfaceColors.ink)
+                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Outlined.StickyNote2,
+                            contentDescription = "Post-it note",
+                            tint = surfaceColors.ink,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
-                    IconButton(onClick = { zoomScale = (zoomScale + 0.25f).coerceAtMost(3f) }) {
-                        Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = surfaceColors.ink)
+                    IconButton(onClick = { manualTwoPageOverride = !isTwoPageSpread }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = if (isTwoPageSpread) Icons.Outlined.AutoStories else Icons.Outlined.CropPortrait,
+                            contentDescription = "Toggle 1P / 2P",
+                            tint = surfaceColors.ink,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
-                    IconButton(onClick = { invertNight = !invertNight }) {
-                        Icon(Icons.Outlined.Contrast, contentDescription = "Invert colors", tint = surfaceColors.ink)
+                    IconButton(
+                        onClick = {
+                            val next = (zoomScale - 0.35f).coerceAtLeast(1f)
+                            zoomScale = next
+                            if (next <= 1.02f) panOffset = Offset.Zero
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = surfaceColors.ink, modifier = Modifier.size(19.dp))
+                    }
+                    IconButton(
+                        onClick = { zoomScale = (zoomScale + 0.35f).coerceAtMost(3.5f) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = surfaceColors.ink, modifier = Modifier.size(19.dp))
+                    }
+                    IconButton(onClick = { invertNight = !invertNight }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Outlined.Contrast, contentDescription = "Invert colors", tint = surfaceColors.ink, modifier = Modifier.size(19.dp))
                     }
                 }
                 RebookDivider()
@@ -440,6 +664,7 @@ fun PdfReaderContent(
                         value = currentPage.toFloat(),
                         onValueChange = { target ->
                             currentPage = target.toInt().coerceIn(0, pageCount - 1)
+                            panOffset = Offset.Zero
                         },
                         valueRange = 0f..(pageCount - 1).coerceAtLeast(1).toFloat(),
                         modifier = Modifier.fillMaxWidth()
@@ -449,7 +674,7 @@ fun PdfReaderContent(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "좌/우 터치로 페이지 넘김 · 3-워커 프리캐시",
+                            text = "더블탭·핀치 확대 / 드래그 이동",
                             color = surfaceColors.mutedInk,
                             style = MaterialTheme.typography.labelSmall
                         )
@@ -471,6 +696,28 @@ fun PdfReaderContent(
             )
         }
     }
+
+    if (showNewPostItDialog) {
+        PostItNoteDialog(
+            titleLabel = "${book.title} · Page ${currentPage + 1}",
+            onSave = { text, tone -> onAddPostIt(currentPage, text, tone) },
+            onDismiss = { showNewPostItDialog = false }
+        )
+    }
+
+    viewingPostIt?.let { postIt ->
+        PostItNoteDialog(
+            titleLabel = "${book.title} · ${postIt.chapterTitle}",
+            initialText = postIt.note,
+            initialTone = postIt.tone,
+            onSave = { newText, newTone ->
+                onDeleteAnnotation(postIt.id)
+                onAddPostIt(postIt.chapterIndex, newText, newTone)
+            },
+            onDelete = { onDeleteAnnotation(postIt.id) },
+            onDismiss = { viewingPostIt = null }
+        )
+    }
 }
 
 @Composable
@@ -482,7 +729,6 @@ private fun FastPdfPageView(
     imageAlignment: Alignment = Alignment.Center,
     roundedCorners: Boolean = true
 ) {
-    // Synchronous 0ms cache lookup before launching any coroutine!
     var renderedBitmap by remember(engine, pageIndex) {
         mutableStateOf<ImageBitmap?>(engine.getCachedAny(pageIndex)?.first)
     }
@@ -493,13 +739,11 @@ private fun FastPdfPageView(
             renderedBitmap = fullHit.first
             return@LaunchedEffect
         }
-        // Pass 1: Fast preview (~15ms) if not already showing anything
         if (renderedBitmap == null) {
             engine.renderFastPreview(pageIndex)?.let { (fastBmp, _) ->
                 renderedBitmap = fastBmp
             }
         }
-        // Pass 2: Crisp full-resolution render
         engine.renderFull(pageIndex)?.let { (fullBmp, _) ->
             renderedBitmap = fullBmp
         }

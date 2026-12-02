@@ -13,6 +13,7 @@ import com.rebook.app.domain.model.FolderNode
 import com.rebook.app.domain.model.LibraryFilter
 import com.rebook.app.domain.model.LibraryLayout
 import com.rebook.app.domain.model.LibrarySort
+import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ViewDensity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,6 +32,7 @@ data class LibraryUiState(
     val density: ViewDensity = ViewDensity.MEDIUM,
     val isFolderTreeMode: Boolean = false,
     val currentFolderPath: String = "",
+    val currentFolderDirection: PageTurnDirection? = null,
     val childFolders: List<FolderNode> = emptyList(),
     val booksInCurrentFolder: List<Book> = emptyList(),
     val searchQuery: String = "",
@@ -78,7 +80,7 @@ class LibraryViewModel(
     )
 
     val uiState: StateFlow<LibraryUiState> = combine(
-        repository.booksFlow,
+        combine(repository.booksFlow, repository.folderSettingsFlow) { b, fs -> b to fs },
         combine(filterFlow, sortFlow, layoutFlow, densityFlow, isFolderTreeModeFlow) { f, s, l, d, fm ->
             ViewOptions(f, s, l, d, fm)
         },
@@ -91,7 +93,8 @@ class LibraryViewModel(
         ) { path, q, imp, fp, msg ->
             ImportExtra(path, q, imp, fp, msg)
         }
-    ) { books, opts, extra ->
+    ) { booksAndFolders, opts, extra ->
+        val (books, folderSettings) = booksAndFolders
         val continueBook = books
             .filter { it.lastReadAt > 0L && !it.isCompleted }
             .maxByOrNull { it.lastReadAt }
@@ -134,6 +137,7 @@ class LibraryViewModel(
             density = opts.density,
             isFolderTreeMode = opts.isFolderTreeMode,
             currentFolderPath = extra.currentFolderPath,
+            currentFolderDirection = folderSettings[extra.currentFolderPath.trim('/')],
             childFolders = childFolders,
             booksInCurrentFolder = directBooks,
             searchQuery = extra.query,
@@ -183,6 +187,19 @@ class LibraryViewModel(
         val current = currentFolderPathFlow.value
         if (current.isEmpty()) return
         currentFolderPathFlow.value = if ('/' in current) current.substringBeforeLast('/') else ""
+    }
+
+    fun cycleCurrentFolderDirection() {
+        val path = currentFolderPathFlow.value.trim('/')
+        val current = uiState.value.currentFolderDirection
+        val next = when (current) {
+            null -> PageTurnDirection.LTR
+            PageTurnDirection.LTR -> PageTurnDirection.RTL
+            PageTurnDirection.RTL -> null
+        }
+        viewModelScope.launch {
+            repository.setFolderPageTurnDirection(path, next)
+        }
     }
 
     private fun buildFolderLevel(books: List<Book>, currentPath: String): Pair<List<FolderNode>, List<Book>> {

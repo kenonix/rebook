@@ -3,6 +3,7 @@ package com.rebook.app.ui.reader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,11 +21,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material.icons.outlined.SkipPrevious
+import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -72,6 +75,8 @@ fun TypographySettingsSheet(
     settings: ReaderSettings,
     isAutoScrolling: Boolean,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
+    onPickBackgroundImage: () -> Unit,
+    onClearBackgroundImage: () -> Unit,
     onToggleAutoScroll: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -135,14 +140,98 @@ fun TypographySettingsSheet(
                 }
             }
 
+            // Custom Background Color, Font Color & Background Image
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val bgSwatches = listOf(0xFFFCFCFB, 0xFFF6EFE2, 0xFFE8F5E9, 0xFFE3F2FD, 0xFF181A1F, 0xFF09090B)
+                    val inkSwatches = listOf(0xFF18181B, 0xFF3A2E21, 0xFF1B4332, 0xFF1E3A8A, 0xFFD8DCE3, 0xFFF4F4F5)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("배경 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            bgSwatches.forEach { hex ->
+                                val selected = settings.customBackgroundHex == hex
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(hex))
+                                        .border(if (selected) 2.dp else 1.dp, if (selected) colors.foreground else colors.borderStrong, CircleShape)
+                                        .clickable { onUpdateSettings { it.copy(customBackgroundHex = hex) } }
+                                )
+                            }
+                            if (settings.customBackgroundHex != null) {
+                                RebookChip(label = "초기화", onClick = { onUpdateSettings { it.copy(customBackgroundHex = null) } })
+                            }
+                        }
+                    }
+
+                    RebookDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("폰트 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            inkSwatches.forEach { hex ->
+                                val selected = settings.customTextColorHex == hex
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(hex))
+                                        .border(if (selected) 2.dp else 1.dp, if (selected) colors.accentPrimary else colors.borderStrong, CircleShape)
+                                        .clickable { onUpdateSettings { it.copy(customTextColorHex = hex) } }
+                                )
+                            }
+                            if (settings.customTextColorHex != null) {
+                                RebookChip(label = "초기화", onClick = { onUpdateSettings { it.copy(customTextColorHex = null) } })
+                            }
+                        }
+                    }
+
+                    RebookDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("배경 이미지", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            RebookChip(
+                                label = if (settings.backgroundImagePath != null) "이미지 변경" else "이미지 선택",
+                                leadingIcon = Icons.Outlined.Image,
+                                onClick = onPickBackgroundImage
+                            )
+                            if (settings.backgroundImagePath != null) {
+                                RebookChip(label = "제거", onClick = onClearBackgroundImage)
+                            }
+                        }
+                    }
+                }
+            }
+
             // Font Family & Reading Mode
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RebookSectionHeader(title = "Typeface")
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RebookSectionHeader(title = "폰트")
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         ReaderFontFamily.entries.forEach { family ->
                             RebookChip(
                                 label = family.label,
@@ -153,7 +242,7 @@ fun TypographySettingsSheet(
                     }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RebookSectionHeader(title = "Flow")
+                    RebookSectionHeader(title = "보기 방식")
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ReadingMode.entries.forEach { mode ->
                             RebookChip(
@@ -166,30 +255,54 @@ fun TypographySettingsSheet(
                 }
             }
 
-            // Core sliders
+            // Core typography & margin sliders
             RebookCard {
                 Column(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SliderRow(
-                        label = "Font Size",
+                        label = "글자 크기",
                         valueText = "${settings.fontSizeSp.roundToInt()} sp",
                         value = settings.fontSizeSp,
-                        range = 12f..30f,
+                        range = 12f..34f,
                         onValueChange = { v -> onUpdateSettings { it.copy(fontSizeSp = v) } }
                     )
                     RebookDivider()
                     SliderRow(
-                        label = "Line Height",
+                        label = "자간 (글자 간격)",
+                        valueText = String.format("%.1f sp", settings.letterSpacingSp),
+                        value = settings.letterSpacingSp,
+                        range = -0.5f..4.0f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(letterSpacingSp = v) } }
+                    )
+                    RebookDivider()
+                    SliderRow(
+                        label = "줄 간격",
                         valueText = String.format("%.2fx", settings.lineHeightMultiplier),
                         value = settings.lineHeightMultiplier,
-                        range = 1.2f..2.2f,
+                        range = 1.1f..2.4f,
                         onValueChange = { v -> onUpdateSettings { it.copy(lineHeightMultiplier = v) } }
                     )
                     RebookDivider()
                     SliderRow(
-                        label = "Warmth Filter",
+                        label = "좌우 여백",
+                        valueText = "${settings.horizontalMarginDp.roundToInt()} dp",
+                        value = settings.horizontalMarginDp,
+                        range = 4f..56f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(horizontalMarginDp = v) } }
+                    )
+                    RebookDivider()
+                    SliderRow(
+                        label = "상하 여백",
+                        valueText = "${settings.verticalMarginDp.roundToInt()} dp",
+                        value = settings.verticalMarginDp,
+                        range = 12f..96f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(verticalMarginDp = v) } }
+                    )
+                    RebookDivider()
+                    SliderRow(
+                        label = "워밍 필터 (블루라이트)",
                         valueText = "${(settings.warmthAlpha * 100 / 0.35f).roundToInt()}%",
                         value = settings.warmthAlpha,
                         range = 0f..0.35f,
@@ -197,7 +310,7 @@ fun TypographySettingsSheet(
                     )
                     RebookDivider()
                     SliderRow(
-                        label = "Brightness",
+                        label = "밝기",
                         valueText = if (settings.brightness < 0f) "Auto" else "${(settings.brightness * 100).roundToInt()}%",
                         value = if (settings.brightness < 0f) 0.5f else settings.brightness,
                         range = 0.05f..1f,
@@ -479,16 +592,33 @@ fun TtsControlSheet(
 fun ParagraphActionSheet(
     paragraphIndex: Int,
     paragraphText: String,
-    onHighlightAndNote: (HighlightTone, String) -> Unit,
+    onHighlightOrUnderline: (selectedText: String, tone: HighlightTone, note: String, asUnderline: Boolean) -> Unit,
+    onOpenPostIt: () -> Unit,
     onBookmark: () -> Unit,
     onSpeakFromHere: () -> Unit,
-    onCopy: () -> Unit,
-    onLookup: () -> Unit,
+    onCopy: (String) -> Unit,
+    onLookup: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = RebookTokens.colors
     var selectedTone by remember { mutableStateOf(HighlightTone.AMBER) }
+    var asUnderline by remember { mutableStateOf(true) }
     var noteText by remember { mutableStateOf("") }
+
+    val words = remember(paragraphText) {
+        paragraphText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    }
+    var startWord by remember(paragraphText) { mutableStateOf(0f) }
+    var endWord by remember(paragraphText) { mutableStateOf((words.lastIndex).coerceAtLeast(0).toFloat()) }
+
+    val selectedBlock = remember(words, startWord, endWord) {
+        if (words.isEmpty()) paragraphText
+        else {
+            val s = startWord.roundToInt().coerceIn(0, words.lastIndex)
+            val e = endWord.roundToInt().coerceIn(s, words.lastIndex)
+            words.subList(s, e + 1).joinToString(" ")
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -498,6 +628,7 @@ fun ParagraphActionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -507,23 +638,67 @@ fun ParagraphActionSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Paragraph #${paragraphIndex + 1}", style = MaterialTheme.typography.titleMedium)
-                RebookBadge(text = "${paragraphText.length} chars")
+                Text("블록 선택 & 밑줄 / 메모", style = MaterialTheme.typography.titleMedium)
+                RebookBadge(text = "${selectedBlock.length}자 선택")
             }
 
-            Text(
-                text = paragraphText,
-                color = colors.foregroundMuted,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
+            // Live selected text block preview
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(selectedTone.hexLight).copy(alpha = if (asUnderline) 0.22f else 0.45f))
+                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = selectedBlock,
+                    color = colors.foreground,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
-            // Quick utility actions
+            // Word range selectors so user can grab exact phrase/block
+            if (words.size > 1) {
+                SliderRow(
+                    label = "선택 시작 위치",
+                    valueText = "${startWord.roundToInt() + 1}번째 단어",
+                    value = startWord,
+                    range = 0f..words.lastIndex.toFloat(),
+                    onValueChange = { v ->
+                        startWord = v
+                        if (endWord < v) endWord = v
+                    }
+                )
+                SliderRow(
+                    label = "선택 끝 위치",
+                    valueText = "${endWord.roundToInt() + 1}번째 단어",
+                    value = endWord,
+                    range = 0f..words.lastIndex.toFloat(),
+                    onValueChange = { v ->
+                        endWord = v
+                        if (startWord > v) startWord = v
+                    }
+                )
+            }
+
+            // Quick utility actions including Post-it
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                RebookChip(
+                    label = "포스트잇",
+                    leadingIcon = Icons.Outlined.StickyNote2,
+                    onClick = {
+                        onDismiss()
+                        onOpenPostIt()
+                    }
+                )
                 RebookChip(
                     label = "TTS",
                     leadingIcon = Icons.Outlined.RecordVoiceOver,
@@ -533,7 +708,7 @@ fun ParagraphActionSheet(
                     }
                 )
                 RebookChip(
-                    label = "Bookmark",
+                    label = "북마크",
                     leadingIcon = Icons.Outlined.BookmarkBorder,
                     onClick = {
                         onBookmark()
@@ -541,18 +716,18 @@ fun ParagraphActionSheet(
                     }
                 )
                 RebookChip(
-                    label = "Copy",
+                    label = "복사",
                     leadingIcon = Icons.Outlined.ContentCopy,
                     onClick = {
-                        onCopy()
+                        onCopy(selectedBlock)
                         onDismiss()
                     }
                 )
                 RebookChip(
-                    label = "Lookup",
+                    label = "사전",
                     leadingIcon = Icons.Outlined.Translate,
                     onClick = {
-                        onLookup()
+                        onLookup(selectedBlock)
                         onDismiss()
                     }
                 )
@@ -560,19 +735,22 @@ fun ParagraphActionSheet(
 
             RebookDivider()
 
-            // Highlight color tones
+            // Style (밑줄 vs 형광펜) + Color Tones
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Highlight Tone", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RebookChip(label = "밑줄", selected = asUnderline, onClick = { asUnderline = true })
+                    RebookChip(label = "형광펜", selected = !asUnderline, onClick = { asUnderline = false })
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     HighlightTone.entries.forEach { tone ->
                         val isSelected = selectedTone == tone
                         Box(
                             modifier = Modifier
-                                .size(26.dp)
+                                .size(24.dp)
                                 .clip(CircleShape)
                                 .background(Color(tone.hexLight).copy(alpha = 0.85f))
                                 .border(
@@ -589,7 +767,7 @@ fun ParagraphActionSheet(
             OutlinedTextField(
                 value = noteText,
                 onValueChange = { noteText = it },
-                placeholder = { Text("Add optional note…") },
+                placeholder = { Text("간단한 메모 추가 (선택)…") },
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 3
             )
@@ -600,14 +778,18 @@ fun ParagraphActionSheet(
                     .clip(RoundedCornerShape(8.dp))
                     .background(colors.accentPrimary)
                     .clickable {
-                        onHighlightAndNote(selectedTone, noteText)
+                        onHighlightOrUnderline(selectedBlock, selectedTone, noteText, asUnderline)
                         onDismiss()
                     }
                     .padding(vertical = 11.dp),
                 horizontalArrangement = Arrangement.Center
             ) {
                 Text(
-                    text = if (noteText.isBlank()) "Save Highlight" else "Save Highlight & Note",
+                    text = when {
+                        noteText.isNotBlank() -> "밑줄 & 메모 저장"
+                        asUnderline -> "선택 블록 밑줄 저장"
+                        else -> "선택 블록 형광펜 저장"
+                    },
                     color = colors.onAccentPrimary,
                     style = MaterialTheme.typography.labelLarge
                 )
