@@ -261,11 +261,7 @@ object EpubParser {
                     val chapterIdx = chapters.size
                     val resolvedTitle = tocTitle
                         ?: htmlHeading?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
-                        ?: if (cleanedText.startsWith(IMAGE_TOKEN_PREFIX) && cleanedText.endsWith(IMAGE_TOKEN_SUFFIX)) {
-                            if (chapterIdx == 0) "표지" else "삽화 ${chapterIdx + 1}"
-                        } else {
-                            "섹션 ${chapterIdx + 1}"
-                        }
+                        ?: ""
                     chapters.add(
                         ParsedChapter(
                             index = chapterIdx,
@@ -531,7 +527,8 @@ object EpubParser {
                                 val label = currentLabel
                                 if (!src.isNullOrBlank() && !label.isNullOrBlank()) {
                                     val cleanSrc = src.substringBefore('#').substringBefore('?')
-                                    val resolved = resolveZipPath(ncxBaseDir, cleanSrc).trimStart('/').lowercase()
+                                    val decodedSrc = runCatching { URLDecoder.decode(cleanSrc, "UTF-8") }.getOrDefault(cleanSrc)
+                                    val resolved = resolveZipPath(ncxBaseDir, decodedSrc).trimStart('/').lowercase()
                                     if (resolved.isNotBlank() && resolved !in outMap) {
                                         outMap[resolved] = label
                                     }
@@ -565,7 +562,8 @@ object EpubParser {
             val rawHref = match.groupValues[1].substringBefore('#').substringBefore('?').trim()
             val label = decodeHtmlEntities(match.groupValues[2].replace(Regex("<[^>]+>"), "")).trim()
             if (rawHref.isNotBlank() && label.isNotBlank()) {
-                val resolved = resolveZipPath(navBaseDir, rawHref).trimStart('/').lowercase()
+                val decodedHref = runCatching { URLDecoder.decode(rawHref, "UTF-8") }.getOrDefault(rawHref)
+                val resolved = resolveZipPath(navBaseDir, decodedHref).trimStart('/').lowercase()
                 if (resolved.isNotBlank() && resolved !in outMap) {
                     outMap[resolved] = label
                 }

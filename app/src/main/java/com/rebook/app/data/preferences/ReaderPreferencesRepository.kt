@@ -35,6 +35,10 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PARAGRAPH_SPACING_DP = floatPreferencesKey("paragraph_spacing_dp")
         val HORIZONTAL_MARGIN_DP = floatPreferencesKey("horizontal_margin_dp")
         val VERTICAL_MARGIN_DP = floatPreferencesKey("vertical_margin_dp")
+        val MARGIN_LEFT_DP = floatPreferencesKey("margin_left_dp")
+        val MARGIN_RIGHT_DP = floatPreferencesKey("margin_right_dp")
+        val MARGIN_TOP_DP = floatPreferencesKey("margin_top_dp")
+        val MARGIN_BOTTOM_DP = floatPreferencesKey("margin_bottom_dp")
         val CUSTOM_BG_HEX = longPreferencesKey("custom_bg_hex")
         val CUSTOM_TEXT_HEX = longPreferencesKey("custom_text_hex")
         val BG_IMAGE_PATH = stringPreferencesKey("bg_image_path")
@@ -71,6 +75,10 @@ class ReaderPreferencesRepository(private val context: Context) {
             paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
             horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
             verticalMarginDp = prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f,
+            marginLeftDp = prefs[Keys.MARGIN_LEFT_DP] ?: (prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f),
+            marginRightDp = prefs[Keys.MARGIN_RIGHT_DP] ?: (prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f),
+            marginTopDp = prefs[Keys.MARGIN_TOP_DP] ?: (prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f),
+            marginBottomDp = prefs[Keys.MARGIN_BOTTOM_DP] ?: (prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f),
             customBackgroundHex = prefs[Keys.CUSTOM_BG_HEX],
             customTextColorHex = prefs[Keys.CUSTOM_TEXT_HEX],
             backgroundImagePath = prefs[Keys.BG_IMAGE_PATH]?.ifBlank { null },
@@ -112,6 +120,10 @@ class ReaderPreferencesRepository(private val context: Context) {
                 paragraphSpacingDp = prefs[Keys.PARAGRAPH_SPACING_DP] ?: 14f,
                 horizontalMarginDp = prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f,
                 verticalMarginDp = prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f,
+                marginLeftDp = prefs[Keys.MARGIN_LEFT_DP] ?: (prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f),
+                marginRightDp = prefs[Keys.MARGIN_RIGHT_DP] ?: (prefs[Keys.HORIZONTAL_MARGIN_DP] ?: 22f),
+                marginTopDp = prefs[Keys.MARGIN_TOP_DP] ?: (prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f),
+                marginBottomDp = prefs[Keys.MARGIN_BOTTOM_DP] ?: (prefs[Keys.VERTICAL_MARGIN_DP] ?: 48f),
                 customBackgroundHex = prefs[Keys.CUSTOM_BG_HEX],
                 customTextColorHex = prefs[Keys.CUSTOM_TEXT_HEX],
                 backgroundImagePath = prefs[Keys.BG_IMAGE_PATH]?.ifBlank { null },
@@ -147,6 +159,10 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PARAGRAPH_SPACING_DP] = updated.paragraphSpacingDp
             prefs[Keys.HORIZONTAL_MARGIN_DP] = updated.horizontalMarginDp
             prefs[Keys.VERTICAL_MARGIN_DP] = updated.verticalMarginDp
+            prefs[Keys.MARGIN_LEFT_DP] = updated.marginLeftDp
+            prefs[Keys.MARGIN_RIGHT_DP] = updated.marginRightDp
+            prefs[Keys.MARGIN_TOP_DP] = updated.marginTopDp
+            prefs[Keys.MARGIN_BOTTOM_DP] = updated.marginBottomDp
             if (updated.customBackgroundHex != null) prefs[Keys.CUSTOM_BG_HEX] = updated.customBackgroundHex
             else prefs.remove(Keys.CUSTOM_BG_HEX)
             if (updated.customTextColorHex != null) prefs[Keys.CUSTOM_TEXT_HEX] = updated.customTextColorHex

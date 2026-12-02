@@ -66,6 +66,10 @@ fun ContentsAndAnnotationsSheet(
 ) {
     val colors = RebookTokens.colors
     var selectedTab by remember { mutableIntStateOf(0) }
+    val tocChapters = remember(chapters) {
+        val real = chapters.filter { it.title.isNotBlank() && !it.title.startsWith("섹션 ") }
+        if (real.isNotEmpty()) real else chapters
+    }
     val bookmarks = remember(annotations) { annotations.filter { it.type == AnnotationType.BOOKMARK } }
     val highlights = remember(annotations) { annotations.filter { it.type != AnnotationType.BOOKMARK } }
 
@@ -87,7 +91,7 @@ fun ContentsAndAnnotationsSheet(
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     RebookChip(
-                        label = "목차 (${chapters.size})",
+                        label = "목차 (${tocChapters.size})",
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 }
                     )
@@ -121,7 +125,7 @@ fun ContentsAndAnnotationsSheet(
             ) {
                 when (selectedTab) {
                     0 -> {
-                        items(chapters, key = { it.index }) { chapter ->
+                        items(tocChapters, key = { it.index }) { chapter ->
                             val isCurrent = chapter.index == currentChapterIndex
                             Row(
                                 modifier = Modifier

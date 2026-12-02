@@ -1,0 +1,507 @@
+package com.rebook.app.ui.reader
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.ViewAgenda
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.rebook.app.domain.model.ReaderFontFamily
+import com.rebook.app.domain.model.ReaderSettings
+import com.rebook.app.reader.CustomFontItem
+import com.rebook.app.reader.CustomFontManager
+import com.rebook.app.ui.components.RebookBadge
+import com.rebook.app.ui.components.RebookCard
+import com.rebook.app.ui.components.RebookChip
+import com.rebook.app.ui.components.RebookDivider
+import com.rebook.app.ui.theme.RebookTokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+private data class FontChoiceEntry(
+    val id: String,
+    val displayName: String,
+    val badge: String,
+    val builtIn: ReaderFontFamily? = null,
+    val customPath: String? = null
+)
+
+/**
+ * Dedicated full-height Font Picker modal supporting 160+ external TTF/OTF fonts
+ * with instant search, List/Grid toggle, and live font preview.
+ */
+@Composable
+fun FontPickerDialog(
+    settings: ReaderSettings,
+    customFonts: List<CustomFontItem>,
+    onSelectBuiltIn: (ReaderFontFamily) -> Unit,
+    onSelectCustom: (String) -> Unit,
+    onImportFontFolder: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    var query by remember { mutableStateOf("") }
+    var isGrid by remember { mutableStateOf(false) }
+
+    val allEntries = remember(customFonts) {
+        val builtIns = ReaderFontFamily.entries.map {
+            FontChoiceEntry(
+                id = "builtin_${it.name}",
+                displayName = it.label,
+                badge = "기본",
+                builtIn = it
+            )
+        }
+        val customs = customFonts.map {
+            FontChoiceEntry(
+                id = "custom_${it.filePath}",
+                displayName = it.displayName,
+                badge = it.formatLabel,
+                customPath = it.filePath
+            )
+        }
+        builtIns + customs
+    }
+
+    val filtered = remember(allEntries, query) {
+        val q = query.trim()
+        if (q.isEmpty()) allEntries
+        else allEntries.filter {
+            it.displayName.contains(q, ignoreCase = true) ||
+                it.badge.contains(q, ignoreCase = true)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        val shape = RoundedCornerShape(14.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.84f)
+                .padding(horizontal = 14.dp)
+                .clip(shape)
+                .background(colors.surfaceElevated)
+                .border(1.dp, colors.borderStrong, shape)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("폰트 선택", style = MaterialTheme.typography.titleLarge, color = colors.foreground)
+                    RebookBadge(text = "${filtered.size}개")
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    RebookChip(
+                        label = "폴더 추가",
+                        leadingIcon = Icons.Outlined.FolderOpen,
+                        onClick = onImportFontFolder
+                    )
+                    IconButton(onClick = { isGrid = !isGrid }, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = if (isGrid) Icons.Outlined.ViewAgenda else Icons.Outlined.GridView,
+                            contentDescription = "리스트/격자 전환",
+                            tint = colors.foregroundMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "닫기",
+                            tint = colors.foregroundMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            RebookDivider()
+
+            // Search bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Search,
+                    contentDescription = null,
+                    tint = colors.foregroundSubtle,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "폰트 이름 검색 (${allEntries.size}개)…",
+                            color = colors.foregroundSubtle,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.foreground),
+                        cursorBrush = SolidColor(colors.foreground),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            if (isGrid) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(filtered, key = { it.id }) { entry ->
+                        val selected = if (entry.customPath != null) {
+                            settings.customFontPath == entry.customPath
+                        } else {
+                            settings.customFontPath == null && settings.fontFamily == entry.builtIn
+                        }
+                        FontEntryGridCard(
+                            entry = entry,
+                            selected = selected,
+                            onClick = {
+                                if (entry.customPath != null) onSelectCustom(entry.customPath)
+                                else if (entry.builtIn != null) onSelectBuiltIn(entry.builtIn)
+                                onDismiss()
+                            }
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(filtered, key = { it.id }) { entry ->
+                        val selected = if (entry.customPath != null) {
+                            settings.customFontPath == entry.customPath
+                        } else {
+                            settings.customFontPath == null && settings.fontFamily == entry.builtIn
+                        }
+                        FontEntryListRow(
+                            entry = entry,
+                            selected = selected,
+                            onClick = {
+                                if (entry.customPath != null) onSelectCustom(entry.customPath)
+                                else if (entry.builtIn != null) onSelectBuiltIn(entry.builtIn)
+                                onDismiss()
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberEntryFontFamily(entry: FontChoiceEntry): FontFamily {
+    val loaded by produceState<FontFamily?>(initialValue = null, entry.customPath, entry.builtIn) {
+        value = if (entry.customPath != null) {
+            withContext(Dispatchers.IO) { CustomFontManager.loadFontFamily(entry.customPath) }
+        } else {
+            when (entry.builtIn) {
+                ReaderFontFamily.SANS -> FontFamily.SansSerif
+                ReaderFontFamily.SERIF -> FontFamily.Serif
+                ReaderFontFamily.MONO -> FontFamily.Monospace
+                ReaderFontFamily.CURSIVE -> FontFamily.Cursive
+                null -> FontFamily.Default
+            }
+        }
+    }
+    return loaded ?: FontFamily.Default
+}
+
+@Composable
+private fun FontEntryListRow(
+    entry: FontChoiceEntry,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val previewFamily = rememberEntryFontFamily(entry)
+
+    RebookCard(
+        onClick = onClick,
+        borderColor = if (selected) colors.accentPrimary else colors.borderSubtle
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = entry.displayName,
+                        color = colors.foreground,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    RebookBadge(text = entry.badge)
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "다람쥐 헌 쳇바퀴에 타고파 · ABC 123",
+                    color = colors.foregroundMuted,
+                    fontFamily = previewFamily,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (selected) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Icon(
+                    imageVector = Icons.Outlined.Check,
+                    contentDescription = "Selected",
+                    tint = colors.accentPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FontEntryGridCard(
+    entry: FontChoiceEntry,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val previewFamily = rememberEntryFontFamily(entry)
+
+    RebookCard(
+        onClick = onClick,
+        borderColor = if (selected) colors.accentPrimary else colors.borderSubtle
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(11.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RebookBadge(text = entry.badge)
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Outlined.Check,
+                        contentDescription = "Selected",
+                        tint = colors.accentPrimary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+            Text(
+                text = "가나다라 Aa",
+                color = colors.foreground,
+                fontFamily = previewFamily,
+                fontSize = 17.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = entry.displayName,
+                color = colors.foregroundMuted,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Direct numeric input modal for independent Left / Right / Top / Bottom page margins (dp).
+ */
+@Composable
+fun MarginSettingsDialog(
+    settings: ReaderSettings,
+    onApply: (left: Float, right: Float, top: Float, bottom: Float) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    var leftStr by remember { mutableStateOf(settings.marginLeftDp.roundToInt().toString()) }
+    var rightStr by remember { mutableStateOf(settings.marginRightDp.roundToInt().toString()) }
+    var topStr by remember { mutableStateOf(settings.marginTopDp.roundToInt().toString()) }
+    var bottomStr by remember { mutableStateOf(settings.marginBottomDp.roundToInt().toString()) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        val shape = RoundedCornerShape(14.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(colors.surfaceElevated)
+                .border(1.dp, colors.borderStrong, shape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("세부 여백 설정 (dp)", style = MaterialTheme.typography.titleMedium, color = colors.foreground)
+                TextButton(onClick = {
+                    leftStr = "22"
+                    rightStr = "22"
+                    topStr = "48"
+                    bottomStr = "48"
+                }) {
+                    Text("기본값")
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = leftStr,
+                    onValueChange = { leftStr = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text("왼쪽 (dp)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = rightStr,
+                    onValueChange = { rightStr = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text("오른쪽 (dp)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = topStr,
+                    onValueChange = { topStr = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text("위쪽 (dp)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = bottomStr,
+                    onValueChange = { bottomStr = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text("아래쪽 (dp)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onDismiss) { Text("취소") }
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.accentPrimary)
+                        .clickable {
+                            val l = (leftStr.toFloatOrNull() ?: settings.marginLeftDp).coerceIn(0f, 160f)
+                            val r = (rightStr.toFloatOrNull() ?: settings.marginRightDp).coerceIn(0f, 160f)
+                            val t = (topStr.toFloatOrNull() ?: settings.marginTopDp).coerceIn(0f, 200f)
+                            val b = (bottomStr.toFloatOrNull() ?: settings.marginBottomDp).coerceIn(0f, 200f)
+                            onApply(l, r, t, b)
+                            onDismiss()
+                        }
+                        .padding(horizontal = 18.dp, vertical = 9.dp)
+                ) {
+                    Text("적용", color = colors.onAccentPrimary, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}

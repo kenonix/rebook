@@ -460,10 +460,10 @@ fun ReaderScreen(
                             indication = null
                         ) { showHud = !showHud },
                     contentPadding = PaddingValues(
-                        start = state.settings.horizontalMarginDp.dp,
-                        end = state.settings.horizontalMarginDp.dp,
-                        top = (state.settings.verticalMarginDp + 36f).dp,
-                        bottom = (state.settings.verticalMarginDp + 52f).dp
+                        start = state.settings.marginLeftDp.dp,
+                        end = state.settings.marginRightDp.dp,
+                        top = (state.settings.marginTopDp + 24f).dp,
+                        bottom = (state.settings.marginBottomDp + 36f).dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
                 ) {
@@ -613,11 +613,12 @@ fun ReaderScreen(
 
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val screenWidthPx = with(density) { maxWidth.toPx() }
-                    val topPadDp = (state.settings.verticalMarginDp + 16f).dp
-                    val bottomPadDp = (state.settings.verticalMarginDp + 24f).dp
-                    val horizPadDp = state.settings.horizontalMarginDp.dp
+                    val leftPadDp = state.settings.marginLeftDp.dp
+                    val rightPadDp = state.settings.marginRightDp.dp
+                    val topPadDp = (state.settings.marginTopDp + 16f).dp
+                    val bottomPadDp = (state.settings.marginBottomDp + 24f).dp
 
-                    val availWidthPx = with(density) { (maxWidth - horizPadDp * 2).toPx().toInt() }.coerceAtLeast(100)
+                    val availWidthPx = with(density) { (maxWidth - leftPadDp - rightPadDp).toPx().toInt() }.coerceAtLeast(100)
                     val availHeightPx = with(density) { (maxHeight - topPadDp - bottomPadDp).toPx().toInt() }.coerceAtLeast(160)
                     val paraGapPx = with(density) { state.settings.paragraphSpacingDp.dp.toPx().toInt() }
                     val titleGapPx = with(density) { 18.dp.toPx().toInt() }
@@ -735,8 +736,8 @@ fun ReaderScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(
-                                    start = horizPadDp,
-                                    end = horizPadDp,
+                                    start = leftPadDp,
+                                    end = rightPadDp,
                                     top = topPadDp,
                                     bottom = bottomPadDp
                                 ),

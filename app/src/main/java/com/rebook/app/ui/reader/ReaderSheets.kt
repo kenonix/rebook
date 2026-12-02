@@ -228,66 +228,106 @@ fun TypographySettingsSheet(
                 }
             }
 
-            // Font Family (Built-in + External TTF/OTF Folder) & Reading Mode
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RebookSectionHeader(
-                        title = "폰트 (${customFonts.size}개 외부 폰트)",
-                        modifier = Modifier.weight(1f)
-                    )
-                    RebookChip(
-                        label = "폰트 폴더 (TTF/OTF)",
-                        leadingIcon = Icons.Outlined.FolderOpen,
-                        onClick = onImportFontFolder
-                    )
-                }
+            // Font Picker Launcher (dedicated modal for 160+ fonts) & Reading Mode
+            var showFontPicker by remember { mutableStateOf(false) }
+            var showMarginDialog by remember { mutableStateOf(false) }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    ReaderFontFamily.entries.forEach { family ->
-                        RebookChip(
-                            label = family.label,
-                            selected = settings.customFontPath == null && settings.fontFamily == family,
-                            onClick = {
-                                onUpdateSettings { it.copy(fontFamily = family, customFontPath = null) }
-                            }
-                        )
-                    }
-                    customFonts.forEach { fontItem ->
-                        RebookChip(
-                            label = "${fontItem.displayName} (${fontItem.formatLabel})",
-                            selected = settings.customFontPath == fontItem.filePath,
-                            onClick = {
-                                onUpdateSettings { it.copy(customFontPath = fontItem.filePath) }
-                            }
-                        )
-                    }
+            val activeFontName = remember(settings.customFontPath, settings.fontFamily, customFonts) {
+                if (settings.customFontPath != null) {
+                    customFonts.firstOrNull { it.filePath == settings.customFontPath }?.displayName
+                        ?: settings.customFontPath.substringAfterLast('/').substringBeforeLast('.')
+                } else {
+                    settings.fontFamily.label
                 }
+            }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("보기 방식", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ReadingMode.entries.forEach { mode ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("폰트", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                            Text(
+                                text = "$activeFontName · 총 ${customFonts.size + ReaderFontFamily.entries.size}개",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.foregroundSubtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             RebookChip(
-                                label = mode.label,
-                                selected = settings.readingMode == mode,
-                                onClick = { onUpdateSettings { it.copy(readingMode = mode) } }
+                                label = "폰트 선택",
+                                selected = true,
+                                onClick = { showFontPicker = true }
+                            )
+                            RebookChip(
+                                label = "폴더 추가",
+                                leadingIcon = Icons.Outlined.FolderOpen,
+                                onClick = onImportFontFolder
                             )
                         }
                     }
+
+                    RebookDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("보기 방식", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ReadingMode.entries.forEach { mode ->
+                                RebookChip(
+                                    label = mode.label,
+                                    selected = settings.readingMode == mode,
+                                    onClick = { onUpdateSettings { it.copy(readingMode = mode) } }
+                                )
+                            }
+                        }
+                    }
                 }
+            }
+
+            if (showFontPicker) {
+                FontPickerDialog(
+                    settings = settings,
+                    customFonts = customFonts,
+                    onSelectBuiltIn = { family ->
+                        onUpdateSettings { it.copy(fontFamily = family, customFontPath = null) }
+                    },
+                    onSelectCustom = { path ->
+                        onUpdateSettings { it.copy(customFontPath = path) }
+                    },
+                    onImportFontFolder = onImportFontFolder,
+                    onDismiss = { showFontPicker = false }
+                )
+            }
+
+            if (showMarginDialog) {
+                MarginSettingsDialog(
+                    settings = settings,
+                    onApply = { l, r, t, b ->
+                        onUpdateSettings {
+                            it.copy(
+                                marginLeftDp = l,
+                                marginRightDp = r,
+                                marginTopDp = t,
+                                marginBottomDp = b,
+                                horizontalMarginDp = (l + r) / 2f,
+                                verticalMarginDp = (t + b) / 2f
+                            )
+                        }
+                    },
+                    onDismiss = { showMarginDialog = false }
+                )
             }
 
             // Core typography & margin sliders
@@ -322,19 +362,36 @@ fun TypographySettingsSheet(
                     RebookDivider()
                     SliderRow(
                         label = "좌우 여백",
-                        valueText = "${settings.horizontalMarginDp.roundToInt()} dp",
+                        valueText = "좌 ${settings.marginLeftDp.roundToInt()} / 우 ${settings.marginRightDp.roundToInt()} dp",
                         value = settings.horizontalMarginDp,
                         range = 4f..56f,
-                        onValueChange = { v -> onUpdateSettings { it.copy(horizontalMarginDp = v) } }
+                        onValueChange = { v ->
+                            onUpdateSettings {
+                                it.copy(horizontalMarginDp = v, marginLeftDp = v, marginRightDp = v)
+                            }
+                        }
                     )
                     RebookDivider()
                     SliderRow(
                         label = "상하 여백",
-                        valueText = "${settings.verticalMarginDp.roundToInt()} dp",
+                        valueText = "상 ${settings.marginTopDp.roundToInt()} / 하 ${settings.marginBottomDp.roundToInt()} dp",
                         value = settings.verticalMarginDp,
                         range = 12f..96f,
-                        onValueChange = { v -> onUpdateSettings { it.copy(verticalMarginDp = v) } }
+                        onValueChange = { v ->
+                            onUpdateSettings {
+                                it.copy(verticalMarginDp = v, marginTopDp = v, marginBottomDp = v)
+                            }
+                        }
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        RebookChip(
+                            label = "좌/우/상/하 개별 숫자 입력",
+                            onClick = { showMarginDialog = true }
+                        )
+                    }
                     RebookDivider()
                     SliderRow(
                         label = "워밍 필터 (블루라이트)",
