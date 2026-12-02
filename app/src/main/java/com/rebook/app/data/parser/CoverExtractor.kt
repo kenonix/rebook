@@ -44,15 +44,24 @@ object CoverExtractor {
                 sampleSize *= 2
             }
 
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val bitmap = BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, decodeOpts)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, decodeOpts)
                 ?: return null
+
+            val cleanBitmap = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(cleanBitmap)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(decoded, 0f, 0f, null)
+            decoded.recycle()
 
             val outFile = coverFileForKey(context, key)
             FileOutputStream(outFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                cleanBitmap.compress(Bitmap.CompressFormat.JPEG, 86, fos)
             }
-            memoryCache.put(outFile.absolutePath, bitmap)
+            memoryCache.put(outFile.absolutePath, cleanBitmap)
             outFile.absolutePath
         }.getOrNull()
     }

@@ -1251,7 +1251,10 @@ fun ReaderScreen(
             onSelectChapter = { idx -> viewModel.jumpTo(idx, 0) },
             onJumpToAnnotation = { ann -> viewModel.jumpTo(ann.chapterIndex, ann.paragraphIndex) },
             onDeleteAnnotation = viewModel::deleteAnnotation,
-            onReparseBook = { viewModel.retryHydration(forceReparse = true) },
+            onReparseBook = {
+                epubImageCache.evictAll()
+                viewModel.retryHydration(forceReparse = true)
+            },
             onDismiss = { showContentsSheet = false }
         )
     }
@@ -1337,7 +1340,10 @@ private fun EpubInlineImage(
                     while (bounds.outWidth / (sample * 2) >= 1440) {
                         sample *= 2
                     }
-                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                    }
                     BitmapFactory.decodeFile(filePath, opts)?.asImageBitmap()?.also {
                         epubImageCache.put(filePath, it)
                     }

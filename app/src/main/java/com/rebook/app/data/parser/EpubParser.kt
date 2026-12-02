@@ -1,6 +1,10 @@
 package com.rebook.app.data.parser
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import com.rebook.app.domain.model.BookFormat
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
@@ -11,6 +15,7 @@ import java.io.InputStream
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 /**
@@ -92,40 +97,47 @@ object EpubParser {
         val textEntries = mutableMapOf<String, ByteArray>()
         val savedImagePaths = mutableMapOf<String, String>()
         val bookImageDir = imageDirForBook(context, cacheKey)
+        // Clean old extracted images for this book to avoid stale/corrupt collisions on re-parse
+        bookImageDir.listFiles()?.forEach { it.delete() }
 
-        // Memory-safe streaming: load text/xml/html into RAM, stream ALL images directly to disk
-        ZipInputStream(inputStream).use { zis ->
-            var entry = zis.nextEntry
-            var imageCounter = 0
-            while (entry != null) {
-                val name = entry.name
-                if (!entry.isDirectory) {
+        // Copy EPUB stream to a temp file and read via java.util.zip.ZipFile (Central Directory)
+        // to eliminate ZipInputStream local-header / data-descriptor corruption on real-world EPUBs.
+        val tempZip = File.createTempFile("rebook_epub_", ".epub", context.cacheDir)
+        try {
+            FileOutputStream(tempZip).use { fos ->
+                inputStream.copyTo(fos, bufferSize = 64 * 1024)
+            }
+            ZipFile(tempZip).use { zip ->
+                var imageCounter = 0
+                val entriesEnum = zip.entries()
+                while (entriesEnum.hasMoreElements()) {
+                    val entry = entriesEnum.nextElement()
+                    if (entry.isDirectory) continue
+                    val name = entry.name
                     val lower = name.lowercase()
                     when {
                         isTextOrXmlEntry(lower) -> {
                             if (entry.size <= 6_000_000L) {
-                                textEntries[name] = zis.readBytes()
+                                zip.getInputStream(entry).use { es ->
+                                    textEntries[name] = es.readBytes()
+                                }
                             }
                         }
                         isImageEntry(lower) -> {
-                            val ext = lower.substringAfterLast('.', "jpg")
-                            val outFile = File(bookImageDir, "img_${imageCounter++}.$ext")
-                            runCatching {
-                                FileOutputStream(outFile).use { fos ->
-                                    zis.copyTo(fos, bufferSize = 32 * 1024)
-                                }
-                                if (outFile.length() > 0L) {
-                                    savedImagePaths[name] = outFile.absolutePath
-                                } else {
-                                    outFile.delete()
-                                }
+                            val rawBytes = runCatching {
+                                zip.getInputStream(entry).use { es -> es.readBytes() }
+                            }.getOrNull() ?: continue
+                            if (rawBytes.isEmpty()) continue
+                            val outFile = File(bookImageDir, "img_${imageCounter++}.jpg")
+                            if (decodeAndSaveCleanImage(rawBytes, outFile)) {
+                                savedImagePaths[name] = outFile.absolutePath
                             }
                         }
                     }
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
+        } finally {
+            tempZip.delete()
         }
 
         val lowerLookup = textEntries.keys.associateBy { it.lowercase().trimStart('/') }
@@ -308,6 +320,38 @@ object EpubParser {
             chapters = chapters,
             coverPath = coverPath
         )
+    }
+
+    private fun decodeAndSaveCleanImage(rawBytes: ByteArray, outFile: File): Boolean {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 1600) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                ?: return false
+
+            // Composite onto opaque white ARGB_8888 canvas so transparent PNG/WebP or non-standard color profiles render cleanly
+            val cleanBitmap = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(cleanBitmap)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(decoded, 0f, 0f, null)
+            decoded.recycle()
+
+            FileOutputStream(outFile).use { fos ->
+                cleanBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos)
+            }
+            cleanBitmap.recycle()
+            outFile.exists() && outFile.length() > 0L
+        }.getOrDefault(false)
     }
 
     private fun imageDirForBook(context: Context, cacheKey: String): File {
@@ -500,7 +544,10 @@ object EpubParser {
             }
         }
 
-        val resolvedCoverHref = coverPropHref ?: coverMetaId?.let { manifest[it] }
+        val candidateCoverHref = coverPropHref
+            ?: coverMetaId?.let { manifest[it] }
+            ?: coverMetaId?.takeIf { isImageEntry(it.lowercase()) }
+        val resolvedCoverHref = candidateCoverHref?.takeIf { isImageEntry(it.lowercase()) }
         val resolvedNcxHref = spineTocId?.let { manifest[it] } ?: ncxHref
         return OpfData(title, author, manifest, spine, resolvedCoverHref, navHref, resolvedNcxHref)
     }
