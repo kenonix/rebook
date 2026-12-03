@@ -67,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -310,27 +311,32 @@ fun LibraryScreen(
                     }
                 }
 
-                // Single file import
+                // Single file import (compact '+' only on narrow mobile screens to prevent wrapping)
+                val showImportLabel = LocalConfiguration.current.screenWidthDp >= 460
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(7.dp))
                         .background(colors.accentPrimary)
                         .clickable(onClick = onImportClick)
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                        .padding(horizontal = if (showImportLabel) 9.dp else 7.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Add,
-                        contentDescription = null,
+                        contentDescription = tr("책 추가", "Import book"),
                         tint = colors.onAccentPrimary,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Text(
-                        text = tr("추가", "Import"),
-                        color = colors.onAccentPrimary,
-                        style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp)
-                    )
+                    if (showImportLabel) {
+                        Text(
+                            text = tr("추가", "Import"),
+                            color = colors.onAccentPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp)
+                        )
+                    }
                 }
             }
         }
