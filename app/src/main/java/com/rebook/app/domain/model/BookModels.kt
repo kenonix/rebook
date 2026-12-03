@@ -95,7 +95,8 @@ data class Chapter(
     val index: Int,
     val title: String,
     val content: String,
-    val wordCount: Int
+    val wordCount: Int,
+    val depth: Int = 0
 ) {
     val paragraphs: List<String> by lazy {
         val primary = content

@@ -24,7 +24,8 @@ data class ChapterEntity(
     val chapterIndex: Int,
     val title: String,
     val content: String,
-    val wordCount: Int
+    val wordCount: Int,
+    val depth: Int = 0
 )
 
 fun ChapterEntity.toDomain(): Chapter = Chapter(
@@ -33,7 +34,8 @@ fun ChapterEntity.toDomain(): Chapter = Chapter(
     index = chapterIndex,
     title = title,
     content = content,
-    wordCount = wordCount
+    wordCount = wordCount,
+    depth = depth
 )
 
 fun Chapter.toEntity(bookIdOverride: Long = bookId): ChapterEntity = ChapterEntity(
@@ -42,5 +44,6 @@ fun Chapter.toEntity(bookIdOverride: Long = bookId): ChapterEntity = ChapterEnti
     chapterIndex = index,
     title = title,
     content = content,
-    wordCount = wordCount
+    wordCount = wordCount,
+    depth = depth
 )

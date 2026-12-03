@@ -170,7 +170,8 @@ class LibraryRepository(
                         chapterIndex = ch.index,
                         title = ch.title,
                         content = ch.content,
-                        wordCount = ch.wordCount
+                        wordCount = ch.wordCount,
+                        depth = ch.depth
                     )
                 }
                 bookDao.insertBookWithChapters(bookEntity, chapterEntities)
@@ -302,7 +303,8 @@ class LibraryRepository(
                     chapterIndex = ch.index,
                     title = ch.title,
                     content = ch.content,
-                    wordCount = ch.wordCount
+                    wordCount = ch.wordCount,
+                    depth = ch.depth
                 )
             }
             if (forceReparse) {

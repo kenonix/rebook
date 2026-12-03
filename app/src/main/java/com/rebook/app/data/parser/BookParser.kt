@@ -10,7 +10,8 @@ data class ParsedChapter(
     val index: Int,
     val title: String,
     val content: String,
-    val wordCount: Int
+    val wordCount: Int,
+    val depth: Int = 0
 )
 
 data class ParsedBook(

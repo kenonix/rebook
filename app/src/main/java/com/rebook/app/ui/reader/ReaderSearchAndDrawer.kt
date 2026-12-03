@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -127,6 +128,18 @@ fun ContentsAndAnnotationsSheet(
                     0 -> {
                         items(tocChapters, key = { it.index }) { chapter ->
                             val isCurrent = chapter.index == currentChapterIndex
+                            val clampedDepth = chapter.depth.coerceIn(0, 3)
+                            val dotSize = when (clampedDepth) {
+                                0 -> 8.dp
+                                1 -> 6.dp
+                                else -> 4.dp
+                            }
+                            val dotColor = when (clampedDepth) {
+                                0 -> if (isCurrent) colors.accentPrimary else colors.foreground
+                                1 -> Color(0xFFD97706)
+                                else -> Color(0xFF64748B)
+                            }
+
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -134,19 +147,54 @@ fun ContentsAndAnnotationsSheet(
                                         onSelectChapter(chapter.index)
                                         onDismiss()
                                     }
-                                    .padding(vertical = 12.dp),
+                                    .padding(
+                                        start = (clampedDepth * 18).dp,
+                                        top = if (clampedDepth == 0) 12.dp else 9.dp,
+                                        bottom = if (clampedDepth == 0) 12.dp else 9.dp
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text(
-                                    text = chapter.title,
-                                    color = if (isCurrent) colors.foreground else colors.foregroundMuted,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.weight(1f)
-                                )
+                                ) {
+                                    if (clampedDepth > 0) {
+                                        Text(
+                                            text = "└",
+                                            color = colors.foregroundSubtle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(end = 6.dp)
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(dotSize)
+                                            .clip(CircleShape)
+                                            .background(dotColor)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = chapter.title,
+                                        color = when {
+                                            isCurrent -> colors.foreground
+                                            clampedDepth == 0 -> colors.foreground
+                                            else -> colors.foregroundMuted
+                                        },
+                                        fontWeight = when {
+                                            isCurrent -> FontWeight.SemiBold
+                                            clampedDepth == 0 -> FontWeight.Medium
+                                            else -> FontWeight.Normal
+                                        },
+                                        style = when (clampedDepth) {
+                                            0 -> MaterialTheme.typography.bodyLarge
+                                            1 -> MaterialTheme.typography.bodyMedium
+                                            else -> MaterialTheme.typography.bodySmall
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 RebookBadge(text = "${chapter.wordCount}w")
                             }

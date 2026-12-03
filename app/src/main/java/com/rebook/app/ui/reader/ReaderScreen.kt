@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -85,6 +86,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -1156,12 +1158,11 @@ fun ReaderScreen(
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         if (state.chapters.size > 1) {
-                            Slider(
-                                value = state.currentChapterIndex.toFloat(),
-                                onValueChange = { viewModel.jumpTo(it.toInt(), 0) },
-                                valueRange = 0f..(state.chapters.lastIndex.coerceAtLeast(1)).toFloat(),
-                                steps = (state.chapters.size - 2).coerceAtLeast(0),
-                                modifier = Modifier.fillMaxWidth()
+                            HierarchicalChapterScrubber(
+                                chapters = state.chapters,
+                                currentChapterIndex = state.currentChapterIndex,
+                                surfaceColors = surfaceColors,
+                                onSelectChapter = { idx -> viewModel.jumpTo(idx, 0) }
                             )
                         } else {
                             RebookProgressBar(
@@ -1315,6 +1316,85 @@ fun ReaderScreen(
             },
             onDelete = { viewModel.deleteAnnotation(postIt.id) },
             onDismiss = { viewingPostIt = null }
+        )
+    }
+}
+
+@Composable
+private fun HierarchicalChapterScrubber(
+    chapters: List<com.rebook.app.domain.model.Chapter>,
+    currentChapterIndex: Int,
+    surfaceColors: com.rebook.app.ui.theme.ReaderSurfaceColors,
+    onSelectChapter: (Int) -> Unit
+) {
+    val maxIdx = (chapters.size - 1).coerceAtLeast(1)
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        // Visual hierarchical chapter dots: size & color distinguish top-level chapters vs sub-chapters
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(16.dp)
+                .padding(horizontal = 10.dp)
+        ) {
+            val cy = size.height / 2f
+            val progressX = (currentChapterIndex.toFloat() / maxIdx.toFloat()).coerceIn(0f, 1f) * size.width
+
+            // Base track
+            drawLine(
+                color = surfaceColors.chromeBorder,
+                start = Offset(0f, cy),
+                end = Offset(size.width, cy),
+                strokeWidth = 2.dp.toPx()
+            )
+            // Filled progress track
+            drawLine(
+                color = surfaceColors.ink,
+                start = Offset(0f, cy),
+                end = Offset(progressX, cy),
+                strokeWidth = 2.5.dp.toPx()
+            )
+
+            // Draw chapter & sub-chapter marker dots
+            chapters.forEachIndexed { idx, ch ->
+                if (ch.title.isBlank() && idx != currentChapterIndex) return@forEachIndexed
+                val x = (idx.toFloat() / maxIdx.toFloat()) * size.width
+                val depth = ch.depth.coerceIn(0, 2)
+                val radius = when (depth) {
+                    0 -> 4.2.dp.toPx()
+                    1 -> 2.8.dp.toPx()
+                    else -> 1.9.dp.toPx()
+                }
+                val dotColor = when {
+                    idx == currentChapterIndex -> surfaceColors.ink
+                    depth == 0 -> surfaceColors.ink.copy(alpha = if (idx <= currentChapterIndex) 0.95f else 0.45f)
+                    depth == 1 -> Color(0xFFD97706).copy(alpha = if (idx <= currentChapterIndex) 0.95f else 0.55f)
+                    else -> Color(0xFF64748B).copy(alpha = if (idx <= currentChapterIndex) 0.85f else 0.45f)
+                }
+                drawCircle(
+                    color = dotColor,
+                    radius = radius,
+                    center = Offset(x, cy)
+                )
+                if (idx == currentChapterIndex) {
+                    drawCircle(
+                        color = surfaceColors.ink.copy(alpha = 0.28f),
+                        radius = radius + 3.dp.toPx(),
+                        center = Offset(x, cy)
+                    )
+                }
+            }
+        }
+
+        Slider(
+            value = currentChapterIndex.toFloat(),
+            onValueChange = { onSelectChapter(it.toInt().coerceIn(0, maxIdx)) },
+            valueRange = 0f..maxIdx.toFloat(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp)
         )
     }
 }
