@@ -306,7 +306,7 @@ class LibraryRepository(
         }
 
         emit(FolderImportProgress(isScanning = true))
-        val discovered = mutableListOf<com.rebook.app.data.parser.DiscoveredSafFile>()
+        val discovered = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
         val seenUris = hashSetOf<String>()
         for (treeUri in combinedUris) {
             runCatching {
