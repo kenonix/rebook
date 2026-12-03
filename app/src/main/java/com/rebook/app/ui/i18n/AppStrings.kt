@@ -51,9 +51,9 @@ fun AppThemeMode.localizedLabel(): String = when (this) {
 fun ReaderTheme.localizedLabel(): String = when (this) {
     ReaderTheme.PAPER -> tr("종이", "Paper")
     ReaderTheme.SEPIA -> tr("세피아", "Sepia")
-    ReaderTheme.SAGE -> tr("세이지", "Sage")
     ReaderTheme.SLATE -> tr("슬레이트", "Slate")
-    ReaderTheme.AMOLED -> "AMOLED"
+    ReaderTheme.OBSIDIAN -> tr("옵시디언", "Obsidian")
+    ReaderTheme.EINK -> tr("전자잉크", "E-Ink")
 }
 
 @Composable
