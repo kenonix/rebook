@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -109,6 +110,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.rebook.app.data.parser.EpubImageAlign
+import com.rebook.app.data.parser.EpubImageSpec
 import com.rebook.app.data.parser.EpubParser
 import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.BookAnnotation
@@ -488,14 +491,10 @@ fun ReaderScreen(
                     }
 
                     itemsIndexed(paragraphs, key = { idx, _ -> "${chapter.index}_$idx" }) { idx, paragraph ->
-                        val trimmedPara = paragraph.trim()
-                        if (trimmedPara.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && trimmedPara.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)) {
-                            val imgPath = trimmedPara
-                                .removePrefix(EpubParser.IMAGE_TOKEN_PREFIX)
-                                .removeSuffix(EpubParser.IMAGE_TOKEN_SUFFIX)
-                                .trim()
-                            EpubInlineImage(
-                                filePath = imgPath,
+                        val imageSpecs = EpubParser.parseImageToken(paragraph)
+                        if (imageSpecs.isNotEmpty()) {
+                            EpubImageBlock(
+                                specs = imageSpecs,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 6.dp)
@@ -669,7 +668,8 @@ fun ReaderScreen(
                             viewportHeightPx = availHeightPx,
                             paragraphSpacingPx = paraGapPx,
                             titleBottomSpacingPx = titleGapPx,
-                            splitParagraphAcrossPages = state.settings.splitLongParagraphsInPaged
+                            splitParagraphAcrossPages = state.settings.splitLongParagraphsInPaged,
+                            density = density.density
                         )
                     }
 
@@ -754,9 +754,9 @@ fun ReaderScreen(
                                 )
                             }
                             activePage.slices.forEachIndexed { sliceIdx, slice ->
-                                if (!slice.imagePath.isNullOrBlank()) {
-                                    EpubInlineImage(
-                                        filePath = slice.imagePath,
+                                if (slice.imageSpecs.isNotEmpty()) {
+                                    EpubImageBlock(
+                                        specs = slice.imageSpecs,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .weight(1f, fill = false)
@@ -1405,10 +1405,42 @@ private val epubImageCache = object : LruCache<String, ImageBitmap>(20 * 1024) {
 }
 
 @Composable
-private fun EpubInlineImage(
-    filePath: String,
+private fun EpubImageBlock(
+    specs: List<EpubImageSpec>,
     modifier: Modifier = Modifier
 ) {
+    if (specs.size >= 2) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            EpubInlineImage(spec = specs[0], inRow = true)
+            EpubInlineImage(spec = specs[1], inRow = true)
+        }
+    } else if (specs.size == 1) {
+        val spec = specs[0]
+        val contentAlign = when (spec.align) {
+            EpubImageAlign.LEFT -> Alignment.CenterStart
+            EpubImageAlign.RIGHT -> Alignment.CenterEnd
+            EpubImageAlign.CENTER -> Alignment.Center
+        }
+        Box(
+            modifier = modifier,
+            contentAlignment = contentAlign
+        ) {
+            EpubInlineImage(spec = spec, inRow = false)
+        }
+    }
+}
+
+@Composable
+private fun EpubInlineImage(
+    spec: EpubImageSpec,
+    inRow: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val filePath = spec.path
     var bitmap by remember(filePath) { mutableStateOf<ImageBitmap?>(epubImageCache.get(filePath)) }
 
     LaunchedEffect(filePath) {
@@ -1439,11 +1471,25 @@ private fun EpubInlineImage(
 
     val bmp = bitmap
     if (bmp != null) {
+        // Respect CSS reference pixel sizing (1 CSS px ≈ 1 dp) capped at available width
+        val sizeModifier = if (inRow) {
+            val targetW = (spec.widthPx ?: bmp.width).dp.coerceAtMost(160.dp)
+            Modifier.width(targetW)
+        } else {
+            when {
+                spec.isCover -> Modifier.fillMaxWidth()
+                spec.widthPercent != null -> Modifier.fillMaxWidth(spec.widthPercent / 100f)
+                spec.widthPx != null -> Modifier.widthIn(max = spec.widthPx.dp).fillMaxWidth()
+                else -> Modifier.widthIn(max = bmp.width.dp).fillMaxWidth()
+            }
+        }
         Image(
             bitmap = bmp,
             contentDescription = null,
             contentScale = ContentScale.Fit,
-            modifier = modifier.clip(RoundedCornerShape(4.dp))
+            modifier = modifier
+                .then(sizeModifier)
+                .clip(RoundedCornerShape(4.dp))
         )
     }
 }

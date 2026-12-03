@@ -77,6 +77,9 @@ interface BookDao {
         lastReadAt: Long
     )
 
+    @Query("UPDATE books SET coverPath = :coverPath WHERE id = :bookId")
+    suspend fun updateCoverPath(bookId: Long, coverPath: String?)
+
     @Query("UPDATE books SET isFavorite = :isFavorite WHERE id = :bookId")
     suspend fun updateFavorite(bookId: Long, isFavorite: Boolean)
 

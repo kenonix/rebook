@@ -4,13 +4,14 @@ import android.graphics.BitmapFactory
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Constraints
+import com.rebook.app.data.parser.EpubImageSpec
 import com.rebook.app.data.parser.EpubParser
 import java.io.File
 
 data class PageTextSlice(
     val originalParagraphIndex: Int,
     val text: String,
-    val imagePath: String? = null
+    val imageSpecs: List<EpubImageSpec> = emptyList()
 )
 
 data class MeasuredPage(
@@ -36,7 +37,8 @@ object PagePaginator {
         viewportHeightPx: Int,
         paragraphSpacingPx: Int,
         titleBottomSpacingPx: Int,
-        splitParagraphAcrossPages: Boolean
+        splitParagraphAcrossPages: Boolean,
+        density: Float = 2.5f
     ): List<MeasuredPage> {
         if (viewportWidthPx <= 40 || viewportHeightPx <= 40) {
             return listOf(
@@ -83,16 +85,13 @@ object PagePaginator {
 
         paragraphs.forEachIndexed { pIdx, rawParagraph ->
             var pending = rawParagraph.trim()
-            if (pending.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && pending.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)) {
-                val imgPath = pending
-                    .removePrefix(EpubParser.IMAGE_TOKEN_PREFIX)
-                    .removeSuffix(EpubParser.IMAGE_TOKEN_SUFFIX)
-                    .trim()
-                val imgHeight = estimateImageHeightPx(imgPath, viewportWidthPx, viewportHeightPx)
+            val imageSpecs = EpubParser.parseImageToken(pending)
+            if (imageSpecs.isNotEmpty()) {
+                val imgHeight = estimateImageBlockHeightPx(imageSpecs, viewportWidthPx, viewportHeightPx, density)
                 if (imgHeight > remainingHeight && currentSlices.isNotEmpty()) {
                     finishCurrentPage()
                 }
-                currentSlices.add(PageTextSlice(pIdx, "", imagePath = imgPath))
+                currentSlices.add(PageTextSlice(pIdx, "", imageSpecs = imageSpecs))
                 remainingHeight -= (imgHeight + paragraphSpacingPx)
                 if (remainingHeight < 90) {
                     finishCurrentPage()
@@ -171,15 +170,39 @@ object PagePaginator {
         return pages
     }
 
-    private fun estimateImageHeightPx(path: String, maxWidthPx: Int, maxHeightPx: Int): Int {
-        val file = File(path)
-        if (!file.exists()) return (maxHeightPx * 0.4f).toInt()
+    private fun estimateImageBlockHeightPx(
+        specs: List<EpubImageSpec>,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+        density: Float
+    ): Int {
+        val perItemMaxW = if (specs.size >= 2) (maxWidthPx / 2).coerceAtLeast(40) else maxWidthPx
+        val maxH = specs.maxOfOrNull { spec ->
+            estimateSingleImageHeightPx(spec, perItemMaxW, maxHeightPx, density)
+        } ?: (maxHeightPx * 0.35f).toInt()
+        return maxH.coerceIn(48, (maxHeightPx * 0.88f).toInt().coerceAtLeast(160))
+    }
+
+    private fun estimateSingleImageHeightPx(
+        spec: EpubImageSpec,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+        density: Float
+    ): Int {
+        val file = File(spec.path)
+        if (!file.exists()) return (maxHeightPx * 0.35f).toInt()
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, opts)
+        BitmapFactory.decodeFile(spec.path, opts)
         val w = opts.outWidth
         val h = opts.outHeight
-        if (w <= 0 || h <= 0) return (maxHeightPx * 0.5f).toInt()
-        val scaledH = (maxWidthPx.toFloat() * (h.toFloat() / w.toFloat())).toInt()
-        return scaledH.coerceIn(120, (maxHeightPx * 0.88f).toInt().coerceAtLeast(160))
+        if (w <= 0 || h <= 0) return (maxHeightPx * 0.4f).toInt()
+
+        val targetWidthPx = when {
+            spec.isCover -> maxWidthPx.toFloat()
+            spec.widthPercent != null -> maxWidthPx.toFloat() * (spec.widthPercent / 100f)
+            spec.widthPx != null -> (spec.widthPx * density).coerceAtMost(maxWidthPx.toFloat())
+            else -> (w * density).coerceAtMost(maxWidthPx.toFloat())
+        }
+        return (targetWidthPx * (h.toFloat() / w.toFloat())).toInt()
     }
 }

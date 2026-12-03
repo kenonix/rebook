@@ -311,6 +311,9 @@ class LibraryRepository(
                 bookDao.deleteChaptersForBook(bookId)
             }
             bookDao.hydrateBookChapters(bookId, chapterEntities, parsed.totalWords)
+            if (!parsed.coverPath.isNullOrBlank()) {
+                bookDao.updateCoverPath(bookId, parsed.coverPath)
+            }
         }
     }
 
