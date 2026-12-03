@@ -1,8 +1,12 @@
 package com.rebook.app.ui.reader
 
+import android.graphics.Color as AndroidColor
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +24,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -38,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -45,7 +51,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -498,6 +510,253 @@ fun MarginSettingsDialog(
                             onDismiss()
                         }
                         .padding(horizontal = 18.dp, vertical = 9.dp)
+                ) {
+                    Text("적용", color = colors.onAccentPrimary, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Interactive HSV 2D Color Palette Picker modal for choosing custom reader Background or Font colors.
+ */
+@Composable
+fun ColorPalettePickerDialog(
+    title: String,
+    initialColorHex: Long,
+    previewBackgroundHex: Long,
+    previewTextHex: Long,
+    isEditingBackground: Boolean,
+    onSelectColor: (Long) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+
+    val initHsv = remember(initialColorHex) {
+        FloatArray(3).also { hsv ->
+            AndroidColor.colorToHSV(Color(initialColorHex).toArgb(), hsv)
+        }
+    }
+    var hue by remember { mutableFloatStateOf(initHsv[0]) }
+    var sat by remember { mutableFloatStateOf(initHsv[1]) }
+    var value by remember { mutableFloatStateOf(initHsv[2]) }
+
+    val pickedArgb = AndroidColor.HSVToColor(floatArrayOf(hue, sat, value))
+    val pickedHex = (pickedArgb.toLong() and 0xFFFFFFFFL)
+    val pickedColor = Color(pickedHex)
+
+    var hexInput by remember(pickedHex) {
+        mutableStateOf(String.format("#%06X", pickedArgb and 0xFFFFFF))
+    }
+
+    val quickSwatches = if (isEditingBackground) {
+        listOf(
+            0xFFFFFFFFL, 0xFFFCFCFB, 0xFFF6EFE2, 0xFFFDF6E3, 0xFFEBF5EB, 0xFFE8F1FA,
+            0xFF2B2D30, 0xFF1E1E22, 0xFF181A1F, 0xFF121214, 0xFF09090B, 0xFF000000
+        )
+    } else {
+        listOf(
+            0xFF000000, 0xFF18181B, 0xFF3A2E21, 0xFF263238, 0xFF1B4332, 0xFF1E3A8A,
+            0xFF71717A, 0xFFA1A1AA, 0xFFD8DCE3, 0xFFE4E4E7, 0xFFF4F4F5, 0xFFFFFFFF
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        val shape = RoundedCornerShape(14.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(colors.surfaceElevated)
+                .border(1.dp, colors.borderStrong, shape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = colors.foreground)
+                TextButton(onClick = {
+                    onReset()
+                    onDismiss()
+                }) {
+                    Text("기본값")
+                }
+            }
+
+            // Live reading sample preview
+            val previewBg = if (isEditingBackground) pickedColor else Color(previewBackgroundHex)
+            val previewInk = if (isEditingBackground) Color(previewTextHex) else pickedColor
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(previewBg)
+                    .border(1.dp, colors.borderStrong, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = "다람쥐 헌 쳇바퀴에 타고파 · Preview Aa",
+                    color = previewInk,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            }
+
+            // 2D Saturation x Value (Brightness) Palette Box
+            val pureHueColor = Color(AndroidColor.HSVToColor(floatArrayOf(hue, 1f, 1f)))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(170.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .border(1.dp, colors.borderStrong, RoundedCornerShape(10.dp))
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            sat = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            value = (1f - offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, _ ->
+                            change.consume()
+                            sat = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            value = (1f - change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxWidth().height(170.dp)) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(listOf(Color.White, pureHueColor))
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(listOf(Color.Transparent, Color.Black))
+                    )
+                    val cx = sat * size.width
+                    val cy = (1f - value) * size.height
+                    drawCircle(
+                        color = Color.White,
+                        radius = 10.dp.toPx(),
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 2.5.dp.toPx())
+                    )
+                    drawCircle(
+                        color = Color.Black,
+                        radius = 12.dp.toPx(),
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 1.dp.toPx())
+                    )
+                }
+            }
+
+            // 360-degree Rainbow Hue Slider Bar
+            val rainbowColors = remember {
+                listOf(
+                    Color(0xFFFF0000), Color(0xFFFFFF00), Color(0xFF00FF00),
+                    Color(0xFF00FFFF), Color(0xFF0000FF), Color(0xFFFF00FF), Color(0xFFFF0000)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .border(1.dp, colors.borderStrong, RoundedCornerShape(999.dp))
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            hue = ((offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f) * 360f)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, _ ->
+                            change.consume()
+                            hue = ((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f) * 360f)
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxWidth().height(26.dp)) {
+                    drawRect(brush = Brush.horizontalGradient(rainbowColors))
+                    val x = (hue / 360f) * size.width
+                    drawCircle(
+                        color = Color.White,
+                        radius = 10.dp.toPx(),
+                        center = Offset(x, size.height / 2f),
+                        style = Stroke(width = 2.5.dp.toPx())
+                    )
+                }
+            }
+
+            // Quick Preset Swatches (2 rows of 6)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                quickSwatches.chunked(6).forEach { rowSwatches ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        rowSwatches.forEach { hex ->
+                            val isMatch = (hex and 0xFFFFFFL) == (pickedHex and 0xFFFFFFL)
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(hex))
+                                    .border(
+                                        width = if (isMatch) 2.5.dp else 1.dp,
+                                        color = if (isMatch) colors.accentPrimary else colors.borderStrong,
+                                        shape = CircleShape
+                                    )
+                                    .clickable {
+                                        val hsv = FloatArray(3)
+                                        AndroidColor.colorToHSV(Color(hex).toArgb(), hsv)
+                                        hue = hsv[0]
+                                        sat = hsv[1]
+                                        value = hsv[2]
+                                    }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Hex input + Apply
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = hexInput,
+                    onValueChange = { raw ->
+                        hexInput = raw.take(7)
+                        val cleaned = raw.trim().removePrefix("#")
+                        if (cleaned.length == 6) {
+                            cleaned.toLongOrNull(16)?.let { rgb ->
+                                val argb = (0xFF000000L or rgb).toInt()
+                                val hsv = FloatArray(3)
+                                AndroidColor.colorToHSV(argb, hsv)
+                                hue = hsv[0]
+                                sat = hsv[1]
+                                value = hsv[2]
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    label = { Text("HEX") },
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onDismiss) { Text("취소") }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.accentPrimary)
+                        .clickable {
+                            onSelectColor(pickedHex)
+                            onDismiss()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
                     Text("적용", color = colors.onAccentPrimary, style = MaterialTheme.typography.labelLarge)
                 }

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.RecordVoiceOver
@@ -50,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -147,14 +149,20 @@ fun TypographySettingsSheet(
                 }
             }
 
-            // Custom Background Color, Font Color & Background Image
+            // Custom Background Color, Font Color (with full HSV Color Palette Picker) & Background Image
+            var showBgColorPalette by remember { mutableStateOf(false) }
+            var showTextColorPalette by remember { mutableStateOf(false) }
+            val currentThemeSurface = settings.readerTheme.toSurfaceColors()
+            val effectiveBgHex = settings.customBackgroundHex ?: (currentThemeSurface.background.toArgb().toLong() and 0xFFFFFFFFL)
+            val effectiveInkHex = settings.customTextColorHex ?: (currentThemeSurface.ink.toArgb().toLong() and 0xFFFFFFFFL)
+
             RebookCard {
                 Column(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val bgSwatches = listOf(0xFFFCFCFB, 0xFFF6EFE2, 0xFFE8F5E9, 0xFFE3F2FD, 0xFF181A1F, 0xFF09090B)
-                    val inkSwatches = listOf(0xFF18181B, 0xFF3A2E21, 0xFF1B4332, 0xFF1E3A8A, 0xFFD8DCE3, 0xFFF4F4F5)
+                    val bgSwatches = listOf(0xFFFCFCFB, 0xFFF6EFE2, 0xFFE8F5E9, 0xFF181A1F, 0xFF09090B)
+                    val inkSwatches = listOf(0xFF18181B, 0xFF3A2E21, 0xFF1E3A8A, 0xFFD8DCE3, 0xFFF4F4F5)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -162,7 +170,7 @@ fun TypographySettingsSheet(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("배경 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             bgSwatches.forEach { hex ->
                                 val selected = settings.customBackgroundHex == hex
                                 Box(
@@ -174,9 +182,11 @@ fun TypographySettingsSheet(
                                         .clickable { onUpdateSettings { it.copy(customBackgroundHex = hex) } }
                                 )
                             }
-                            if (settings.customBackgroundHex != null) {
-                                RebookChip(label = "초기화", onClick = { onUpdateSettings { it.copy(customBackgroundHex = null) } })
-                            }
+                            RebookChip(
+                                label = "팔레트",
+                                leadingIcon = Icons.Outlined.Palette,
+                                onClick = { showBgColorPalette = true }
+                            )
                         }
                     }
 
@@ -187,8 +197,8 @@ fun TypographySettingsSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("폰트 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("글씨 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             inkSwatches.forEach { hex ->
                                 val selected = settings.customTextColorHex == hex
                                 Box(
@@ -200,9 +210,11 @@ fun TypographySettingsSheet(
                                         .clickable { onUpdateSettings { it.copy(customTextColorHex = hex) } }
                                 )
                             }
-                            if (settings.customTextColorHex != null) {
-                                RebookChip(label = "초기화", onClick = { onUpdateSettings { it.copy(customTextColorHex = null) } })
-                            }
+                            RebookChip(
+                                label = "팔레트",
+                                leadingIcon = Icons.Outlined.Palette,
+                                onClick = { showTextColorPalette = true }
+                            )
                         }
                     }
 
@@ -226,6 +238,32 @@ fun TypographySettingsSheet(
                         }
                     }
                 }
+            }
+
+            if (showBgColorPalette) {
+                ColorPalettePickerDialog(
+                    title = "배경 색상 팔레트",
+                    initialColorHex = effectiveBgHex,
+                    previewBackgroundHex = effectiveBgHex,
+                    previewTextHex = effectiveInkHex,
+                    isEditingBackground = true,
+                    onSelectColor = { hex -> onUpdateSettings { it.copy(customBackgroundHex = hex) } },
+                    onReset = { onUpdateSettings { it.copy(customBackgroundHex = null) } },
+                    onDismiss = { showBgColorPalette = false }
+                )
+            }
+
+            if (showTextColorPalette) {
+                ColorPalettePickerDialog(
+                    title = "글씨 색상 팔레트",
+                    initialColorHex = effectiveInkHex,
+                    previewBackgroundHex = effectiveBgHex,
+                    previewTextHex = effectiveInkHex,
+                    isEditingBackground = false,
+                    onSelectColor = { hex -> onUpdateSettings { it.copy(customTextColorHex = hex) } },
+                    onReset = { onUpdateSettings { it.copy(customTextColorHex = null) } },
+                    onDismiss = { showTextColorPalette = false }
+                )
             }
 
             // Font Picker Launcher (dedicated modal for 160+ fonts) & Reading Mode
@@ -358,6 +396,14 @@ fun TypographySettingsSheet(
                         value = settings.lineHeightMultiplier,
                         range = 1.1f..2.4f,
                         onValueChange = { v -> onUpdateSettings { it.copy(lineHeightMultiplier = v) } }
+                    )
+                    RebookDivider()
+                    SliderRow(
+                        label = "문단 간격",
+                        valueText = "${settings.paragraphSpacingDp.roundToInt()} dp",
+                        value = settings.paragraphSpacingDp,
+                        range = 0f..40f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(paragraphSpacingDp = v) } }
                     )
                     RebookDivider()
                     SliderRow(
