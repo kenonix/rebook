@@ -752,6 +752,8 @@ fun ReaderScreen(
                     val columnGapPx = with(density) { columnGapDp.toPx().toInt() }
                     val columnWidthPx = ((availWidthPx - columnGapPx * (effectiveColumns - 1)) / effectiveColumns)
                         .coerceAtLeast(80)
+                    val columnWidthDp = with(density) { columnWidthPx.toDp() }
+                    val centerEachColumn = effectiveColumns > 1 && state.settings.epubCenterEachColumn
 
                     val bodyStyle = remember(
                         fontFamily,
@@ -874,8 +876,8 @@ fun ReaderScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(
-                                    start = leftPadDp,
-                                    end = rightPadDp,
+                                    start = if (centerEachColumn) 0.dp else leftPadDp,
+                                    end = if (centerEachColumn) 0.dp else rightPadDp,
                                     top = topPadDp,
                                     bottom = bottomPadDp
                                 )
@@ -884,7 +886,7 @@ fun ReaderScreen(
                                 if (slotIdx > 0) {
                                     Box(
                                         modifier = Modifier
-                                            .width(columnGapDp)
+                                            .width(if (centerEachColumn) 1.dp else columnGapDp)
                                             .fillMaxHeight(),
                                         contentAlignment = Alignment.Center
                                     ) {
@@ -896,9 +898,14 @@ fun ReaderScreen(
                                         )
                                     }
                                 }
-                                Column(
+                                Box(
                                     modifier = Modifier
                                         .weight(1f)
+                                        .fillMaxHeight(),
+                                    contentAlignment = Alignment.TopCenter
+                                ) {
+                                Column(
+                                    modifier = (if (centerEachColumn) Modifier.width(columnWidthDp) else Modifier.fillMaxWidth())
                                         .fillMaxHeight(),
                                     verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
                                 ) {
@@ -1010,6 +1017,7 @@ fun ReaderScreen(
                                             )
                                         }
                                     }
+                                }
                                 }
                             }
                         }

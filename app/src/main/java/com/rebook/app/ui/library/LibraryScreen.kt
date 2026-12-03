@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.ImageSearch
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -89,6 +90,9 @@ import com.rebook.app.ui.components.RebookProgressBar
 import com.rebook.app.ui.components.RebookSectionHeader
 import com.rebook.app.ui.components.formatFileSize
 import com.rebook.app.ui.components.formatRelativeTime
+import com.rebook.app.ui.i18n.LocalAppLanguage
+import com.rebook.app.ui.i18n.localizedLabel
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
 
 @Composable
@@ -253,7 +257,7 @@ fun LibraryScreen(
                         onDismissRequest = { scanMenuExpanded = false }
                     ) {
                         DropdownMenuItem(
-                            text = { Text("기존 폴더 다시 스캔") },
+                            text = { Text(tr("기존 폴더 다시 스캔", "Rescan Loaded Folders")) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Outlined.Refresh,
@@ -268,7 +272,7 @@ fun LibraryScreen(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("책 표지 다시 스캔") },
+                            text = { Text(tr("책 표지 다시 스캔", "Rescan All Book Covers")) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Outlined.ImageSearch,
@@ -280,6 +284,27 @@ fun LibraryScreen(
                             onClick = {
                                 scanMenuExpanded = false
                                 viewModel.rescanAllBookCovers()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val nextLabel = if (LocalAppLanguage.current == com.rebook.app.domain.model.AppLanguage.KO) {
+                                    "언어: 한국어 → English"
+                                } else {
+                                    "Language: English → 한국어"
+                                }
+                                Text(nextLabel)
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.Language,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                scanMenuExpanded = false
+                                viewModel.toggleAppLanguage()
                             }
                         )
                     }
@@ -302,7 +327,7 @@ fun LibraryScreen(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "Import",
+                        text = tr("추가", "Import"),
                         color = colors.onAccentPrimary,
                         style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp)
                     )
@@ -329,9 +354,12 @@ fun LibraryScreen(
                     ) {
                         Text(
                             text = if (fp.isScanning) {
-                                "Scanning folder via SAF cursor…"
+                                tr("폴더 스캔 중…", "Scanning folder…")
                             } else {
-                                "Indexing ${fp.processedCount} / ${fp.totalDiscovered} · ${fp.workers} workers"
+                                tr(
+                                    "인덱싱 중 ${fp.processedCount} / ${fp.totalDiscovered} · 워커 ${fp.workers}개",
+                                    "Indexing ${fp.processedCount} / ${fp.totalDiscovered} · ${fp.workers} workers"
+                                )
                             },
                             color = colors.foreground,
                             style = MaterialTheme.typography.labelMedium
@@ -372,7 +400,7 @@ fun LibraryScreen(
             ) {
                 Text(text = msg, color = colors.foreground, style = MaterialTheme.typography.bodySmall)
                 Text(
-                    text = "Dismiss",
+                    text = tr("닫기", "Dismiss"),
                     color = colors.foregroundMuted,
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.clickable(onClick = viewModel::clearStatusMessage)
@@ -396,14 +424,14 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 RebookChip(
-                    label = "Folders",
+                    label = tr("폴더", "Folders"),
                     selected = state.isFolderTreeMode,
                     leadingIcon = Icons.Outlined.AccountTree,
                     onClick = viewModel::toggleFolderTreeMode
                 )
                 LibraryFilter.entries.forEach { filter ->
                     RebookChip(
-                        label = filter.label,
+                        label = filter.localizedLabel(),
                         selected = state.filter == filter,
                         onClick = { viewModel.setFilter(filter) }
                     )
@@ -414,7 +442,7 @@ fun LibraryScreen(
 
             Box {
                 RebookChip(
-                    label = state.sort.label,
+                    label = state.sort.localizedLabel(),
                     leadingIcon = Icons.Outlined.SwapVert,
                     onClick = { sortMenuExpanded = true }
                 )
@@ -426,7 +454,7 @@ fun LibraryScreen(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    text = sort.label,
+                                    text = sort.localizedLabel(),
                                     fontWeight = if (sort == state.sort) FontWeight.SemiBold else FontWeight.Normal
                                 )
                             },
@@ -481,7 +509,7 @@ fun LibraryScreen(
 
                 if (foldersToShow.isNotEmpty()) {
                     item(key = "folders_header") {
-                        RebookSectionHeader(title = "Folders", trailing = "${foldersToShow.size} dirs")
+                        RebookSectionHeader(title = tr("폴더", "Folders"), trailing = tr("${foldersToShow.size}개", "${foldersToShow.size} dirs"))
                     }
                     items(foldersToShow, key = { "folder_${it.fullPath}" }) { node ->
                         FolderListRow(
@@ -495,8 +523,8 @@ fun LibraryScreen(
                 if (booksToShow.isNotEmpty() || foldersToShow.isEmpty()) {
                     item(key = "books_header") {
                         RebookSectionHeader(
-                            title = if (state.isFolderTreeMode) "Books" else state.filter.label,
-                            trailing = "${booksToShow.size} items"
+                            title = if (state.isFolderTreeMode) tr("책", "Books") else state.filter.localizedLabel(),
+                            trailing = tr("${booksToShow.size}권", "${booksToShow.size} items")
                         )
                     }
                 }

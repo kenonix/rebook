@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.FolderImportProgress
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.FolderNode
@@ -353,6 +354,21 @@ class LibraryViewModel(
                 }
                 current.copy(appThemeMode = next)
             }
+        }
+    }
+
+    fun toggleAppLanguage() {
+        viewModelScope.launch {
+            preferences.updateSettings { current ->
+                val next = if (current.appLanguage == AppLanguage.KO) AppLanguage.EN else AppLanguage.KO
+                current.copy(appLanguage = next)
+            }
+        }
+    }
+
+    fun setAppLanguage(language: AppLanguage) {
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(appLanguage = language) }
         }
     }
 

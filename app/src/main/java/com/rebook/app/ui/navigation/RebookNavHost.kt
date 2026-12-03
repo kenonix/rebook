@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,8 +43,11 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.rebook.app.di.AppContainer
+import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.ui.components.CommandPaletteDialog
 import com.rebook.app.ui.components.RebookDivider
+import com.rebook.app.ui.i18n.LocalAppLanguage
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.library.LibraryScreen
 import com.rebook.app.ui.library.LibraryViewModel
 import com.rebook.app.ui.notes.NotesScreen
@@ -56,12 +60,13 @@ import com.rebook.app.ui.theme.RebookTokens
 
 private enum class TopLevelTab(
     val route: String,
-    val label: String,
+    val labelKo: String,
+    val labelEn: String,
     val icon: ImageVector
 ) {
-    LIBRARY("library", "Library", Icons.Outlined.AutoStories),
-    NOTES("notes", "Notes", Icons.Outlined.BookmarkBorder),
-    STATS("stats", "Activity", Icons.Outlined.BarChart)
+    LIBRARY("library", "서재", "Library", Icons.Outlined.AutoStories),
+    NOTES("notes", "노트", "Notes", Icons.Outlined.BookmarkBorder),
+    STATS("stats", "활동 · 설정", "Activity", Icons.Outlined.BarChart)
 }
 
 @Composable
@@ -83,6 +88,9 @@ fun RebookNavHost(
     )
 
     val libraryState by libraryViewModel.uiState.collectAsStateWithLifecycle()
+    val appSettings by container.preferencesRepository.settingsFlow.collectAsStateWithLifecycle(
+        initialValue = ReaderSettings()
+    )
     var showCommandPalette by remember { mutableStateOf(false) }
 
     val openDocumentLauncher = rememberLauncherForActivityResult(
@@ -133,6 +141,7 @@ fun RebookNavHost(
     val currentRoute = navBackStackEntry?.destination?.route
     val isReaderRoute = currentRoute?.startsWith("reader/") == true
 
+    CompositionLocalProvider(LocalAppLanguage provides appSettings.appLanguage) {
     Scaffold(
         containerColor = RebookTokens.colors.canvas,
         bottomBar = {
@@ -215,8 +224,10 @@ fun RebookNavHost(
             onOpenBook = { bookId -> navController.navigate("reader/$bookId") },
             onImportFile = launchImport,
             onImportFolder = launchFolderImport,
-            onToggleTheme = libraryViewModel::cycleAppTheme
+            onToggleTheme = libraryViewModel::cycleAppTheme,
+            onToggleLanguage = libraryViewModel::toggleAppLanguage
         )
+    }
     }
 }
 
@@ -250,14 +261,15 @@ private fun RebookBottomBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    val tabLabel = tr(tab.labelKo, tab.labelEn)
                     Icon(
                         imageVector = tab.icon,
-                        contentDescription = tab.label,
+                        contentDescription = tabLabel,
                         tint = tint,
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
-                        text = tab.label,
+                        text = tabLabel,
                         color = tint,
                         style = MaterialTheme.typography.labelSmall
                     )

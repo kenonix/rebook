@@ -47,6 +47,7 @@ import com.rebook.app.ui.components.RebookCard
 import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.formatRelativeTime
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
 
 @Composable
@@ -77,12 +78,12 @@ fun NotesScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Notes", color = colors.foreground, style = MaterialTheme.typography.titleLarge)
-                RebookBadge(text = "${state.annotations.size} entries")
+                Text(tr("노트", "Notes"), color = colors.foreground, style = MaterialTheme.typography.titleLarge)
+                RebookBadge(text = tr("${state.annotations.size}개", "${state.annotations.size} entries"))
             }
 
             RebookChip(
-                label = "Export MD",
+                label = tr("MD 내보내기", "Export MD"),
                 leadingIcon = Icons.Outlined.IosShare,
                 onClick = {
                     val markdown = viewModel.exportAsMarkdown()
@@ -123,7 +124,7 @@ fun NotesScreen(
                 Box(modifier = Modifier.weight(1f)) {
                     if (state.query.isEmpty()) {
                         Text(
-                            text = "Filter highlights & notes…",
+                            text = tr("하이라이트 및 메모 검색…", "Filter highlights & notes…"),
                             color = colors.foregroundSubtle,
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -144,8 +145,14 @@ fun NotesScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 NotesFilter.entries.forEach { filter ->
+                    val filterLabel = when (filter) {
+                        NotesFilter.ALL -> tr("전체", "All")
+                        NotesFilter.HIGHLIGHTS -> tr("하이라이트", "Highlights")
+                        NotesFilter.NOTES -> tr("메모", "Notes")
+                        NotesFilter.BOOKMARKS -> tr("북마크", "Bookmarks")
+                    }
                     RebookChip(
-                        label = filter.label,
+                        label = filterLabel,
                         selected = state.filter == filter,
                         onClick = { viewModel.setFilter(filter) }
                     )
@@ -161,7 +168,7 @@ fun NotesScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "No annotations recorded yet",
+                    text = tr("아직 기록된 하이라이트나 메모가 없습니다", "No annotations recorded yet"),
                     color = colors.foregroundSubtle,
                     style = MaterialTheme.typography.bodyMedium
                 )

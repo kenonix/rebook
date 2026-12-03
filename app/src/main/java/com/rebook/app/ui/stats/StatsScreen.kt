@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.ui.components.RebookBadge
@@ -35,6 +36,8 @@ import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookProgressBar
 import com.rebook.app.ui.components.RebookSectionHeader
 import com.rebook.app.ui.components.formatRelativeTime
+import com.rebook.app.ui.i18n.localizedLabel
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
 
 @Composable
@@ -59,9 +62,9 @@ fun StatsScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("Activity", color = colors.foreground, style = MaterialTheme.typography.titleLarge)
+            Text(tr("활동 · 설정", "Activity"), color = colors.foreground, style = MaterialTheme.typography.titleLarge)
             RebookBadge(
-                text = "${state.streakDays}d streak",
+                text = tr("${state.streakDays}일 연속", "${state.streakDays}d streak"),
                 textColor = if (state.streakDays > 0) colors.statusSuccess else colors.foregroundMuted,
                 backgroundColor = if (state.streakDays > 0) colors.statusSuccessBg else colors.surfaceMuted
             )
@@ -85,9 +88,9 @@ fun StatsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Daily Reading Goal", style = MaterialTheme.typography.titleMedium)
+                            Text(tr("하루 독서 목표", "Daily Reading Goal"), style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "${state.todayMinutes} / ${state.dailyGoalMinutes} min",
+                                text = tr("${state.todayMinutes} / ${state.dailyGoalMinutes}분", "${state.todayMinutes} / ${state.dailyGoalMinutes} min"),
                                 color = colors.foregroundMuted,
                                 style = MaterialTheme.typography.labelMedium
                             )
@@ -96,7 +99,7 @@ fun StatsScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(15, 30, 45, 60).forEach { target ->
                                 RebookChip(
-                                    label = "${target}m",
+                                    label = tr("${target}분", "${target}m"),
                                     selected = state.dailyGoalMinutes == target,
                                     mono = true,
                                     onClick = { viewModel.setDailyGoal(target) }
@@ -114,17 +117,17 @@ fun StatsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     MetricTile(
-                        label = "TOTAL TIME",
-                        value = "${state.totalMinutes}m",
+                        label = tr("총 독서 시간", "TOTAL TIME"),
+                        value = tr("${state.totalMinutes}분", "${state.totalMinutes}m"),
                         modifier = Modifier.weight(1f)
                     )
                     MetricTile(
-                        label = "COMPLETED",
+                        label = tr("완독한 책", "COMPLETED"),
                         value = "${state.completedBooks}",
                         modifier = Modifier.weight(1f)
                     )
                     MetricTile(
-                        label = "ANNOTATIONS",
+                        label = tr("하이라이트 · 메모", "ANNOTATIONS"),
                         value = "${state.totalHighlights}",
                         modifier = Modifier.weight(1f)
                     )
@@ -138,7 +141,7 @@ fun StatsScreen(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        RebookSectionHeader(title = "Last 7 Days", trailing = "minutes")
+                        RebookSectionHeader(title = tr("최근 7일", "Last 7 Days"), trailing = tr("분", "minutes"))
                         val maxMins = (state.last7Days.maxOfOrNull { it.minutes } ?: 1).coerceAtLeast(10)
                         Row(
                             modifier = Modifier
@@ -182,7 +185,7 @@ fun StatsScreen(
                 }
             }
 
-            // Workspace Theme & Page Turn Direction
+            // Workspace Language, Theme & Page Turn Direction
             item {
                 RebookCard {
                     Column(
@@ -196,11 +199,28 @@ fun StatsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Workspace Theme", style = MaterialTheme.typography.titleSmall)
+                            Text(tr("언어 / Language", "Language / 언어"), style = MaterialTheme.typography.titleSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                AppLanguage.entries.forEach { lang ->
+                                    RebookChip(
+                                        label = lang.label,
+                                        selected = state.appLanguage == lang,
+                                        onClick = { viewModel.setAppLanguage(lang) }
+                                    )
+                                }
+                            }
+                        }
+                        RebookDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(tr("앱 테마", "Workspace Theme"), style = MaterialTheme.typography.titleSmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 AppThemeMode.entries.forEach { mode ->
                                     RebookChip(
-                                        label = mode.label,
+                                        label = mode.localizedLabel(),
                                         selected = state.appThemeMode == mode,
                                         onClick = { viewModel.setAppTheme(mode) }
                                     )
@@ -213,11 +233,11 @@ fun StatsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("책 넘김 방향", style = MaterialTheme.typography.titleSmall)
+                            Text(tr("책 넘김 방향", "Page Turn Direction"), style = MaterialTheme.typography.titleSmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 PageTurnDirection.entries.forEach { dir ->
                                     RebookChip(
-                                        label = dir.label,
+                                        label = dir.localizedLabel(),
                                         selected = state.pageTurnDirection == dir,
                                         onClick = { viewModel.setPageTurnDirection(dir) }
                                     )
@@ -231,8 +251,8 @@ fun StatsScreen(
             // Visual Reading Timeline
             item {
                 RebookSectionHeader(
-                    title = "Session Timeline",
-                    trailing = "${state.recentSessions.size} logged",
+                    title = tr("독서 기록", "Session Timeline"),
+                    trailing = tr("${state.recentSessions.size}건", "${state.recentSessions.size} logged"),
                     modifier = Modifier.padding(top = 4.dp)
                 )
             }
@@ -240,7 +260,7 @@ fun StatsScreen(
             if (state.recentSessions.isEmpty()) {
                 item {
                     Text(
-                        text = "No reading sessions logged yet",
+                        text = tr("아직 기록된 독서 세션이 없습니다", "No reading sessions logged yet"),
                         color = colors.foregroundSubtle,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -274,7 +294,10 @@ fun StatsScreen(
                                         maxLines = 1
                                     )
                                     Text(
-                                        text = "${(session.durationSeconds / 60).coerceAtLeast(1)}m · ${session.pagesTurned} turns",
+                                        text = tr(
+                                            "${(session.durationSeconds / 60).coerceAtLeast(1)}분 · ${session.pagesTurned}쪽",
+                                            "${(session.durationSeconds / 60).coerceAtLeast(1)}m · ${session.pagesTurned} turns"
+                                        ),
                                         color = colors.foregroundSubtle,
                                         style = MaterialTheme.typography.labelSmall
                                     )

@@ -6,6 +6,11 @@ enum class AppThemeMode(val label: String) {
     DARK("Dark")
 }
 
+enum class AppLanguage(val label: String) {
+    KO("한국어"),
+    EN("English")
+}
+
 enum class ReaderTheme(val label: String) {
     PAPER("Paper"),
     SEPIA("Sepia"),
@@ -38,6 +43,7 @@ enum class TextAlignMode(val label: String) {
 
 data class ReaderSettings(
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val appLanguage: AppLanguage = AppLanguage.KO,
     val readerTheme: ReaderTheme = ReaderTheme.PAPER,
     val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
     val customFontPath: String? = null,
@@ -59,6 +65,7 @@ data class ReaderSettings(
     val pagedParagraphsPerPage: Int = 3,
     val splitLongParagraphsInPaged: Boolean = true,
     val epubColumnsPerScreen: Int = 1, // 0 = Auto (2 in landscape, 1 in portrait), 1..3 = fixed columns
+    val epubCenterEachColumn: Boolean = true, // Center each column within its 1/N slot instead of clumping together
     val pdfTwoPageInLandscape: Boolean = true,
     val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
     val brightness: Float = -1f, // -1f = system default

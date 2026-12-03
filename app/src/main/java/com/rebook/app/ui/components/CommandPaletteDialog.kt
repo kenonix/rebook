@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Contrast
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.rebook.app.domain.model.Book
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
 
 /**
@@ -56,7 +58,8 @@ fun CommandPaletteDialog(
     onOpenBook: (Long) -> Unit,
     onImportFile: () -> Unit,
     onImportFolder: () -> Unit,
-    onToggleTheme: () -> Unit
+    onToggleTheme: () -> Unit,
+    onToggleLanguage: () -> Unit = {}
 ) {
     var query by remember { mutableStateOf("") }
     val colors = RebookTokens.colors
@@ -101,7 +104,7 @@ fun CommandPaletteDialog(
                 Box(modifier = Modifier.weight(1f)) {
                     if (query.isEmpty()) {
                         Text(
-                            text = "Jump to book or run command…",
+                            text = tr("책 검색 또는 명령 실행…", "Jump to book or run command…"),
                             color = colors.foregroundSubtle,
                             style = MaterialTheme.typography.bodyLarge
                         )
@@ -135,15 +138,15 @@ fun CommandPaletteDialog(
             ) {
                 item {
                     RebookSectionHeader(
-                        title = "Actions",
+                        title = tr("빠른 작업", "Actions"),
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
                 }
                 item {
                     CommandRow(
                         icon = Icons.Outlined.FileOpen,
-                        title = "Import EPUB / PDF / TXT / Markdown",
-                        trailing = "FILE",
+                        title = tr("EPUB / PDF / TXT / Markdown 파일 가져오기", "Import EPUB / PDF / TXT / Markdown"),
+                        trailing = tr("파일", "FILE"),
                         onClick = {
                             onDismiss()
                             onImportFile()
@@ -153,8 +156,8 @@ fun CommandPaletteDialog(
                 item {
                     CommandRow(
                         icon = Icons.Outlined.FolderOpen,
-                        title = "Bulk Index Folder (Fast Lazy Scan)",
-                        trailing = "DIR",
+                        title = tr("폴더 일괄 가져오기 (빠른 스캔)", "Bulk Index Folder (Fast Lazy Scan)"),
+                        trailing = tr("폴더", "DIR"),
                         onClick = {
                             onDismiss()
                             onImportFolder()
@@ -164,19 +167,30 @@ fun CommandPaletteDialog(
                 item {
                     CommandRow(
                         icon = Icons.Outlined.Contrast,
-                        title = "Cycle App Theme (System / Light / Dark)",
-                        trailing = "Theme",
+                        title = tr("앱 테마 전환 (시스템 / 라이트 / 다크)", "Cycle App Theme (System / Light / Dark)"),
+                        trailing = tr("테마", "Theme"),
                         onClick = {
                             onDismiss()
                             onToggleTheme()
                         }
                     )
                 }
+                item {
+                    CommandRow(
+                        icon = Icons.Outlined.Language,
+                        title = tr("언어 전환 (한국어 / English)", "Switch Language (한국어 / English)"),
+                        trailing = tr("KO/EN", "EN/KO"),
+                        onClick = {
+                            onDismiss()
+                            onToggleLanguage()
+                        }
+                    )
+                }
 
                 item {
                     RebookSectionHeader(
-                        title = "Library",
-                        trailing = "${matchedBooks.size} matches",
+                        title = tr("서재", "Library"),
+                        trailing = tr("${matchedBooks.size}권 일치", "${matchedBooks.size} matches"),
                         modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp)
                     )
                 }
@@ -184,7 +198,7 @@ fun CommandPaletteDialog(
                 if (matchedBooks.isEmpty()) {
                     item {
                         Text(
-                            text = "No matching books",
+                            text = tr("일치하는 책이 없습니다", "No matching books"),
                             color = colors.foregroundSubtle,
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)

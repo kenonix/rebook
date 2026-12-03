@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rebook.app.domain.model.AnnotationType
+import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
@@ -72,6 +73,8 @@ import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookExpandableSection
 import com.rebook.app.ui.components.RebookSectionHeader
+import com.rebook.app.ui.i18n.localizedLabel
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
 import com.rebook.app.ui.theme.toSurfaceColors
 import kotlin.math.roundToInt
@@ -108,12 +111,34 @@ fun TypographySettingsSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Appearance & Typography", style = MaterialTheme.typography.titleLarge)
-                RebookBadge(text = "${settings.fontSizeSp.roundToInt()}sp · ${settings.readerTheme.label}")
+                Text(tr("화면 및 글꼴 설정", "Appearance & Typography"), style = MaterialTheme.typography.titleLarge)
+                RebookBadge(text = "${settings.fontSizeSp.roundToInt()}sp · ${settings.readerTheme.localizedLabel()}")
+            }
+
+            // App Language Switcher
+            RebookCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(tr("언어 / Language", "Language / 언어"), style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AppLanguage.entries.forEach { lang ->
+                            RebookChip(
+                                label = lang.label,
+                                selected = settings.appLanguage == lang,
+                                onClick = { onUpdateSettings { it.copy(appLanguage = lang) } }
+                            )
+                        }
+                    }
+                }
             }
 
             // Paper Themes
-            RebookSectionHeader(title = "Reading Surface")
+            RebookSectionHeader(title = tr("배경 테마", "Reading Surface"))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -141,7 +166,7 @@ fun TypographySettingsSheet(
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
-                            text = theme.label,
+                            text = theme.localizedLabel(),
                             color = surface.mutedInk,
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp)
                         )
@@ -488,16 +513,16 @@ fun TypographySettingsSheet(
                     RebookDivider()
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "한 화면 가로 페이지(단) 수",
+                            text = tr("한 화면 가로 페이지(단) 수", "Horizontal Pages (Columns)"),
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.foreground
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
-                                0 to "자동(가로 2쪽)",
-                                1 to "1쪽",
-                                2 to "2쪽",
-                                3 to "3쪽"
+                                0 to tr("자동(가로 2쪽)", "Auto (2P)"),
+                                1 to tr("1쪽", "1P"),
+                                2 to tr("2쪽", "2P"),
+                                3 to tr("3쪽", "3P")
                             ).forEach { (cols, label) ->
                                 RebookChip(
                                     label = label,
@@ -509,7 +534,13 @@ fun TypographySettingsSheet(
                     }
                     RebookDivider()
                     ToggleRow(
-                        label = "PDF 가로 2페이지 양면 보기",
+                        label = tr("각 단을 영역 중앙에 균등 배치", "Center Each Column in Its Slot"),
+                        checked = settings.epubCenterEachColumn,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(epubCenterEachColumn = v) } }
+                    )
+                    RebookDivider()
+                    ToggleRow(
+                        label = tr("PDF 가로 2페이지 양면 보기", "PDF Two-Page Spread in Landscape"),
                         checked = settings.pdfTwoPageInLandscape,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(pdfTwoPageInLandscape = v) } }
                     )
@@ -525,9 +556,9 @@ fun TypographySettingsSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Auto-Scroll (Teleprompter)", style = MaterialTheme.typography.titleSmall)
+                    Text(tr("자동 스크롤", "Auto-Scroll (Teleprompter)"), style = MaterialTheme.typography.titleSmall)
                     RebookChip(
-                        label = if (isAutoScrolling) "Running · ${String.format("%.1fx", settings.autoScrollSpeed)}" else "Start",
+                        label = if (isAutoScrolling) tr("실행 중 · ${String.format("%.1fx", settings.autoScrollSpeed)}", "Running · ${String.format("%.1fx", settings.autoScrollSpeed)}") else tr("시작", "Start"),
                         selected = isAutoScrolling,
                         mono = true,
                         onClick = onToggleAutoScroll
@@ -537,30 +568,30 @@ fun TypographySettingsSheet(
 
             // Rebook Rule P3: Progressive Disclosure for Advanced Controls
             RebookExpandableSection(
-                title = "Advanced Layout & Assist",
+                title = tr("고급 레이아웃 및 읽기 보조", "Advanced Layout & Assist"),
                 statusLabel = buildString {
-                    if (settings.bionicReading) append("Bionic ")
-                    if (settings.focusMode) append("Focus ")
-                    if (isEmpty()) append("Default")
+                    if (settings.bionicReading) append(tr("바이오닉 ", "Bionic "))
+                    if (settings.focusMode) append(tr("집중 ", "Focus "))
+                    if (isEmpty()) append(tr("기본값", "Default"))
                 }.trim()
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SliderRow(
-                        label = "Side Margins",
+                        label = tr("좌우 여백", "Side Margins"),
                         valueText = "${settings.horizontalMarginDp.roundToInt()} dp",
                         value = settings.horizontalMarginDp.coerceIn(0f, 200f),
                         range = 0f..200f,
-                        onValueChange = { v -> onUpdateSettings { it.copy(horizontalMarginDp = v) } }
+                        onValueChange = { v -> onUpdateSettings { it.copy(horizontalMarginDp = v, marginLeftDp = v, marginRightDp = v) } }
                     )
                     SliderRow(
-                        label = "Paragraph Gap",
+                        label = tr("문단 간격", "Paragraph Gap"),
                         valueText = "${settings.paragraphSpacingDp.roundToInt()} dp",
                         value = settings.paragraphSpacingDp,
-                        range = 6f..28f,
+                        range = 0f..40f,
                         onValueChange = { v -> onUpdateSettings { it.copy(paragraphSpacingDp = v) } }
                     )
                     SliderRow(
-                        label = "Auto-Scroll Speed",
+                        label = tr("자동 스크롤 속도", "Auto-Scroll Speed"),
                         valueText = String.format("%.1fx", settings.autoScrollSpeed),
                         value = settings.autoScrollSpeed,
                         range = 0.5f..3.0f,
@@ -572,11 +603,11 @@ fun TypographySettingsSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Alignment", style = MaterialTheme.typography.bodyMedium)
+                        Text(tr("문단 정렬", "Alignment"), style = MaterialTheme.typography.bodyMedium)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             TextAlignMode.entries.forEach { align ->
                                 RebookChip(
-                                    label = align.label,
+                                    label = align.localizedLabel(),
                                     selected = settings.textAlignMode == align,
                                     onClick = { onUpdateSettings { it.copy(textAlignMode = align) } }
                                 )
@@ -585,22 +616,22 @@ fun TypographySettingsSheet(
                     }
 
                     ToggleRow(
-                        label = "Bionic Reading (Word Anchors)",
+                        label = tr("바이오닉 리딩 (어절 첫머리 강조)", "Bionic Reading (Word Anchors)"),
                         checked = settings.bionicReading,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(bionicReading = v) } }
                     )
                     ToggleRow(
-                        label = "Focus Mode (Dim Context)",
+                        label = tr("집중 모드 (주변 문단 흐리게)", "Focus Mode (Dim Context)"),
                         checked = settings.focusMode,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(focusMode = v) } }
                     )
                     ToggleRow(
-                        label = "Volume Keys Turn Page",
+                        label = tr("볼륨 키로 페이지 넘김", "Volume Keys Turn Page"),
                         checked = settings.volumeKeyNavigation,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(volumeKeyNavigation = v) } }
                     )
                     ToggleRow(
-                        label = "Keep Screen On",
+                        label = tr("읽는 중 화면 꺼짐 방지", "Keep Screen On"),
                         checked = settings.keepScreenOn,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(keepScreenOn = v) } }
                     )
@@ -639,12 +670,12 @@ fun TtsControlSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Read Aloud (TTS)", style = MaterialTheme.typography.titleLarge)
+                Text(tr("음성 읽기 (TTS)", "Read Aloud (TTS)"), style = MaterialTheme.typography.titleLarge)
                 RebookBadge(
                     text = when {
-                        !ttsState.isReady -> "INITIALIZING"
-                        ttsState.isSpeaking -> "SPEAKING"
-                        else -> "READY"
+                        !ttsState.isReady -> tr("초기화 중", "INITIALIZING")
+                        ttsState.isSpeaking -> tr("재생 중", "SPEAKING")
+                        else -> tr("준비됨", "READY")
                     },
                     textColor = if (ttsState.isSpeaking) colors.statusSuccess else colors.foregroundMuted,
                     backgroundColor = if (ttsState.isSpeaking) colors.statusSuccessBg else colors.surfaceMuted
@@ -691,7 +722,7 @@ fun TtsControlSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SliderRow(
-                        label = "Speech Rate",
+                        label = tr("읽기 속도", "Speech Rate"),
                         valueText = String.format("%.2fx", settings.ttsRate),
                         value = settings.ttsRate,
                         range = 0.5f..2.2f,
@@ -699,7 +730,7 @@ fun TtsControlSheet(
                     )
                     RebookDivider()
                     SliderRow(
-                        label = "Voice Pitch",
+                        label = tr("목소리 톤", "Voice Pitch"),
                         valueText = String.format("%.2f", settings.ttsPitch),
                         value = settings.ttsPitch,
                         range = 0.6f..1.6f,
@@ -710,19 +741,19 @@ fun TtsControlSheet(
 
             // Sleep Timer
             RebookSectionHeader(
-                title = "Sleep Timer",
-                trailing = ttsState.sleepTimerMinutesRemaining?.let { "${it}m remaining" } ?: "Off"
+                title = tr("취침 타이머", "Sleep Timer"),
+                trailing = ttsState.sleepTimerMinutesRemaining?.let { tr("${it}분 남음", "${it}m remaining") } ?: tr("꺼짐", "Off")
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val options: List<Pair<String, Int?>> = listOf(
-                    "Off" to null,
-                    "15m" to 15,
-                    "30m" to 30,
-                    "45m" to 45,
-                    "60m" to 60
+                    tr("꺼짐", "Off") to null,
+                    tr("15분", "15m") to 15,
+                    tr("30분", "30m") to 30,
+                    tr("45분", "45m") to 45,
+                    tr("60분", "60m") to 60
                 )
                 options.forEach { (label, mins) ->
                     RebookChip(

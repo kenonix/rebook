@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.first
+import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
@@ -28,6 +29,7 @@ class ReaderPreferencesRepository(private val context: Context) {
 
     private object Keys {
         val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
         val READER_THEME = stringPreferencesKey("reader_theme")
         val FONT_FAMILY = stringPreferencesKey("font_family")
         val CUSTOM_FONT_PATH = stringPreferencesKey("custom_font_path")
@@ -49,6 +51,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PAGED_PARAGRAPHS_PER_PAGE = intPreferencesKey("paged_paragraphs_per_page")
         val SPLIT_LONG_PARAGRAPHS = booleanPreferencesKey("split_long_paragraphs_in_paged")
         val EPUB_COLUMNS_PER_SCREEN = intPreferencesKey("epub_columns_per_screen")
+        val EPUB_CENTER_EACH_COLUMN = booleanPreferencesKey("epub_center_each_column")
         val PDF_TWO_PAGE_LANDSCAPE = booleanPreferencesKey("pdf_two_page_landscape")
         val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
         val BRIGHTNESS = floatPreferencesKey("brightness")
@@ -79,6 +82,8 @@ class ReaderPreferencesRepository(private val context: Context) {
         ReaderSettings(
             appThemeMode = prefs[Keys.APP_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
                 ?: AppThemeMode.SYSTEM,
+            appLanguage = prefs[Keys.APP_LANGUAGE]?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
+                ?: AppLanguage.KO,
             readerTheme = prefs[Keys.READER_THEME]?.let { runCatching { ReaderTheme.valueOf(it) }.getOrNull() }
                 ?: ReaderTheme.PAPER,
             fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
@@ -104,6 +109,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             pagedParagraphsPerPage = prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] ?: 3,
             splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
             epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
+            epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
             pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
             textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                 ?: TextAlignMode.LEFT,
@@ -125,6 +131,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             val current = ReaderSettings(
                 appThemeMode = prefs[Keys.APP_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
                     ?: AppThemeMode.SYSTEM,
+                appLanguage = prefs[Keys.APP_LANGUAGE]?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
+                    ?: AppLanguage.KO,
                 readerTheme = prefs[Keys.READER_THEME]?.let { runCatching { ReaderTheme.valueOf(it) }.getOrNull() }
                     ?: ReaderTheme.PAPER,
                 fontFamily = prefs[Keys.FONT_FAMILY]?.let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() }
@@ -150,6 +158,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 pagedParagraphsPerPage = prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] ?: 3,
                 splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
                 epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
+                epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
                 pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
                 textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                     ?: TextAlignMode.LEFT,
@@ -166,6 +175,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             )
             val updated = transform(current)
             prefs[Keys.APP_THEME_MODE] = updated.appThemeMode.name
+            prefs[Keys.APP_LANGUAGE] = updated.appLanguage.name
             prefs[Keys.READER_THEME] = updated.readerTheme.name
             prefs[Keys.FONT_FAMILY] = updated.fontFamily.name
             if (!updated.customFontPath.isNullOrBlank()) prefs[Keys.CUSTOM_FONT_PATH] = updated.customFontPath
@@ -191,6 +201,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] = updated.pagedParagraphsPerPage
             prefs[Keys.SPLIT_LONG_PARAGRAPHS] = updated.splitLongParagraphsInPaged
             prefs[Keys.EPUB_COLUMNS_PER_SCREEN] = updated.epubColumnsPerScreen
+            prefs[Keys.EPUB_CENTER_EACH_COLUMN] = updated.epubCenterEachColumn
             prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] = updated.pdfTwoPageInLandscape
             prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
             prefs[Keys.BRIGHTNESS] = updated.brightness

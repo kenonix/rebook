@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReadingSession
@@ -34,6 +35,7 @@ data class StatsUiState(
     val last7Days: List<DailyActivityPoint> = emptyList(),
     val recentSessions: List<ReadingSession> = emptyList(),
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val appLanguage: AppLanguage = AppLanguage.KO,
     val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR
 )
 
@@ -65,10 +67,11 @@ class StatsViewModel(
             cursor = cursor.minusDays(1)
         }
 
+        val dayLocale = if (settings.appLanguage == AppLanguage.EN) Locale.ENGLISH else Locale.KOREAN
         val last7 = (6 downTo 0).map { offset ->
             val date = today.minusDays(offset.toLong())
             DailyActivityPoint(
-                dayLabel = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.ENGLISH).take(2),
+                dayLabel = date.dayOfWeek.getDisplayName(TextStyle.SHORT, dayLocale).take(2),
                 minutes = minutesByDate[date] ?: 0
             )
         }
@@ -83,6 +86,7 @@ class StatsViewModel(
             last7Days = last7,
             recentSessions = sessions.take(12),
             appThemeMode = settings.appThemeMode,
+            appLanguage = settings.appLanguage,
             pageTurnDirection = settings.pageTurnDirection
         )
     }.stateIn(
@@ -100,6 +104,12 @@ class StatsViewModel(
     fun setAppTheme(mode: AppThemeMode) {
         viewModelScope.launch {
             preferences.updateSettings { it.copy(appThemeMode = mode) }
+        }
+    }
+
+    fun setAppLanguage(language: AppLanguage) {
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(appLanguage = language) }
         }
     }
 
