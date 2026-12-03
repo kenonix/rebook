@@ -6,6 +6,8 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::io::FromRawFd;
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -34,6 +36,19 @@ pub struct NativeFastEpubMeta {
     pub author: String,
     pub estimated_chapters: u32,
     pub cover_bytes: Option<Vec<u8>>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeCoverTask {
+    pub book_id: i64,
+    pub fd: i32,
+    pub out_cover_path: String,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeCoverResult {
+    pub book_id: i64,
+    pub cover_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +143,89 @@ static RE_NAV_TOKEN: Lazy<Regex> = Lazy::new(|| {
 });
 static RE_HEX_ENTITY: Lazy<Regex> = Lazy::new(|| Regex::new(r"&#x([0-9a-fA-F]+);").unwrap());
 static RE_DEC_ENTITY: Lazy<Regex> = Lazy::new(|| Regex::new(r"&#(\d+);").unwrap());
+
+#[uniffi::export]
+pub fn extract_epub_covers_batch(tasks: Vec<NativeCoverTask>) -> Vec<NativeCoverResult> {
+    tasks
+        .into_par_iter()
+        .map(|task| {
+            let extracted = extract_single_cover_from_fd(task.fd, &task.out_cover_path);
+            NativeCoverResult {
+                book_id: task.book_id,
+                cover_path: extracted,
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn extract_single_cover_from_fd(fd: i32, out_cover_path: &str) -> Option<String> {
+    if fd < 0 {
+        return None;
+    }
+    // Takes exclusive ownership of the detached POSIX file descriptor and closes it on drop
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut zip = ZipArchive::new(file).ok()?;
+
+    let mut all_names: Vec<String> = Vec::with_capacity(zip.len());
+    let mut lower_map: HashMap<String, String> = HashMap::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index_raw(i) {
+            if !entry.is_dir() {
+                let name = entry.name().to_string();
+                let key = name.trim_start_matches('/').to_lowercase();
+                lower_map.insert(key, name.clone());
+                all_names.push(name);
+            }
+        }
+    }
+
+    let container_bytes =
+        read_zip_entry(&mut zip, &all_names, &lower_map, "", "META-INF/container.xml")
+            .map(|(_, b)| b);
+    let opf_path = container_bytes
+        .as_deref()
+        .and_then(parse_root_file_path)
+        .or_else(|| {
+            all_names
+                .iter()
+                .find(|n| n.to_lowercase().ends_with(".opf"))
+                .cloned()
+        });
+
+    let opf_base_dir = opf_path
+        .as_deref()
+        .and_then(|p| p.rfind('/').map(|idx| format!("{}/", &p[..idx])))
+        .unwrap_or_default();
+
+    let opf_meta = opf_path
+        .as_deref()
+        .and_then(|p| read_zip_entry(&mut zip, &all_names, &lower_map, "", p))
+        .map(|(_, bytes)| parse_opf(&bytes));
+
+    let cover_bytes = resolve_cover_bytes_from_zip(
+        &mut zip,
+        opf_meta.as_ref(),
+        &opf_base_dir,
+        &all_names,
+        &lower_map,
+    )?;
+
+    if cover_bytes.is_empty() {
+        return None;
+    }
+    let out_path = Path::new(out_cover_path);
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(out_path, &cover_bytes).ok()?;
+    Some(out_cover_path.to_string())
+}
+
+#[cfg(not(unix))]
+fn extract_single_cover_from_fd(_fd: i32, _out_cover_path: &str) -> Option<String> {
+    None
+}
 
 #[uniffi::export]
 pub fn parse_epub_fast(epub_path: String, fallback_title: String) -> Option<NativeFastEpubMeta> {
@@ -1695,5 +1793,35 @@ mod tests {
         assert!(depth1 >= 25);
         assert!(paired_imgs >= 10);
         let _ = fs::remove_dir_all(&tmp_dir);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::IntoRawFd;
+            let cover_dir = std::env::temp_dir().join("rebook_rust_cover_batch");
+            let _ = fs::create_dir_all(&cover_dir);
+            let tasks: Vec<NativeCoverTask> = (0..16)
+                .map(|i| {
+                    let f = File::open(epub).unwrap();
+                    NativeCoverTask {
+                        book_id: i,
+                        fd: f.into_raw_fd(),
+                        out_cover_path: cover_dir
+                            .join(format!("cover_{i}.jpg"))
+                            .to_string_lossy()
+                            .into_owned(),
+                    }
+                })
+                .collect();
+            let t2 = Instant::now();
+            let results = extract_epub_covers_batch(tasks);
+            let batch_ms = t2.elapsed().as_millis();
+            let ok_count = results.iter().filter(|r| r.cover_path.is_some()).count();
+            println!(
+                "BATCH cover scan (16 EPUBs via Rayon + FD): {}ms | ok={}/16",
+                batch_ms, ok_count
+            );
+            assert_eq!(ok_count, 16);
+            let _ = fs::remove_dir_all(&cover_dir);
+        }
     }
 }

@@ -32,7 +32,18 @@ object CoverExtractor {
         memoryCache.get(path)?.let { return it }
         val file = File(path)
         if (!file.exists()) return null
-        val decoded = BitmapFactory.decodeFile(path) ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= MAX_COVER_WIDTH) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val decoded = BitmapFactory.decodeFile(path, opts) ?: return null
         memoryCache.put(path, decoded)
         return decoded
     }
@@ -99,7 +110,7 @@ object CoverExtractor {
         }.getOrDefault(null to 1)
     }
 
-    private fun coverFileForKey(context: Context, key: String): File {
+    internal fun coverFileForKey(context: Context, key: String): File {
         val dir = File(context.filesDir, "covers").apply { if (!exists()) mkdirs() }
         val digest = MessageDigest.getInstance("SHA-1").digest(key.toByteArray())
         val hex = digest.joinToString("") { "%02x".format(it) }.take(24)

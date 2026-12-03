@@ -408,6 +408,8 @@ class LibraryRepository(
 
     /**
      * Re-scans and regenerates cover thumbnails for all books in the library that have a sourceUri.
+     * EPUB covers are extracted in parallel batches using Rust + UniFFI + Rayon directly over
+     * Android SAF file descriptors (zero temp-file copy, zero BitmapFactory re-encoding).
      */
     fun rescanAllBookCovers(): Flow<Pair<Int, Int>> = flow {
         val books = bookDao.getAllBooks().filter { !it.sourceUri.isNullOrBlank() }
@@ -419,40 +421,107 @@ class LibraryRepository(
         com.rebook.app.data.parser.CoverExtractor.clearMemoryCache()
         emit(0 to total)
 
-        val concurrencyLimit = 6
-        val semaphore = Semaphore(concurrencyLimit)
+        val epubBooks = books.filter { it.format == com.rebook.app.domain.model.BookFormat.EPUB.name }
+        val otherBooks = books.filter { it.format != com.rebook.app.domain.model.BookFormat.EPUB.name }
         var done = 0
 
-        for (chunk in books.chunked(24)) {
+        // 1. Batch-extract EPUB covers in Rust + Rayon (32 FDs per batch)
+        for (chunk in epubBooks.chunked(32)) {
+            val tasks = mutableListOf<uniffi.rebook_core.NativeCoverTask>()
+            val fallbackBooks = mutableListOf<BookEntity>()
+            val chunkById = chunk.associateBy { it.id }
+
+            for (book in chunk) {
+                val uri = runCatching { Uri.parse(book.sourceUri!!) }.getOrNull()
+                val fd = uri?.let {
+                    runCatching {
+                        context.contentResolver.openFileDescriptor(it, "r")?.detachFd()
+                    }.getOrNull()
+                }
+                if (fd != null && fd >= 0) {
+                    val outPath = com.rebook.app.data.parser.CoverExtractor
+                        .coverFileForKey(context, book.sourceUri!!)
+                        .absolutePath
+                    tasks.add(
+                        uniffi.rebook_core.NativeCoverTask(
+                            bookId = book.id,
+                            fd = fd,
+                            outCoverPath = outPath
+                        )
+                    )
+                } else {
+                    fallbackBooks.add(book)
+                }
+            }
+
+            if (tasks.isNotEmpty()) {
+                val batchResults = runCatching {
+                    uniffi.rebook_core.extractEpubCoversBatch(tasks)
+                }.getOrNull()
+
+                if (batchResults != null) {
+                    for (res in batchResults) {
+                        val path = res.coverPath
+                        if (!path.isNullOrBlank()) {
+                            bookDao.updateCoverPath(res.bookId, path)
+                        } else {
+                            chunkById[res.bookId]?.let { fallbackBooks.add(it) }
+                        }
+                    }
+                } else {
+                    // Close FDs if native library could not be invoked
+                    for (t in tasks) {
+                        runCatching {
+                            android.os.ParcelFileDescriptor.adoptFd(t.fd).close()
+                        }
+                    }
+                    fallbackBooks.addAll(chunk)
+                }
+            }
+
+            // Fallback for non-seekable SAF providers (e.g. cloud streams)
+            if (fallbackBooks.isNotEmpty()) {
+                val sem = Semaphore(4)
+                val fbUpdated = coroutineScope {
+                    fallbackBooks.map { book ->
+                        async(Dispatchers.IO) {
+                            sem.withPermit {
+                                val uri = runCatching { Uri.parse(book.sourceUri!!) }.getOrNull() ?: return@withPermit null
+                                val newCover = runCatching {
+                                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                                        com.rebook.app.data.parser.EpubParser.parseMetadataAndCoverFast(
+                                            context = context,
+                                            inputStream = stream,
+                                            cacheKey = uri.toString(),
+                                            fileName = "${book.title}.epub",
+                                            fileSizeBytes = book.fileSizeBytes
+                                        ).coverPath
+                                    }
+                                }.getOrNull()
+                                if (!newCover.isNullOrBlank()) book.id to newCover else null
+                            }
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+                fbUpdated.forEach { (id, path) -> bookDao.updateCoverPath(id, path) }
+            }
+
+            done += chunk.size
+            emit(done.coerceAtMost(total) to total)
+        }
+
+        // 2. Re-extract PDF covers in parallel
+        val pdfSemaphore = Semaphore(4)
+        for (chunk in otherBooks.chunked(16)) {
             val updated = coroutineScope {
                 chunk.map { book ->
                     async(Dispatchers.IO) {
-                        semaphore.withPermit {
+                        pdfSemaphore.withPermit {
+                            if (book.format != com.rebook.app.domain.model.BookFormat.PDF.name) return@withPermit null
                             val uri = runCatching { Uri.parse(book.sourceUri!!) }.getOrNull() ?: return@withPermit null
-                            val format = runCatching {
-                                com.rebook.app.domain.model.BookFormat.valueOf(book.format)
-                            }.getOrNull() ?: return@withPermit null
-                            val newCoverPath = when (format) {
-                                com.rebook.app.domain.model.BookFormat.EPUB -> {
-                                    runCatching {
-                                        context.contentResolver.openInputStream(uri)?.use { stream ->
-                                            com.rebook.app.data.parser.EpubParser.parseMetadataAndCoverFast(
-                                                context = context,
-                                                inputStream = stream,
-                                                cacheKey = uri.toString(),
-                                                fileName = "${book.title}.epub",
-                                                fileSizeBytes = book.fileSizeBytes
-                                            ).coverPath
-                                        }
-                                    }.getOrNull()
-                                }
-                                com.rebook.app.domain.model.BookFormat.PDF -> {
-                                    com.rebook.app.data.parser.CoverExtractor
-                                        .extractPdfCoverAndPageCount(context, uri).first
-                                }
-                                else -> null
-                            }
-                            if (!newCoverPath.isNullOrBlank()) book.id to newCoverPath else null
+                            val newCover = com.rebook.app.data.parser.CoverExtractor
+                                .extractPdfCoverAndPageCount(context, uri).first
+                            if (!newCover.isNullOrBlank()) book.id to newCover else null
                         }
                     }
                 }.awaitAll().filterNotNull()
@@ -463,6 +532,7 @@ class LibraryRepository(
             done += chunk.size
             emit(done.coerceAtMost(total) to total)
         }
+
         com.rebook.app.data.parser.CoverExtractor.clearMemoryCache()
     }.flowOn(Dispatchers.IO)
 
