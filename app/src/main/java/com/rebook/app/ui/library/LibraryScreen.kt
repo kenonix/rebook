@@ -37,8 +37,11 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.ImageSearch
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.StarBorder
@@ -102,6 +105,7 @@ fun LibraryScreen(
     val context = LocalContext.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var densityMenuExpanded by remember { mutableStateOf(false) }
+    var scanMenuExpanded by remember { mutableStateOf(false) }
     var editingCollectionBook by remember { mutableStateOf<Book?>(null) }
     var lastBackPressedAt by remember { mutableLongStateOf(0L) }
     var lastTapAt by remember { mutableLongStateOf(0L) }
@@ -229,6 +233,56 @@ fun LibraryScreen(
                         tint = colors.foregroundMuted,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+
+                // Library scan & maintenance overflow menu (기존 폴더 다시 스캔 / 표지 다시 스캔)
+                Box {
+                    IconButton(
+                        onClick = { scanMenuExpanded = true },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.MoreVert,
+                            contentDescription = "서재 스캔 메뉴",
+                            tint = colors.foregroundMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = scanMenuExpanded,
+                        onDismissRequest = { scanMenuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("기존 폴더 다시 스캔") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            enabled = !state.isImporting,
+                            onClick = {
+                                scanMenuExpanded = false
+                                viewModel.rescanLoadedFolders()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("책 표지 다시 스캔") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.ImageSearch,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            enabled = !state.isImporting,
+                            onClick = {
+                                scanMenuExpanded = false
+                                viewModel.rescanAllBookCovers()
+                            }
+                        )
+                    }
                 }
 
                 // Single file import

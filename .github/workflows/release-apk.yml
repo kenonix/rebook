@@ -23,6 +23,31 @@ jobs:
           java-version: "17"
           distribution: "temurin"
 
+      - name: Set up Rust toolchain for Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/rebook-core
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build Rust UniFFI native EPUB core & Kotlin bindings
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | tail -n 1)}"
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cd rust/rebook-core
+          cargo build --release --lib
+          cargo run --release --bin uniffi-bindgen -- generate \
+            --library target/release/librebook_core.so \
+            --language kotlin \
+            --out-dir ../../app/src/main/java
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../../app/src/main/jniLibs build --release --lib
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -54,7 +79,7 @@ jobs:
           fi
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG_NAME="v1.19.0"
+            TAG_NAME="v1.20.0"
           fi
           OUT_NAME="Rebook-${TAG_NAME}.apk"
           cp "$APK_PATH" "$OUT_NAME"

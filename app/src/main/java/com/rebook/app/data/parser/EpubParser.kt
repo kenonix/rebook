@@ -57,6 +57,25 @@ object EpubParser {
             FileOutputStream(tempZip).use { fos ->
                 inputStream.copyTo(fos, bufferSize = 64 * 1024)
             }
+
+            // Fast path: Rust + UniFFI native EPUB metadata & cover parser
+            val nativeFast = runCatching {
+                uniffi.rebook_core.parseEpubFast(tempZip.absolutePath, fallbackTitle)
+            }.getOrNull()
+            if (nativeFast != null) {
+                val nativeCoverPath = nativeFast.coverBytes?.let {
+                    CoverExtractor.saveCoverBytes(context, cacheKey, it)
+                }
+                return FastBookMetadata(
+                    title = nativeFast.title.ifBlank { fallbackTitle },
+                    author = nativeFast.author.ifBlank { "Unknown Author" },
+                    format = BookFormat.EPUB,
+                    fileSizeBytes = fileSizeBytes,
+                    estimatedChapters = nativeFast.estimatedChapters.toInt().coerceAtLeast(1),
+                    coverPath = nativeCoverPath
+                )
+            }
+
             ZipFile(tempZip).use { zip ->
                 val allEntries = mutableMapOf<String, ZipEntry>()
                 val lowerMap = mutableMapOf<String, String>()
@@ -221,6 +240,41 @@ object EpubParser {
             FileOutputStream(tempZip).use { fos ->
                 inputStream.copyTo(fos, bufferSize = 64 * 1024)
             }
+
+            // Fast path: Rust + UniFFI + Rayon multithreaded EPUB parser
+            val fallbackTitle = fileName.substringBeforeLast('.').ifBlank { "Untitled EPUB" }
+            val nativeFull = runCatching {
+                uniffi.rebook_core.parseEpubFull(
+                    tempZip.absolutePath,
+                    bookImageDir.absolutePath,
+                    fallbackTitle
+                )
+            }.getOrNull()
+            if (nativeFull != null && nativeFull.chapters.isNotEmpty()) {
+                val coverPath = nativeFull.coverImagePath?.let { resolvedImg ->
+                    runCatching { File(resolvedImg).readBytes() }.getOrNull()?.let { bytes ->
+                        CoverExtractor.saveCoverBytes(context, cacheKey, bytes)
+                    } ?: resolvedImg
+                }
+                val parsedChapters = nativeFull.chapters.map { ch ->
+                    ParsedChapter(
+                        index = ch.index.toInt(),
+                        title = ch.title,
+                        content = ch.content,
+                        wordCount = ch.wordCount.toInt(),
+                        depth = ch.depth.toInt().coerceIn(0, 3)
+                    )
+                }
+                return ParsedBook(
+                    title = nativeFull.title.ifBlank { fallbackTitle },
+                    author = nativeFull.author.ifBlank { "Unknown Author" },
+                    format = BookFormat.EPUB,
+                    fileSizeBytes = fileSizeBytes,
+                    chapters = parsedChapters,
+                    coverPath = coverPath
+                )
+            }
+
             ZipFile(tempZip).use { zip ->
                 var imageCounter = 0
                 val entriesEnum = zip.entries()

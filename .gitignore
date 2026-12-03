@@ -10,3 +10,7 @@
 .cxx
 *.jks
 *.keystore
+*.epub
+/rust/rebook-core/target
+/app/src/main/jniLibs
+/app/src/main/java/uniffi

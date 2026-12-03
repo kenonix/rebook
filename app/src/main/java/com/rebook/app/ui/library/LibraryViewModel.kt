@@ -277,6 +277,7 @@ class LibraryViewModel(
         viewModelScope.launch {
             isImportingFlow.value = true
             statusMessageFlow.value = null
+            preferences.addImportedFolderUri(treeUri.toString())
             repository.importFolder(treeUri).collect { progress ->
                 folderImportFlow.value = progress
                 if (progress.isFinished) {
@@ -287,11 +288,53 @@ class LibraryViewModel(
                         currentFolderPathFlow.value = ""
                     }
                     statusMessageFlow.value = when {
-                        progress.totalDiscovered == 0 -> "No EPUB, PDF, TXT, or Markdown files found"
-                        progress.newlyIndexedCount == 0 -> "All ${progress.totalDiscovered} books already indexed"
-                        else -> "Indexed ${progress.newlyIndexedCount} books (${progress.skippedDuplicates} skipped)"
+                        progress.totalDiscovered == 0 -> "EPUB, PDF, TXT, Markdown 파일을 찾지 못했습니다"
+                        progress.newlyIndexedCount == 0 -> "총 ${progress.totalDiscovered}권 모두 이미 등록되어 있습니다"
+                        else -> "${progress.newlyIndexedCount}권 새로 추가됨 (${progress.skippedDuplicates}권 중복 건너뜀)"
                     }
                 }
+            }
+        }
+    }
+
+    fun rescanLoadedFolders() {
+        viewModelScope.launch {
+            if (isImportingFlow.value) return@launch
+            isImportingFlow.value = true
+            statusMessageFlow.value = "기존 폴더 다시 스캔 중…"
+            val savedUris = preferences.getImportedFolderUris()
+            repository.rescanLoadedFolders(savedUris).collect { progress ->
+                folderImportFlow.value = progress
+                if (progress.isFinished) {
+                    isImportingFlow.value = false
+                    folderImportFlow.value = null
+                    statusMessageFlow.value = when {
+                        progress.totalDiscovered == 0 -> "등록된 기존 폴더가 없거나 책 파일을 찾지 못했습니다"
+                        progress.newlyIndexedCount == 0 -> "기존 폴더 스캔 완료: 총 ${progress.totalDiscovered}권 (새 책 없음)"
+                        else -> "기존 폴더 스캔 완료: ${progress.newlyIndexedCount}권 새로 추가됨"
+                    }
+                }
+            }
+        }
+    }
+
+    fun rescanAllBookCovers() {
+        viewModelScope.launch {
+            if (isImportingFlow.value) return@launch
+            isImportingFlow.value = true
+            statusMessageFlow.value = "책 표지 다시 스캔 중…"
+            var finalTotal = 0
+            repository.rescanAllBookCovers().collect { (done, total) ->
+                finalTotal = total
+                if (total > 0) {
+                    statusMessageFlow.value = "책 표지 다시 스캔 중… ($done / $total)"
+                }
+            }
+            isImportingFlow.value = false
+            statusMessageFlow.value = if (finalTotal == 0) {
+                "표지를 다시 스캔할 책이 없습니다"
+            } else {
+                "표지 다시 스캔 완료 (${finalTotal}권)"
             }
         }
     }

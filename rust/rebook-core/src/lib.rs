@@ -1,0 +1,1699 @@
+use once_cell::sync::Lazy;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use rayon::prelude::*;
+use regex::Regex;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+use zip::ZipArchive;
+
+uniffi::setup_scaffolding!();
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeChapter {
+    pub index: u32,
+    pub title: String,
+    pub content: String,
+    pub word_count: u32,
+    pub depth: u32,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeParsedEpub {
+    pub title: String,
+    pub author: String,
+    pub cover_image_path: Option<String>,
+    pub chapters: Vec<NativeChapter>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeFastEpubMeta {
+    pub title: String,
+    pub author: String,
+    pub estimated_chapters: u32,
+    pub cover_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct OpfData {
+    title: String,
+    author: String,
+    manifest: Vec<(String, String)>,
+    manifest_map: HashMap<String, String>,
+    spine_ids: Vec<String>,
+    cover_href: Option<String>,
+    cover_html_href: Option<String>,
+    nav_href: Option<String>,
+    ncx_href: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TocEntry {
+    title: String,
+    depth: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImgAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl ImgAlign {
+    fn as_str(self) -> &'static str {
+        match self {
+            ImgAlign::Left => "left",
+            ImgAlign::Center => "center",
+            ImgAlign::Right => "right",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CssHint {
+    align: Option<ImgAlign>,
+    float_side: Option<ImgAlign>,
+    width_percent: Option<u32>,
+    width_px: Option<u32>,
+}
+
+static RE_BODY: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<body[^>]*>(.*)</body>").unwrap());
+static RE_HEAD: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<head[^>]*>.*?</head>").unwrap());
+static RE_SCRIPT: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap());
+static RE_STYLE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<style[^>]*>.*?</style>").unwrap());
+static RE_RT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<rt[^>]*>.*?</rt>").unwrap());
+static RE_RP: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<rp[^>]*>.*?</rp>").unwrap());
+static RE_BR: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
+static RE_BLOCK_END: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)</(p|div|h[1-6]|li|tr|blockquote|section|article|figure)>").unwrap()
+});
+static RE_TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
+static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]+").unwrap());
+static RE_NEWLINES: Lazy<Regex> = Lazy::new(|| Regex::new(r"\n{3,}").unwrap());
+static RE_IMG_TAG: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?is)<(?:img|image)([^>]*?(?:src|xlink:href|href)\s*=\s*["']([^"']+)["'][^>]*?)>"#)
+        .unwrap()
+});
+static RE_COVER_IMG: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?is)<(?:img|image)[^>]*?(?:id|class)\s*=\s*["'][^"']*cover[^"']*["'][^>]*?(?:src|xlink:href|href)\s*=\s*["']([^"']+)["'][^>]*?>"#).unwrap()
+});
+static RE_OPEN_BLOCK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)<(?:p|div|figure|span|td|h[1-6])\b([^>]*)>(?:\s|<a\b[^>]*>.*?</a>)*$").unwrap()
+});
+static RE_CLASS_ATTR: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)class\s*=\s*["']([^"']+)["']"#).unwrap());
+static RE_ID_ATTR: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)\bid\s*=\s*["']([^"']+)["']"#).unwrap());
+static RE_STYLE_ATTR: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)style\s*=\s*["']([^"']+)["']"#).unwrap());
+static RE_WIDTH_ATTR: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)\bwidth\s*=\s*["']([^"']+)["']"#).unwrap());
+static RE_CSS_COMMENT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
+static RE_CSS_RULE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)([^{}]+)\{([^}]*)\}").unwrap());
+static RE_CSS_SEL: Lazy<Regex> = Lazy::new(|| Regex::new(r"([.#][a-z0-9_-]+)\s*$").unwrap());
+static RE_HEADING: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<h([1-3])[^>]*>(.*?)</h[1-3]>").unwrap());
+static RE_NAV_BLOCK: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?is)<nav[^>]*epub:type\s*=\s*["']toc["'][^>]*>(.*?)</nav>"#).unwrap());
+static RE_NAV_TOKEN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?is)<(/?(?:ol|ul))\b[^>]*>|<a[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#)
+        .unwrap()
+});
+static RE_HEX_ENTITY: Lazy<Regex> = Lazy::new(|| Regex::new(r"&#x([0-9a-fA-F]+);").unwrap());
+static RE_DEC_ENTITY: Lazy<Regex> = Lazy::new(|| Regex::new(r"&#(\d+);").unwrap());
+
+#[uniffi::export]
+pub fn parse_epub_fast(epub_path: String, fallback_title: String) -> Option<NativeFastEpubMeta> {
+    let file = File::open(&epub_path).ok()?;
+    let mut zip = ZipArchive::new(file).ok()?;
+
+    let mut all_names: Vec<String> = Vec::with_capacity(zip.len());
+    let mut lower_map: HashMap<String, String> = HashMap::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index_raw(i) {
+            if !entry.is_dir() {
+                let name = entry.name().to_string();
+                let key = name.trim_start_matches('/').to_lowercase();
+                lower_map.insert(key, name.clone());
+                all_names.push(name);
+            }
+        }
+    }
+
+    let container_bytes = read_zip_entry(&mut zip, &all_names, &lower_map, "", "META-INF/container.xml")
+        .map(|(_, b)| b);
+    let opf_path = container_bytes
+        .as_deref()
+        .and_then(parse_root_file_path)
+        .or_else(|| {
+            all_names
+                .iter()
+                .find(|n| n.to_lowercase().ends_with(".opf"))
+                .cloned()
+        });
+
+    let opf_base_dir = opf_path
+        .as_deref()
+        .and_then(|p| p.rfind('/').map(|idx| format!("{}/", &p[..idx])))
+        .unwrap_or_default();
+
+    let opf_meta = opf_path
+        .as_deref()
+        .and_then(|p| read_zip_entry(&mut zip, &all_names, &lower_map, "", p))
+        .map(|(_, bytes)| parse_opf(&bytes));
+
+    let cover_bytes = resolve_cover_bytes_from_zip(
+        &mut zip,
+        opf_meta.as_ref(),
+        &opf_base_dir,
+        &all_names,
+        &lower_map,
+    );
+
+    let title = opf_meta
+        .as_ref()
+        .map(|m| m.title.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_title)
+        .to_string();
+    let author = opf_meta
+        .as_ref()
+        .map(|m| m.author.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Author")
+        .to_string();
+    let estimated_chapters = opf_meta
+        .as_ref()
+        .map(|m| m.spine_ids.len().max(1) as u32)
+        .unwrap_or(1);
+
+    Some(NativeFastEpubMeta {
+        title,
+        author,
+        estimated_chapters,
+        cover_bytes,
+    })
+}
+
+#[uniffi::export]
+pub fn parse_epub_full(
+    epub_path: String,
+    image_out_dir: String,
+    fallback_title: String,
+) -> Option<NativeParsedEpub> {
+    let file = File::open(&epub_path).ok()?;
+    let mut zip = ZipArchive::new(file).ok()?;
+
+    let out_dir_path = Path::new(&image_out_dir);
+    let _ = fs::create_dir_all(out_dir_path);
+    if let Ok(read_dir) = fs::read_dir(out_dir_path) {
+        for entry in read_dir.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    let mut text_entries: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut raw_images: Vec<(usize, String, Vec<u8>)> = Vec::new();
+    let mut img_counter = 0usize;
+
+    for i in 0..zip.len() {
+        let mut entry = match zip.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        let lower = name.to_lowercase();
+        if is_text_or_xml_entry(&lower) {
+            if entry.size() <= 8_000_000 {
+                let mut buf = Vec::with_capacity(entry.size().min(1_048_576) as usize);
+                if entry.read_to_end(&mut buf).is_ok() {
+                    text_entries.insert(name, buf);
+                }
+            }
+        } else if is_image_entry(&lower) && entry.size() <= 16_000_000 {
+            let mut buf = Vec::with_capacity(entry.size().min(1_048_576) as usize);
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                raw_images.push((img_counter, name, buf));
+                img_counter += 1;
+            }
+        }
+    }
+
+    // Parallel image extraction with Rayon (direct validated passthrough — zero slow re-encoding)
+    let extracted_images: Vec<(String, String, Option<(u32, u32)>)> = raw_images
+        .par_iter()
+        .filter_map(|(idx, zip_name, bytes)| {
+            let ext = detect_image_ext(bytes, zip_name)?;
+            let out_path = out_dir_path.join(format!("img_{idx}.{ext}"));
+            fs::write(&out_path, bytes).ok()?;
+            let dims = image_dimensions(bytes);
+            Some((
+                zip_name.clone(),
+                out_path.to_string_lossy().into_owned(),
+                dims,
+            ))
+        })
+        .collect();
+
+    let mut saved_image_paths: HashMap<String, String> = HashMap::with_capacity(extracted_images.len());
+    let mut saved_image_dims: HashMap<String, (u32, u32)> = HashMap::with_capacity(extracted_images.len());
+    let mut lower_image_lookup: HashMap<String, String> = HashMap::with_capacity(extracted_images.len());
+    for (zip_name, local_path, dims) in extracted_images {
+        lower_image_lookup.insert(zip_name.trim_start_matches('/').to_lowercase(), zip_name.clone());
+        if let Some(d) = dims {
+            saved_image_dims.insert(local_path.clone(), d);
+        }
+        saved_image_paths.insert(zip_name, local_path);
+    }
+
+    let lower_text_lookup: HashMap<String, String> = text_entries
+        .keys()
+        .map(|k| (k.trim_start_matches('/').to_lowercase(), k.clone()))
+        .collect();
+
+    let container_bytes = find_text_entry(&text_entries, &lower_text_lookup, "", "META-INF/container.xml")
+        .map(|(_, b)| b);
+    let opf_path = container_bytes
+        .and_then(parse_root_file_path)
+        .or_else(|| {
+            text_entries
+                .keys()
+                .find(|k| k.to_lowercase().ends_with(".opf"))
+                .cloned()
+        });
+
+    let opf_base_dir = opf_path
+        .as_deref()
+        .and_then(|p| p.rfind('/').map(|idx| format!("{}/", &p[..idx])))
+        .unwrap_or_default();
+
+    let opf_meta = opf_path
+        .as_deref()
+        .and_then(|p| find_text_entry(&text_entries, &lower_text_lookup, "", p))
+        .map(|(_, bytes)| parse_opf(bytes));
+
+    let title = opf_meta
+        .as_ref()
+        .map(|m| m.title.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_title)
+        .to_string();
+    let author = opf_meta
+        .as_ref()
+        .map(|m| m.author.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown Author")
+        .to_string();
+
+    // Parse official EPUB TOC (EPUB3 nav.xhtml + EPUB2 toc.ncx) with nesting depth
+    let mut toc_entries: HashMap<String, TocEntry> = HashMap::new();
+    if let Some(nav_href) = opf_meta.as_ref().and_then(|m| m.nav_href.as_deref()) {
+        if let Some((nav_path, nav_bytes)) =
+            find_text_entry(&text_entries, &lower_text_lookup, &opf_base_dir, nav_href)
+        {
+            let nav_dir = dir_of(nav_path);
+            let nav_html = String::from_utf8_lossy(nav_bytes);
+            parse_nav_toc(&nav_html, &nav_dir, &mut toc_entries);
+        }
+    }
+    let ncx_href = opf_meta
+        .as_ref()
+        .and_then(|m| m.ncx_href.clone())
+        .or_else(|| {
+            opf_meta.as_ref().and_then(|m| {
+                m.manifest
+                    .iter()
+                    .find(|(_, href)| href.to_lowercase().ends_with(".ncx"))
+                    .map(|(_, href)| href.clone())
+            })
+        });
+    if let Some(ncx) = ncx_href {
+        if let Some((ncx_path, ncx_bytes)) =
+            find_text_entry(&text_entries, &lower_text_lookup, &opf_base_dir, &ncx)
+        {
+            let ncx_dir = dir_of(ncx_path);
+            parse_ncx_toc(ncx_bytes, &ncx_dir, &mut toc_entries);
+        }
+    } else if let Some((ncx_path, ncx_bytes)) = text_entries
+        .iter()
+        .find(|(k, _)| k.to_lowercase().ends_with(".ncx"))
+    {
+        let ncx_dir = dir_of(ncx_path);
+        parse_ncx_toc(ncx_bytes, &ncx_dir, &mut toc_entries);
+    }
+
+    let cover_image_path = resolve_cover_path_parsed(
+        opf_meta.as_ref(),
+        &opf_base_dir,
+        &text_entries,
+        &lower_text_lookup,
+        &saved_image_paths,
+        &lower_image_lookup,
+        &saved_image_dims,
+    );
+
+    let css_hints = parse_css_style_hints(&text_entries);
+
+    // Prepare spine chapter work items in exact original spine order
+    let mut chapter_inputs: Vec<(String, &[u8])> = Vec::new();
+    if let Some(meta) = opf_meta.as_ref() {
+        for idref in &meta.spine_ids {
+            if let Some(href) = meta.manifest_map.get(idref) {
+                if let Some((entry_path, bytes)) =
+                    find_text_entry(&text_entries, &lower_text_lookup, &opf_base_dir, href)
+                {
+                    chapter_inputs.push((entry_path.to_string(), bytes));
+                }
+            }
+        }
+    }
+    if chapter_inputs.is_empty() {
+        let mut html_keys: Vec<String> = text_entries
+            .keys()
+            .filter(|k| is_html_entry(&k.to_lowercase()))
+            .cloned()
+            .collect();
+        html_keys.sort();
+        for k in html_keys {
+            if let Some(bytes) = text_entries.get(&k) {
+                chapter_inputs.push((k, bytes.as_slice()));
+            }
+        }
+    }
+
+    // Parallel HTML chapter parsing with Rayon while preserving exact spine order
+    let parsed_raw: Vec<Option<(String, String, u32, u32)>> = chapter_inputs
+        .par_iter()
+        .map(|(entry_path, bytes)| {
+            let html = String::from_utf8_lossy(bytes);
+            let chapter_dir = dir_of(entry_path);
+            let cleaned = strip_html_to_paragraphs(&html, &css_hints, |src| {
+                find_image_file_path(&saved_image_paths, &lower_image_lookup, &chapter_dir, src)
+            });
+            if cleaned.trim().is_empty() {
+                return None;
+            }
+            let toc_entry = resolve_toc_entry(&toc_entries, entry_path);
+            let html_heading = extract_html_heading_with_depth(&html);
+            let resolved_title = toc_entry
+                .as_ref()
+                .map(|t| t.title.clone())
+                .or_else(|| {
+                    html_heading
+                        .as_ref()
+                        .map(|(h, _)| h.clone())
+                        .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(&title))
+                })
+                .unwrap_or_default();
+            let resolved_depth = toc_entry
+                .as_ref()
+                .map(|t| t.depth)
+                .or_else(|| html_heading.as_ref().map(|(_, d)| *d))
+                .unwrap_or(0)
+                .min(3);
+            let wc = count_words(&cleaned);
+            Some((resolved_title, cleaned, wc, resolved_depth))
+        })
+        .collect();
+
+    let mut chapters: Vec<NativeChapter> = Vec::with_capacity(parsed_raw.len());
+    for item in parsed_raw.into_iter().flatten() {
+        let idx = chapters.len() as u32;
+        chapters.push(NativeChapter {
+            index: idx,
+            title: item.0,
+            content: item.1,
+            word_count: item.2,
+            depth: item.3,
+        });
+    }
+
+    if chapters.is_empty() {
+        chapters.push(NativeChapter {
+            index: 0,
+            title: title.clone(),
+            content: "이 EPUB 파일에서 읽을 수 있는 본문을 찾지 못했습니다. (DRM 보호 EPUB일 수 있습니다.)".to_string(),
+            word_count: 12,
+            depth: 0,
+        });
+    }
+
+    Some(NativeParsedEpub {
+        title,
+        author,
+        cover_image_path,
+        chapters,
+    })
+}
+
+fn dir_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(idx) => format!("{}/", &path[..idx]),
+        None => String::new(),
+    }
+}
+
+fn is_text_or_xml_entry(lower: &str) -> bool {
+    lower.ends_with(".xml")
+        || lower.ends_with(".opf")
+        || lower.ends_with(".ncx")
+        || lower.ends_with(".xhtml")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".css")
+        || lower.ends_with(".txt")
+}
+
+fn is_image_entry(lower: &str) -> bool {
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+}
+
+fn is_html_entry(lower: &str) -> bool {
+    lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+fn detect_image_ext(bytes: &[u8], zip_name: &str) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("gif");
+    }
+    let lower = zip_name.to_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("jpg")
+    } else if lower.ends_with(".png") {
+        Some("png")
+    } else if lower.ends_with(".webp") {
+        Some("webp")
+    } else if lower.ends_with(".gif") {
+        Some("gif")
+    } else {
+        None
+    }
+}
+
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // JPEG
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 < bytes.len() {
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            ) && seg_len >= 7
+            {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+fn is_cover_sized_bytes(bytes: &[u8]) -> bool {
+    match image_dimensions(bytes) {
+        Some((w, h)) => w >= 120 && h >= 120,
+        None => bytes.len() >= 4096,
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Ok(hex_str), true) = (std::str::from_utf8(&bytes[i + 1..i + 3]), true) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_zip_path(base_dir: &str, href: &str) -> String {
+    let raw = format!("{base_dir}{href}").replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn read_zip_entry(
+    zip: &mut ZipArchive<File>,
+    all_names: &[String],
+    lower_map: &HashMap<String, String>,
+    base_dir: &str,
+    raw_href: &str,
+) -> Option<(String, Vec<u8>)> {
+    let clean = raw_href.split('#').next()?.split('?').next()?.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let decoded = url_decode(clean);
+    let candidates = [
+        resolve_zip_path(base_dir, clean),
+        resolve_zip_path(base_dir, &decoded),
+        clean.trim_start_matches('/').to_string(),
+        decoded.trim_start_matches('/').to_string(),
+    ];
+    for c in &candidates {
+        let key = c.trim_start_matches('/').to_lowercase();
+        if let Some(exact_name) = lower_map.get(&key) {
+            if let Ok(mut entry) = zip.by_name(exact_name) {
+                if entry.size() <= 16_000_000 {
+                    let mut buf = Vec::new();
+                    if entry.read_to_end(&mut buf).is_ok() {
+                        return Some((exact_name.clone(), buf));
+                    }
+                }
+            }
+        }
+    }
+    let file_only = decoded.rsplit('/').next().unwrap_or("").to_lowercase();
+    if !file_only.is_empty() {
+        if let Some(matched) = all_names
+            .iter()
+            .find(|n| n.rsplit('/').next().unwrap_or("").to_lowercase() == file_only)
+        {
+            if let Ok(mut entry) = zip.by_name(matched) {
+                if entry.size() <= 16_000_000 {
+                    let mut buf = Vec::new();
+                    if entry.read_to_end(&mut buf).is_ok() {
+                        return Some((matched.clone(), buf));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_text_entry<'a>(
+    text_entries: &'a HashMap<String, Vec<u8>>,
+    lower_lookup: &'a HashMap<String, String>,
+    base_dir: &str,
+    raw_href: &str,
+) -> Option<(&'a str, &'a [u8])> {
+    let clean = raw_href.split('#').next()?.split('?').next()?.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let decoded = url_decode(clean);
+    let candidates = [
+        resolve_zip_path(base_dir, clean),
+        resolve_zip_path(base_dir, &decoded),
+        clean.trim_start_matches('/').to_string(),
+        decoded.trim_start_matches('/').to_string(),
+    ];
+    for c in &candidates {
+        let key = c.trim_start_matches('/').to_lowercase();
+        if let Some(orig) = lower_lookup.get(&key) {
+            if let Some(bytes) = text_entries.get(orig) {
+                return Some((orig.as_str(), bytes.as_slice()));
+            }
+        }
+    }
+    let file_only = decoded.rsplit('/').next().unwrap_or("").to_lowercase();
+    if !file_only.is_empty() {
+        for (k, v) in text_entries {
+            if k.rsplit('/').next().unwrap_or("").to_lowercase() == file_only {
+                return Some((k.as_str(), v.as_slice()));
+            }
+        }
+    }
+    None
+}
+
+fn find_image_file_path(
+    saved_image_paths: &HashMap<String, String>,
+    lower_image_lookup: &HashMap<String, String>,
+    base_dir: &str,
+    raw_src: &str,
+) -> Option<String> {
+    let clean = raw_src.split('#').next()?.split('?').next()?.trim();
+    if clean.is_empty()
+        || clean.starts_with("http://")
+        || clean.starts_with("https://")
+        || clean.starts_with("data:")
+    {
+        return None;
+    }
+    let decoded = url_decode(clean);
+    let candidates = [
+        resolve_zip_path(base_dir, clean),
+        resolve_zip_path(base_dir, &decoded),
+        clean.trim_start_matches('/').to_string(),
+        decoded.trim_start_matches('/').to_string(),
+    ];
+    for c in &candidates {
+        let key = c.trim_start_matches('/').to_lowercase();
+        if let Some(orig) = lower_image_lookup.get(&key) {
+            if let Some(path) = saved_image_paths.get(orig) {
+                return Some(path.clone());
+            }
+        }
+    }
+    let file_only = decoded.rsplit('/').next().unwrap_or("").to_lowercase();
+    if !file_only.is_empty() {
+        for (k, v) in saved_image_paths {
+            if k.rsplit('/').next().unwrap_or("").to_lowercase() == file_only {
+                return Some(v.clone());
+            }
+        }
+    }
+    None
+}
+
+fn parse_root_file_path(container_bytes: &[u8]) -> Option<String> {
+    let mut reader = Reader::from_reader(container_bytes);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let local = local_tag_name(e.name().as_ref());
+                if local.eq_ignore_ascii_case("rootfile") {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"full-path") {
+                            if let Ok(val) = attr.unescape_value() {
+                                let s = val.trim().to_string();
+                                if !s.is_empty() {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+fn local_tag_name(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    match s.rfind(':') {
+        Some(idx) => s[idx + 1..].to_lowercase(),
+        None => s.to_lowercase(),
+    }
+}
+
+fn parse_opf(opf_bytes: &[u8]) -> OpfData {
+    let mut title = String::new();
+    let mut author = String::new();
+    let mut manifest: Vec<(String, String)> = Vec::new();
+    let mut manifest_map: HashMap<String, String> = HashMap::new();
+    let mut spine_ids: Vec<String> = Vec::new();
+    let mut cover_meta_id: Option<String> = None;
+    let mut cover_prop_href: Option<String> = None;
+    let mut cover_guide_href: Option<String> = None;
+    let mut nav_href: Option<String> = None;
+    let mut ncx_href: Option<String> = None;
+    let mut spine_toc_id: Option<String> = None;
+
+    let mut reader = Reader::from_reader(opf_bytes);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut in_title = false;
+    let mut in_creator = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                match tag.as_str() {
+                    "title" => in_title = true,
+                    "creator" => in_creator = true,
+                    "spine" => {
+                        for attr in e.attributes().flatten() {
+                            if local_tag_name(attr.key.as_ref()) == "toc" {
+                                if let Ok(v) = attr.unescape_value() {
+                                    let s = v.trim().to_string();
+                                    if !s.is_empty() {
+                                        spine_toc_id = Some(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "meta" | "item" | "itemref" | "reference" => {
+                        handle_opf_attrs(
+                            &tag,
+                            &e,
+                            &mut manifest,
+                            &mut manifest_map,
+                            &mut spine_ids,
+                            &mut cover_meta_id,
+                            &mut cover_prop_href,
+                            &mut cover_guide_href,
+                            &mut nav_href,
+                            &mut ncx_href,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                handle_opf_attrs(
+                    &tag,
+                    &e,
+                    &mut manifest,
+                    &mut manifest_map,
+                    &mut spine_ids,
+                    &mut cover_meta_id,
+                    &mut cover_prop_href,
+                    &mut cover_guide_href,
+                    &mut nav_href,
+                    &mut ncx_href,
+                );
+            }
+            Ok(Event::Text(e)) => {
+                if in_title && title.is_empty() {
+                    if let Ok(t) = e.unescape() {
+                        title = t.trim().to_string();
+                    }
+                } else if in_creator && author.is_empty() {
+                    if let Ok(t) = e.unescape() {
+                        author = t.trim().to_string();
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                if tag == "title" {
+                    in_title = false;
+                } else if tag == "creator" {
+                    in_creator = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let meta_target = cover_meta_id
+        .as_deref()
+        .and_then(|id| manifest_map.get(id).cloned())
+        .or(cover_meta_id);
+
+    let cover_href = cover_prop_href
+        .or_else(|| {
+            meta_target
+                .as_ref()
+                .filter(|h| is_image_entry(&h.to_lowercase()))
+                .cloned()
+        })
+        .or_else(|| {
+            cover_guide_href
+                .as_ref()
+                .filter(|h| is_image_entry(&h.to_lowercase()))
+                .cloned()
+        });
+
+    let cover_html_href = meta_target
+        .filter(|h| is_html_entry(&h.to_lowercase()))
+        .or_else(|| {
+            cover_guide_href.filter(|h| is_html_entry(&h.to_lowercase()))
+        });
+
+    let resolved_ncx = spine_toc_id
+        .as_deref()
+        .and_then(|id| manifest_map.get(id).cloned())
+        .or(ncx_href);
+
+    OpfData {
+        title,
+        author,
+        manifest,
+        manifest_map,
+        spine_ids,
+        cover_href,
+        cover_html_href,
+        nav_href,
+        ncx_href: resolved_ncx,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_opf_attrs(
+    tag: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    manifest: &mut Vec<(String, String)>,
+    manifest_map: &mut HashMap<String, String>,
+    spine_ids: &mut Vec<String>,
+    cover_meta_id: &mut Option<String>,
+    cover_prop_href: &mut Option<String>,
+    cover_guide_href: &mut Option<String>,
+    nav_href: &mut Option<String>,
+    ncx_href: &mut Option<String>,
+) {
+    let mut attrs: HashMap<String, String> = HashMap::new();
+    for attr in e.attributes().flatten() {
+        let k = local_tag_name(attr.key.as_ref());
+        if let Ok(v) = attr.unescape_value() {
+            attrs.insert(k, v.trim().to_string());
+        }
+    }
+    match tag {
+        "meta" => {
+            if attrs.get("name").map(|s| s.eq_ignore_ascii_case("cover")).unwrap_or(false) {
+                if let Some(c) = attrs.get("content").filter(|s| !s.is_empty()) {
+                    *cover_meta_id = Some(c.clone());
+                }
+            }
+        }
+        "item" => {
+            if let (Some(id), Some(href)) = (attrs.get("id"), attrs.get("href")) {
+                if !id.is_empty() && !href.is_empty() {
+                    manifest.push((id.clone(), href.clone()));
+                    manifest_map.insert(id.clone(), href.clone());
+                    let props = attrs.get("properties").map(|s| s.to_lowercase()).unwrap_or_default();
+                    let mtype = attrs.get("media-type").map(|s| s.to_lowercase()).unwrap_or_default();
+                    if props.contains("cover-image") {
+                        *cover_prop_href = Some(href.clone());
+                    }
+                    if props.contains("nav") {
+                        *nav_href = Some(href.clone());
+                    }
+                    if mtype.contains("dtbncx") || href.to_lowercase().ends_with(".ncx") {
+                        *ncx_href = Some(href.clone());
+                    }
+                }
+            }
+        }
+        "itemref" => {
+            if let Some(idref) = attrs.get("idref").filter(|s| !s.is_empty()) {
+                spine_ids.push(idref.clone());
+            }
+        }
+        "reference" => {
+            if attrs.get("type").map(|s| s.eq_ignore_ascii_case("cover")).unwrap_or(false) {
+                if let Some(href) = attrs.get("href").filter(|s| !s.is_empty()) {
+                    *cover_guide_href = Some(href.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_first_img_src(html: &str) -> Option<String> {
+    if let Some(caps) = RE_COVER_IMG.captures(html) {
+        if let Some(m) = caps.get(1) {
+            return Some(m.as_str().to_string());
+        }
+    }
+    RE_IMG_TAG
+        .captures(html)
+        .and_then(|c| c.get(2))
+        .map(|m| m.as_str().to_string())
+}
+
+fn resolve_cover_bytes_from_zip(
+    zip: &mut ZipArchive<File>,
+    opf_meta: Option<&OpfData>,
+    opf_base_dir: &str,
+    all_names: &[String],
+    lower_map: &HashMap<String, String>,
+) -> Option<Vec<u8>> {
+    if let Some(href) = opf_meta.and_then(|m| m.cover_href.as_deref()) {
+        if let Some((_, bytes)) = read_zip_entry(zip, all_names, lower_map, opf_base_dir, href) {
+            return Some(bytes);
+        }
+    }
+    if let Some(html_href) = opf_meta.and_then(|m| m.cover_html_href.as_deref()) {
+        if let Some((html_path, html_bytes)) =
+            read_zip_entry(zip, all_names, lower_map, opf_base_dir, html_href)
+        {
+            let html = String::from_utf8_lossy(&html_bytes);
+            if let Some(src) = extract_first_img_src(&html) {
+                let dir = dir_of(&html_path);
+                if let Some((_, bytes)) = read_zip_entry(zip, all_names, lower_map, &dir, &src) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    if let Some(first_href) = opf_meta
+        .and_then(|m| m.spine_ids.first().and_then(|id| m.manifest_map.get(id)))
+    {
+        if let Some((html_path, html_bytes)) =
+            read_zip_entry(zip, all_names, lower_map, opf_base_dir, first_href)
+        {
+            let html = String::from_utf8_lossy(&html_bytes);
+            let no_head = RE_HEAD.replace_all(&html, "");
+            let plain_len = RE_TAG
+                .replace_all(&no_head, "")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count();
+            let looks_like_cover = plain_len < 120
+                || html_path.to_lowercase().contains("cover")
+                || html.to_lowercase().contains("cover");
+            if looks_like_cover {
+                if let Some(src) = extract_first_img_src(&html) {
+                    let dir = dir_of(&html_path);
+                    if let Some((_, bytes)) = read_zip_entry(zip, all_names, lower_map, &dir, &src)
+                    {
+                        if is_cover_sized_bytes(&bytes) {
+                            return Some(bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut named_covers: Vec<&String> = all_names
+        .iter()
+        .filter(|n| {
+            let lower = n.to_lowercase();
+            let file = lower.rsplit('/').next().unwrap_or("");
+            is_image_entry(&lower)
+                && (file.contains("cover") || file.contains("표지"))
+                && !file.contains("back")
+                && !file.contains("inside")
+        })
+        .collect();
+    named_covers.sort_by_key(|n| n.rsplit('/').next().unwrap_or("").len());
+    if let Some(best) = named_covers.first() {
+        if let Some((_, bytes)) = read_zip_entry(zip, all_names, lower_map, "", best) {
+            return Some(bytes);
+        }
+    }
+    if let Some(meta) = opf_meta {
+        for (_, href) in &meta.manifest {
+            if is_image_entry(&href.to_lowercase()) {
+                if let Some((_, bytes)) =
+                    read_zip_entry(zip, all_names, lower_map, opf_base_dir, href)
+                {
+                    if is_cover_sized_bytes(&bytes) {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_cover_path_parsed(
+    opf_meta: Option<&OpfData>,
+    opf_base_dir: &str,
+    text_entries: &HashMap<String, Vec<u8>>,
+    lower_text_lookup: &HashMap<String, String>,
+    saved_image_paths: &HashMap<String, String>,
+    lower_image_lookup: &HashMap<String, String>,
+    saved_image_dims: &HashMap<String, (u32, u32)>,
+) -> Option<String> {
+    let is_big = |path: &str| -> bool {
+        saved_image_dims
+            .get(path)
+            .map(|(w, h)| *w >= 120 && *h >= 120)
+            .unwrap_or(true)
+    };
+
+    if let Some(href) = opf_meta.and_then(|m| m.cover_href.as_deref()) {
+        if let Some(p) =
+            find_image_file_path(saved_image_paths, lower_image_lookup, opf_base_dir, href)
+        {
+            return Some(p);
+        }
+    }
+    if let Some(html_href) = opf_meta.and_then(|m| m.cover_html_href.as_deref()) {
+        if let Some((html_path, html_bytes)) =
+            find_text_entry(text_entries, lower_text_lookup, opf_base_dir, html_href)
+        {
+            let html = String::from_utf8_lossy(html_bytes);
+            if let Some(src) = extract_first_img_src(&html) {
+                let dir = dir_of(html_path);
+                if let Some(p) =
+                    find_image_file_path(saved_image_paths, lower_image_lookup, &dir, &src)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(first_href) = opf_meta
+        .and_then(|m| m.spine_ids.first().and_then(|id| m.manifest_map.get(id)))
+    {
+        if let Some((html_path, html_bytes)) =
+            find_text_entry(text_entries, lower_text_lookup, opf_base_dir, first_href)
+        {
+            let html = String::from_utf8_lossy(html_bytes);
+            let no_head = RE_HEAD.replace_all(&html, "");
+            let plain_len = RE_TAG
+                .replace_all(&no_head, "")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count();
+            let looks_like_cover = plain_len < 120
+                || html_path.to_lowercase().contains("cover")
+                || html.to_lowercase().contains("cover");
+            if looks_like_cover {
+                if let Some(src) = extract_first_img_src(&html) {
+                    let dir = dir_of(html_path);
+                    if let Some(p) =
+                        find_image_file_path(saved_image_paths, lower_image_lookup, &dir, &src)
+                    {
+                        if is_big(&p) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let named = saved_image_paths
+        .iter()
+        .filter(|(k, _)| {
+            let file = k.rsplit('/').next().unwrap_or("").to_lowercase();
+            (file.contains("cover") || file.contains("표지"))
+                && !file.contains("back")
+                && !file.contains("inside")
+        })
+        .min_by_key(|(k, _)| k.rsplit('/').next().unwrap_or("").len())
+        .map(|(_, v)| v.clone());
+    if named.is_some() {
+        return named;
+    }
+    if let Some(meta) = opf_meta {
+        for (_, href) in &meta.manifest {
+            if is_image_entry(&href.to_lowercase()) {
+                if let Some(p) =
+                    find_image_file_path(saved_image_paths, lower_image_lookup, opf_base_dir, href)
+                {
+                    if is_big(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    saved_image_paths
+        .values()
+        .find(|p| is_big(p))
+        .or_else(|| saved_image_paths.values().next())
+        .cloned()
+}
+
+fn parse_ncx_toc(ncx_bytes: &[u8], ncx_base_dir: &str, out_map: &mut HashMap<String, TocEntry>) {
+    let mut reader = Reader::from_reader(ncx_bytes);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut label_stack: Vec<Option<String>> = Vec::new();
+    let mut in_nav_label = false;
+    let mut in_text = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                match tag.as_str() {
+                    "navpoint" => label_stack.push(None),
+                    "navlabel" => in_nav_label = true,
+                    "text" => {
+                        if in_nav_label {
+                            in_text = true;
+                        }
+                    }
+                    "content" => {
+                        handle_ncx_content(&e, ncx_base_dir, &label_stack, out_map);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                if tag == "content" {
+                    handle_ncx_content(&e, ncx_base_dir, &label_stack, out_map);
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if in_text && !label_stack.is_empty() {
+                    if let Ok(t) = e.unescape() {
+                        let s = t.trim().to_string();
+                        if !s.is_empty() {
+                            if let Some(last) = label_stack.last_mut() {
+                                *last = Some(s);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                match tag.as_str() {
+                    "text" => in_text = false,
+                    "navlabel" => in_nav_label = false,
+                    "navpoint" => {
+                        label_stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+fn handle_ncx_content(
+    e: &quick_xml::events::BytesStart<'_>,
+    ncx_base_dir: &str,
+    label_stack: &[Option<String>],
+    out_map: &mut HashMap<String, TocEntry>,
+) {
+    let label = match label_stack.last().and_then(|o| o.as_ref()) {
+        Some(l) if !l.is_empty() => l.clone(),
+        _ => return,
+    };
+    let depth = label_stack.len().saturating_sub(1) as u32;
+    for attr in e.attributes().flatten() {
+        if local_tag_name(attr.key.as_ref()) == "src" {
+            if let Ok(v) = attr.unescape_value() {
+                let clean = v.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+                let decoded = url_decode(clean);
+                let resolved = resolve_zip_path(ncx_base_dir, &decoded)
+                    .trim_start_matches('/')
+                    .to_lowercase();
+                if !resolved.is_empty() && !out_map.contains_key(&resolved) {
+                    out_map.insert(resolved, TocEntry { title: label.clone(), depth });
+                }
+            }
+        }
+    }
+}
+
+fn parse_nav_toc(nav_html: &str, nav_base_dir: &str, out_map: &mut HashMap<String, TocEntry>) {
+    let nav_block = RE_NAV_BLOCK
+        .captures(nav_html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+        .unwrap_or(nav_html);
+
+    let mut list_depth: usize = 0;
+    for caps in RE_NAV_TOKEN.captures_iter(nav_block) {
+        if let Some(list_tag) = caps.get(1) {
+            if list_tag.as_str().starts_with('/') {
+                list_depth = list_depth.saturating_sub(1);
+            } else {
+                list_depth += 1;
+            }
+        } else if let (Some(href_m), Some(label_m)) = (caps.get(2), caps.get(3)) {
+            let clean = href_m
+                .as_str()
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let stripped = RE_TAG.replace_all(label_m.as_str(), "");
+            let label = decode_html_entities(&stripped).trim().to_string();
+            let depth = list_depth.saturating_sub(1) as u32;
+            if !clean.is_empty() && !label.is_empty() {
+                let decoded = url_decode(clean);
+                let resolved = resolve_zip_path(nav_base_dir, &decoded)
+                    .trim_start_matches('/')
+                    .to_lowercase();
+                if !resolved.is_empty() && !out_map.contains_key(&resolved) {
+                    out_map.insert(resolved, TocEntry { title: label, depth });
+                }
+            }
+        }
+    }
+}
+
+fn resolve_toc_entry(toc_entries: &HashMap<String, TocEntry>, entry_path: &str) -> Option<TocEntry> {
+    let norm = entry_path.trim_start_matches('/').to_lowercase();
+    if let Some(t) = toc_entries.get(&norm) {
+        return Some(t.clone());
+    }
+    let decoded = url_decode(&norm);
+    if let Some(t) = toc_entries.get(&decoded) {
+        return Some(t.clone());
+    }
+    let file_only = decoded.rsplit('/').next().unwrap_or("");
+    toc_entries
+        .iter()
+        .find(|(k, _)| k.rsplit('/').next().unwrap_or("") == file_only)
+        .map(|(_, v)| v.clone())
+}
+
+fn extract_html_heading_with_depth(html: &str) -> Option<(String, u32)> {
+    let caps = RE_HEADING.captures(html)?;
+    let level = caps.get(1)?.as_str().parse::<u32>().unwrap_or(1).saturating_sub(1).min(2);
+    let inner = RE_TAG.replace_all(caps.get(2)?.as_str(), "");
+    let decoded = decode_html_entities(&inner);
+    let compact = RE_SPACES.replace_all(decoded.trim(), " ");
+    let trimmed: String = compact.chars().take(80).collect();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some((trimmed, level))
+    }
+}
+
+fn parse_css_style_hints(text_entries: &HashMap<String, Vec<u8>>) -> HashMap<String, CssHint> {
+    let mut hints: HashMap<String, CssHint> = HashMap::new();
+    for (name, bytes) in text_entries {
+        if !name.to_lowercase().ends_with(".css") {
+            continue;
+        }
+        let css = String::from_utf8_lossy(bytes);
+        let clean = RE_CSS_COMMENT.replace_all(&css, "");
+        for caps in RE_CSS_RULE.captures_iter(&clean) {
+            let selectors = &caps[1];
+            let decls = &caps[2];
+            let hint = parse_css_declarations(decls);
+            if hint.align.is_none()
+                && hint.float_side.is_none()
+                && hint.width_percent.is_none()
+                && hint.width_px.is_none()
+            {
+                continue;
+            }
+            for raw_sel in selectors.split(',') {
+                let sel = raw_sel.trim().to_lowercase();
+                if let Some(c) = RE_CSS_SEL.captures(&sel) {
+                    let key = c[1].to_string();
+                    let entry = hints.entry(key).or_default();
+                    if hint.align.is_some() {
+                        entry.align = hint.align;
+                    }
+                    if hint.float_side.is_some() {
+                        entry.float_side = hint.float_side;
+                    }
+                    if hint.width_percent.is_some() {
+                        entry.width_percent = hint.width_percent;
+                    }
+                    if hint.width_px.is_some() {
+                        entry.width_px = hint.width_px;
+                    }
+                }
+            }
+        }
+    }
+    hints
+}
+
+fn parse_css_declarations(decls: &str) -> CssHint {
+    let mut hint = CssHint::default();
+    for raw_prop in decls.split(';') {
+        let Some((k_raw, v_raw)) = raw_prop.split_once(':') else {
+            continue;
+        };
+        let key = k_raw.trim().to_lowercase();
+        let val = v_raw.replace("!important", "").trim().to_lowercase();
+        match key.as_str() {
+            "float" => {
+                if val.starts_with("left") {
+                    hint.float_side = Some(ImgAlign::Left);
+                    hint.align = Some(ImgAlign::Left);
+                } else if val.starts_with("right") {
+                    hint.float_side = Some(ImgAlign::Right);
+                    hint.align = Some(ImgAlign::Right);
+                }
+            }
+            "text-align" => {
+                if val.starts_with("center") {
+                    hint.align = Some(ImgAlign::Center);
+                } else if val.starts_with("left") {
+                    hint.align = Some(ImgAlign::Left);
+                } else if val.starts_with("right") {
+                    hint.align = Some(ImgAlign::Right);
+                }
+            }
+            "width" | "max-width" => {
+                if let Some(pct) = val.strip_suffix('%') {
+                    if let Ok(n) = pct.trim().parse::<f32>() {
+                        hint.width_percent = Some((n as u32).clamp(5, 100));
+                    }
+                } else if let Some(px) = val.strip_suffix("px") {
+                    if let Ok(n) = px.trim().parse::<f32>() {
+                        hint.width_px = Some((n as u32).clamp(12, 2400));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    hint
+}
+
+fn extract_hint_from_attrs(tag_attrs: &str, css_hints: &HashMap<String, CssHint>) -> CssHint {
+    let mut out = CssHint::default();
+    let merge = |dst: &mut CssHint, src: &CssHint| {
+        if src.align.is_some() {
+            dst.align = src.align;
+        }
+        if src.float_side.is_some() {
+            dst.float_side = src.float_side;
+        }
+        if src.width_percent.is_some() {
+            dst.width_percent = src.width_percent;
+        }
+        if src.width_px.is_some() {
+            dst.width_px = src.width_px;
+        }
+    };
+
+    if let Some(caps) = RE_CLASS_ATTR.captures(tag_attrs) {
+        for cls in caps[1].split_whitespace() {
+            let lower = cls.to_lowercase();
+            if let Some(h) = css_hints.get(&format!(".{lower}")) {
+                merge(&mut out, h);
+            }
+            if lower.contains("float-left") || lower == "floatleft" || lower == "alignleft" {
+                out.float_side = Some(ImgAlign::Left);
+                out.align = Some(ImgAlign::Left);
+            } else if lower.contains("float-right") || lower == "floatright" || lower == "alignright" {
+                out.float_side = Some(ImgAlign::Right);
+                out.align = Some(ImgAlign::Right);
+            } else if lower.contains("center") && out.align.is_none() {
+                out.align = Some(ImgAlign::Center);
+            }
+        }
+    }
+    if let Some(caps) = RE_ID_ATTR.captures(tag_attrs) {
+        let lower = caps[1].trim().to_lowercase();
+        if let Some(h) = css_hints.get(&format!("#{lower}")) {
+            merge(&mut out, h);
+        }
+    }
+    if let Some(caps) = RE_STYLE_ATTR.captures(tag_attrs) {
+        let h = parse_css_declarations(&caps[1]);
+        merge(&mut out, &h);
+    }
+    if let Some(caps) = RE_WIDTH_ATTR.captures(tag_attrs) {
+        let w = caps[1].trim().to_lowercase();
+        if let Some(pct) = w.strip_suffix('%') {
+            if let Ok(n) = pct.trim().parse::<f32>() {
+                out.width_percent = Some((n as u32).clamp(5, 100));
+            }
+        } else if let Some(px) = w.strip_suffix("px") {
+            if let Ok(n) = px.trim().parse::<f32>() {
+                out.width_px = Some((n as u32).clamp(12, 2400));
+            }
+        } else if let Ok(n) = w.parse::<f32>() {
+            out.width_px = Some((n as u32).clamp(12, 2400));
+        }
+    }
+    out
+}
+
+fn strip_html_to_paragraphs<F>(
+    html: &str,
+    css_hints: &HashMap<String, CssHint>,
+    resolve_image_path: F,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let body_cow = match RE_BODY.captures(html).and_then(|c| c.get(1)) {
+        Some(m) => std::borrow::Cow::Borrowed(m.as_str()),
+        None => RE_HEAD.replace_all(html, ""),
+    };
+    let body = body_cow.as_ref();
+
+    let mut with_images = String::with_capacity(body.len());
+    let mut last_end = 0usize;
+    let mut last_emitted: Option<String> = None;
+
+    for caps in RE_IMG_TAG.captures_iter(body) {
+        let m = caps.get(0).unwrap();
+        with_images.push_str(&body[last_end..m.start()]);
+        last_end = m.end();
+
+        let img_attrs = caps.get(1).map(|x| x.as_str()).unwrap_or("");
+        let raw_src = caps.get(2).map(|x| x.as_str()).unwrap_or("");
+        if let Some(local_path) = resolve_image_path(raw_src) {
+            if last_emitted.as_deref() != Some(local_path.as_str()) {
+                last_emitted = Some(local_path.clone());
+                let win_start = floor_char_boundary(body, m.start().saturating_sub(260));
+                let prefix = &body[win_start..m.start()];
+                let parent_attrs = RE_OPEN_BLOCK
+                    .captures(prefix)
+                    .and_then(|c| c.get(1))
+                    .map(|x| x.as_str())
+                    .unwrap_or("");
+                let parent_hint = extract_hint_from_attrs(parent_attrs, css_hints);
+                let img_hint = extract_hint_from_attrs(img_attrs, css_hints);
+                let is_cover = img_attrs.to_lowercase().contains("cover")
+                    || parent_attrs.to_lowercase().contains("cover");
+                let float_side = img_hint.float_side.or(parent_hint.float_side);
+                let align = float_side
+                    .or(img_hint.align)
+                    .or(parent_hint.align)
+                    .unwrap_or(ImgAlign::Center);
+                let width_percent = img_hint.width_percent.or(parent_hint.width_percent);
+                let width_px = img_hint.width_px.or(parent_hint.width_px);
+
+                let mut parts = vec![local_path];
+                if align != ImgAlign::Center {
+                    parts.push(format!("align={}", align.as_str()));
+                }
+                if let Some(f) = float_side {
+                    parts.push(format!("float={}", f.as_str()));
+                }
+                if let Some(w) = width_percent {
+                    parts.push(format!("w={w}"));
+                }
+                if let Some(px) = width_px {
+                    parts.push(format!("px={px}"));
+                }
+                if is_cover {
+                    parts.push("cover=1".to_string());
+                }
+                with_images.push_str("\n\n[[IMG:");
+                with_images.push_str(&parts.join("|"));
+                with_images.push_str("]]\n\n");
+            }
+        }
+    }
+    with_images.push_str(&body[last_end..]);
+
+    let s1 = RE_SCRIPT.replace_all(&with_images, "");
+    let s2 = RE_STYLE.replace_all(&s1, "");
+    let s3 = RE_RT.replace_all(&s2, "");
+    let s4 = RE_RP.replace_all(&s3, "");
+    let s5 = RE_BR.replace_all(&s4, "\n");
+    let s6 = RE_BLOCK_END.replace_all(&s5, "\n\n");
+    let s7 = RE_TAG.replace_all(&s6, "");
+    let decoded = decode_html_entities(&s7).replace("\r\n", "\n");
+    let s8 = RE_SPACES.replace_all(&decoded, " ");
+    let s9 = RE_NEWLINES.replace_all(&s8, "\n\n");
+
+    let raw_paras: Vec<String> = s9
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    // Pair consecutive float=left + float=right image tokens into a single side-by-side row token
+    let mut combined: Vec<String> = Vec::with_capacity(raw_paras.len());
+    let mut i = 0;
+    while i < raw_paras.len() {
+        let cur = &raw_paras[i];
+        if cur.starts_with("[[IMG:")
+            && cur.ends_with("]]")
+            && cur.contains("|float=left")
+            && !cur.contains("||")
+            && i + 1 < raw_paras.len()
+        {
+            let next = &raw_paras[i + 1];
+            if next.starts_with("[[IMG:")
+                && next.ends_with("]]")
+                && next.contains("|float=right")
+                && !next.contains("||")
+            {
+                let left_inner = &cur[6..cur.len() - 2];
+                let right_inner = &next[6..next.len() - 2];
+                combined.push(format!("[[IMG:{left_inner}||{right_inner}]]"));
+                i += 2;
+                continue;
+            }
+        }
+        combined.push(cur.clone());
+        i += 1;
+    }
+    combined.join("\n\n")
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn decode_html_entities(text: &str) -> String {
+    let basic = text
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&hellip;", "…");
+    let hex_done = RE_HEX_ENTITY.replace_all(&basic, |caps: &regex::Captures| {
+        u32::from_str_radix(&caps[1], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| caps[0].to_string())
+    });
+    RE_DEC_ENTITY
+        .replace_all(&hex_done, |caps: &regex::Captures| {
+            caps[1]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned()
+}
+
+fn count_words(text: &str) -> u32 {
+    text.split_whitespace().count() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn benchmark_real_epub_if_present() {
+        let epub = "/home/kenonix/gits/rebook/자본주의 사용설명서(EBS 다큐프라임) (EBS 자본주의제작팀) (z-library.sk, 1lib.sk, z-lib.sk).epub";
+        if !Path::new(epub).exists() {
+            return;
+        }
+        let t0 = Instant::now();
+        let fast = parse_epub_fast(epub.to_string(), "test".to_string()).expect("fast parse failed");
+        let fast_ms = t0.elapsed().as_millis();
+        println!(
+            "FAST parse: {}ms | title='{}' | author='{}' | cover_bytes={}",
+            fast_ms,
+            fast.title,
+            fast.author,
+            fast.cover_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+        );
+        assert!(fast.cover_bytes.as_ref().map(|b| b.len()).unwrap_or(0) > 10_000);
+
+        let tmp_dir = std::env::temp_dir().join("rebook_rust_bench_imgs");
+        let t1 = Instant::now();
+        let full = parse_epub_full(
+            epub.to_string(),
+            tmp_dir.to_string_lossy().into_owned(),
+            "test".to_string(),
+        )
+        .expect("full parse failed");
+        let full_ms = t1.elapsed().as_millis();
+        let depth0 = full.chapters.iter().filter(|c| !c.title.is_empty() && c.depth == 0).count();
+        let depth1 = full.chapters.iter().filter(|c| !c.title.is_empty() && c.depth == 1).count();
+        let paired_imgs = full.chapters.iter().filter(|c| c.content.contains("||")).count();
+        println!(
+            "FULL parse (Rayon): {}ms | chapters={} | depth0={} | depth1={} | paired_float_chapters={} | cover={:?}",
+            full_ms,
+            full.chapters.len(),
+            depth0,
+            depth1,
+            paired_imgs,
+            full.cover_image_path
+        );
+        assert!(full.chapters.len() >= 100);
+        assert!(depth0 >= 5);
+        assert!(depth1 >= 25);
+        assert!(paired_imgs >= 10);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

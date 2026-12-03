@@ -9,7 +9,9 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.first
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
@@ -58,6 +60,18 @@ class ReaderPreferencesRepository(private val context: Context) {
         val TTS_RATE = floatPreferencesKey("tts_rate")
         val TTS_PITCH = floatPreferencesKey("tts_pitch")
         val DAILY_GOAL_MINUTES = intPreferencesKey("daily_goal_minutes")
+        val IMPORTED_FOLDER_URIS = stringSetPreferencesKey("imported_folder_uris")
+    }
+
+    suspend fun addImportedFolderUri(uriString: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.IMPORTED_FOLDER_URIS].orEmpty()
+            prefs[Keys.IMPORTED_FOLDER_URIS] = current + uriString
+        }
+    }
+
+    suspend fun getImportedFolderUris(): Set<String> {
+        return context.dataStore.data.first()[Keys.IMPORTED_FOLDER_URIS].orEmpty()
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.dataStore.data.map { prefs ->

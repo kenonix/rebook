@@ -285,6 +285,188 @@ class LibraryRepository(
     }.flowOn(Dispatchers.IO)
 
     /**
+     * Re-scans all previously loaded SAF folders (both persisted in DataStore and
+     * Android's persistedUriPermissions) to pick up newly added books without duplicating existing ones.
+     */
+    fun rescanLoadedFolders(savedFolderUris: Set<String>): Flow<FolderImportProgress> = flow {
+        val persistedTreeUris = context.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission }
+            .map { it.uri }
+            .filter { uri ->
+                val s = uri.toString()
+                s.contains("/tree/")
+            }
+        val combinedUris = linkedSetOf<Uri>()
+        savedFolderUris.forEach { runCatching { combinedUris.add(Uri.parse(it)) } }
+        combinedUris.addAll(persistedTreeUris)
+
+        if (combinedUris.isEmpty()) {
+            emit(FolderImportProgress(totalDiscovered = 0, isScanning = false, isFinished = true))
+            return@flow
+        }
+
+        emit(FolderImportProgress(isScanning = true))
+        val discovered = mutableListOf<com.rebook.app.data.parser.DiscoveredSafFile>()
+        val seenUris = hashSetOf<String>()
+        for (treeUri in combinedUris) {
+            runCatching {
+                SafFolderScanner.scanTree(context, treeUri)
+            }.getOrDefault(emptyList()).forEach { file ->
+                if (seenUris.add(file.uri.toString())) {
+                    discovered.add(file)
+                }
+            }
+        }
+
+        if (discovered.isEmpty()) {
+            emit(FolderImportProgress(totalDiscovered = 0, isScanning = false, isFinished = true))
+            return@flow
+        }
+
+        val existingUris = bookDao.getAllSourceUris().toHashSet()
+        val toIndex = discovered.filter { it.uri.toString() !in existingUris }
+        val skipped = discovered.size - toIndex.size
+
+        emit(
+            FolderImportProgress(
+                totalDiscovered = discovered.size,
+                processedCount = skipped,
+                newlyIndexedCount = 0,
+                skippedDuplicates = skipped,
+                isScanning = false
+            )
+        )
+
+        val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
+        val batchSize = 100
+        val concurrencyLimit = 6
+        val semaphore = Semaphore(concurrencyLimit)
+        var newlyIndexed = 0
+        var processed = skipped
+
+        for (chunk in toIndex.chunked(batchSize)) {
+            val entities = coroutineScope {
+                chunk.map { file ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val meta = BookImportDispatcher.parseMetadataFast(context, file)
+                            val accent = accents[meta.title.hashCode().and(0x7fffffff) % accents.size]
+                            BookEntity(
+                                title = meta.title,
+                                author = meta.author,
+                                format = meta.format.name,
+                                collection = file.folderName.take(24).ifBlank { "Imported" },
+                                folderPath = file.relativeFolderPath,
+                                coverPath = meta.coverPath,
+                                accentHex = accent,
+                                totalChapters = meta.estimatedChapters,
+                                totalWords = (meta.fileSizeBytes / 6L).toInt().coerceAtLeast(100),
+                                fileSizeBytes = meta.fileSizeBytes,
+                                currentChapterIndex = 0,
+                                currentParagraphIndex = 0,
+                                progress = 0f,
+                                isFavorite = false,
+                                isCompleted = false,
+                                isContentParsed = file.format == com.rebook.app.domain.model.BookFormat.PDF,
+                                addedAt = System.currentTimeMillis(),
+                                lastReadAt = 0L,
+                                sourceUri = file.uri.toString()
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            bookDao.insertBooks(entities)
+            newlyIndexed += entities.size
+            processed += chunk.size
+            emit(
+                FolderImportProgress(
+                    totalDiscovered = discovered.size,
+                    processedCount = processed,
+                    newlyIndexedCount = newlyIndexed,
+                    skippedDuplicates = skipped,
+                    isScanning = false,
+                    isFinished = false,
+                    workers = concurrencyLimit
+                )
+            )
+        }
+
+        emit(
+            FolderImportProgress(
+                totalDiscovered = discovered.size,
+                processedCount = discovered.size,
+                newlyIndexedCount = newlyIndexed,
+                skippedDuplicates = skipped,
+                isScanning = false,
+                isFinished = true,
+                workers = concurrencyLimit
+            )
+        )
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Re-scans and regenerates cover thumbnails for all books in the library that have a sourceUri.
+     */
+    fun rescanAllBookCovers(): Flow<Pair<Int, Int>> = flow {
+        val books = bookDao.getAllBooks().filter { !it.sourceUri.isNullOrBlank() }
+        val total = books.size
+        if (total == 0) {
+            emit(0 to 0)
+            return@flow
+        }
+        com.rebook.app.data.parser.CoverExtractor.clearMemoryCache()
+        emit(0 to total)
+
+        val concurrencyLimit = 6
+        val semaphore = Semaphore(concurrencyLimit)
+        var done = 0
+
+        for (chunk in books.chunked(24)) {
+            val updated = coroutineScope {
+                chunk.map { book ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val uri = runCatching { Uri.parse(book.sourceUri!!) }.getOrNull() ?: return@withPermit null
+                            val format = runCatching {
+                                com.rebook.app.domain.model.BookFormat.valueOf(book.format)
+                            }.getOrNull() ?: return@withPermit null
+                            val newCoverPath = when (format) {
+                                com.rebook.app.domain.model.BookFormat.EPUB -> {
+                                    runCatching {
+                                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                                            com.rebook.app.data.parser.EpubParser.parseMetadataAndCoverFast(
+                                                context = context,
+                                                inputStream = stream,
+                                                cacheKey = uri.toString(),
+                                                fileName = "${book.title}.epub",
+                                                fileSizeBytes = book.fileSizeBytes
+                                            ).coverPath
+                                        }
+                                    }.getOrNull()
+                                }
+                                com.rebook.app.domain.model.BookFormat.PDF -> {
+                                    com.rebook.app.data.parser.CoverExtractor
+                                        .extractPdfCoverAndPageCount(context, uri).first
+                                }
+                                else -> null
+                            }
+                            if (!newCoverPath.isNullOrBlank()) book.id to newCoverPath else null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            updated.forEach { (bookId, coverPath) ->
+                bookDao.updateCoverPath(bookId, coverPath)
+            }
+            done += chunk.size
+            emit(done.coerceAtMost(total) to total)
+        }
+        com.rebook.app.data.parser.CoverExtractor.clearMemoryCache()
+    }.flowOn(Dispatchers.IO)
+
+    /**
      * Stage-2 on-demand hydration: parses full chapters into Room only when the user
      * actually opens a lazy-indexed book.
      */

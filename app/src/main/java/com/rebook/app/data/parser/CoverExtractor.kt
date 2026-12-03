@@ -24,6 +24,10 @@ object CoverExtractor {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
 
+    fun clearMemoryCache() {
+        memoryCache.evictAll()
+    }
+
     fun getCachedBitmap(path: String): Bitmap? {
         memoryCache.get(path)?.let { return it }
         val file = File(path)
