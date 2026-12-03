@@ -16,11 +16,19 @@ enum class AnnotationType {
     PDF_UNDERLINE
 }
 
-enum class HighlightTone(val label: String, val hexLight: Long, val hexDark: Long) {
-    AMBER("Amber", 0x55F59E0B, 0x44F59E0B),
-    MINT("Mint", 0x4D10B981, 0x3D10B981),
-    SKY("Sky", 0x4D3B82F6, 0x3D3B82F6),
-    ROSE("Rose", 0x4DF43F5E, 0x3DF43F5E)
+enum class HighlightTone(
+    val label: String,
+    val hexLight: Long,
+    val hexDark: Long,
+    val underlineLight: Long,
+    val underlineDark: Long
+) {
+    AMBER("Amber", 0x55F59E0B, 0x44F59E0B, 0xFFD97706, 0xFFFBBF24),
+    MINT("Mint", 0x4D10B981, 0x3D10B981, 0xFF059669, 0xFF34D399),
+    SKY("Sky", 0x4D3B82F6, 0x3D3B82F6, 0xFF2563EB, 0xFF60A5FA),
+    ROSE("Rose", 0x4DF43F5E, 0x3DF43F5E, 0xFFE11D48, 0xFFFB7185),
+    VIOLET("Violet", 0x4D8B5CF6, 0x3D8B5CF6, 0xFF7C3AED, 0xFFA78BFA),
+    GRAY("Charcoal", 0x4064748B, 0x4094A3B8, 0xFF475569, 0xFFCBD5E1)
 }
 
 enum class LibraryFilter(val label: String) {

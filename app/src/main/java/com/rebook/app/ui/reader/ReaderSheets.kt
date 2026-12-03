@@ -976,13 +976,14 @@ fun AnnotationEditSheet(
                 )
             }
 
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color(selectedTone.hexLight).copy(alpha = if (asUnderline) 0.22f else 0.45f))
+                    .background(if (asUnderline) colors.surface else Color(selectedTone.hexLight).copy(alpha = 0.45f))
                     .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
-                    .padding(10.dp)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = annotation.excerpt,
@@ -991,6 +992,15 @@ fun AnnotationEditSheet(
                     maxLines = 4,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (asUnderline) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.5.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color(selectedTone.underlineLight))
+                    )
+                }
             }
 
             Row(
@@ -1004,16 +1014,21 @@ fun AnnotationEditSheet(
                         RebookChip(label = "형광펜", selected = !asUnderline, onClick = { asUnderline = false })
                     }
                 } else {
-                    Text("블럭 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                    Text("밑줄 색상", style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     HighlightTone.entries.forEach { tone ->
                         val isSelected = selectedTone == tone
+                        val swatchColor = if (asUnderline || isPdfBlock) {
+                            Color(tone.underlineLight)
+                        } else {
+                            Color(tone.hexLight).copy(alpha = 0.85f)
+                        }
                         Box(
                             modifier = Modifier
                                 .size(24.dp)
                                 .clip(CircleShape)
-                                .background(Color(tone.hexLight).copy(alpha = 0.85f))
+                                .background(swatchColor)
                                 .border(
                                     width = if (isSelected) 2.dp else 1.dp,
                                     color = if (isSelected) colors.foreground else colors.borderSubtle,

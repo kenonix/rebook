@@ -86,6 +86,8 @@ fun PostItNoteDialog(
         HighlightTone.MINT -> Color(0xFFD1FAE5)
         HighlightTone.SKY -> Color(0xFFDBEAFE)
         HighlightTone.ROSE -> Color(0xFFFFE4E6)
+        HighlightTone.VIOLET -> Color(0xFFEDE9FE)
+        HighlightTone.GRAY -> Color(0xFFF1F5F9)
     }
 
     Dialog(

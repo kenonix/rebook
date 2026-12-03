@@ -93,9 +93,9 @@ object TextFormatter {
                 append(text)
             }
 
-            // Apply saved substring highlights & underlines
+            // Apply saved substring highlights (UNDERLINE is drawn as a colored stroke without block background fill)
             for (ann in annotations) {
-                if (ann.type != AnnotationType.HIGHLIGHT && ann.type != AnnotationType.UNDERLINE && ann.type != AnnotationType.NOTE) {
+                if (ann.type != AnnotationType.HIGHLIGHT && ann.type != AnnotationType.NOTE) {
                     continue
                 }
                 val excerpt = ann.excerpt.trim()
@@ -107,14 +107,7 @@ object TextFormatter {
                     0 to text.length
                 }
                 val toneColor = Color(if (isDarkSurface) ann.tone.hexDark else ann.tone.hexLight)
-                val style = when (ann.type) {
-                    AnnotationType.UNDERLINE -> SpanStyle(
-                        textDecoration = TextDecoration.Underline,
-                        background = toneColor.copy(alpha = 0.25f)
-                    )
-                    else -> SpanStyle(background = toneColor)
-                }
-                addStyle(style = style, start = s, end = e)
+                addStyle(style = SpanStyle(background = toneColor), start = s, end = e)
             }
 
             if (highlightQuery.isNotBlank()) {

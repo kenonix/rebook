@@ -87,10 +87,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -186,27 +188,104 @@ fun ReaderScreen(
     var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
     var editingBlockAnnotation by remember { mutableStateOf<BookAnnotation?>(null) }
 
-    // Inline native cursor selection state (drag handles directly on text)
+    // Inline native cursor selection state (supports dragging handles across multiple paragraphs)
     var selectionParagraphIndex by remember { mutableIntStateOf(-1) }
     var selectionSliceKey by remember { mutableStateOf<String?>(null) }
     var selectionRawText by remember { mutableStateOf("") }
     var selectionTfv by remember { mutableStateOf(TextFieldValue("")) }
     var selectionTone by remember { mutableStateOf(HighlightTone.AMBER) }
+    var selectionSegments by remember { mutableStateOf<List<SelectionParagraphSegment>>(emptyList()) }
+    var selectionScrollRange by remember { mutableStateOf<IntRange?>(null) }
 
     fun clearInlineSelection() {
         selectionParagraphIndex = -1
         selectionSliceKey = null
         selectionRawText = ""
         selectionTfv = TextFieldValue("")
+        selectionSegments = emptyList()
+        selectionScrollRange = null
     }
 
-    fun startInlineCursorSelection(sliceKey: String, paragraphIndex: Int, text: String, charOffset: Int) {
-        val range = findWordRange(text, charOffset)
+    fun startMultiParagraphSelection(
+        sliceKey: String,
+        items: List<Pair<Int, String>>,
+        targetItemIndex: Int,
+        charOffsetInTarget: Int,
+        scrollRange: IntRange? = null
+    ) {
+        if (items.isEmpty()) return
+        val sb = StringBuilder()
+        val segs = mutableListOf<SelectionParagraphSegment>()
+        var globalOffset = 0
+        items.forEachIndexed { idx, (paraIdx, text) ->
+            if (idx > 0) sb.append("\n\n")
+            val start = sb.length
+            sb.append(text)
+            val end = sb.length
+            segs.add(SelectionParagraphSegment(paraIdx, start, end))
+            if (idx == targetItemIndex) {
+                globalOffset = (start + charOffsetInTarget).coerceIn(start, end)
+            }
+        }
+        val combined = sb.toString()
+        val range = findWordRange(combined, globalOffset)
         selectionSliceKey = sliceKey
-        selectionParagraphIndex = paragraphIndex
-        selectionRawText = text
-        selectionTfv = TextFieldValue(text = text, selection = range)
+        selectionParagraphIndex = items.getOrNull(targetItemIndex)?.first ?: items.first().first
+        selectionRawText = combined
+        selectionTfv = TextFieldValue(text = combined, selection = range)
+        selectionSegments = segs
+        selectionScrollRange = scrollRange
         showHud = false
+    }
+
+    fun saveSelectedAnnotation(asUnderline: Boolean) {
+        val raw = selectionRawText
+        if (raw.isEmpty()) return
+        val selStart = selectionTfv.selection.min.coerceIn(0, raw.length)
+        val selEnd = selectionTfv.selection.max.coerceIn(selStart, raw.length)
+        val effectiveStart = if (selEnd > selStart) selStart else 0
+        val effectiveEnd = if (selEnd > selStart) selEnd else raw.length
+
+        if (selectionSegments.isEmpty()) {
+            val sub = raw.substring(effectiveStart, effectiveEnd).trim()
+            if (sub.isNotBlank()) {
+                viewModel.addHighlightOrNote(
+                    paragraphIndex = selectionParagraphIndex,
+                    excerpt = sub,
+                    tone = selectionTone,
+                    note = "",
+                    asUnderline = asUnderline
+                )
+            }
+            return
+        }
+
+        // Save exact selected substring for every paragraph overlapped by the cross-paragraph selection
+        val perParagraphParts = LinkedHashMap<Int, StringBuilder>()
+        for (seg in selectionSegments) {
+            val s = maxOf(effectiveStart, seg.startOffset)
+            val e = minOf(effectiveEnd, seg.endOffset)
+            if (e > s) {
+                val part = raw.substring(s, e).trim()
+                if (part.isNotBlank()) {
+                    val buf = perParagraphParts.getOrPut(seg.paragraphIndex) { StringBuilder() }
+                    if (buf.isNotEmpty()) buf.append(" ")
+                    buf.append(part)
+                }
+            }
+        }
+        perParagraphParts.forEach { (paraIdx, buf) ->
+            val excerpt = buf.toString().trim()
+            if (excerpt.isNotBlank()) {
+                viewModel.addHighlightOrNote(
+                    paragraphIndex = paraIdx,
+                    excerpt = excerpt,
+                    tone = selectionTone,
+                    note = "",
+                    asUnderline = asUnderline
+                )
+            }
+        }
     }
 
     fun findClickedAnnotation(text: String, charOffset: Int, paraAnns: List<BookAnnotation>): BookAnnotation? {
@@ -512,8 +591,14 @@ fun ReaderScreen(
                         } else 1f
 
                         val bgColor = if (isTtsActive) surfaceColors.chromeSurface else Color.Transparent
-                        val scrollSliceKey = "scroll_${chapter.index}_$idx"
-                        val isSelectingThis = selectionSliceKey == scrollSliceKey
+                        val activeScrollRange = selectionScrollRange
+                        val isScrollWindowActive = selectionSliceKey?.startsWith("scroll_window_${chapter.index}_") == true &&
+                            activeScrollRange != null
+                        if (isScrollWindowActive && idx in (activeScrollRange!!.first + 1)..activeScrollRange.last) {
+                            Spacer(modifier = Modifier.height(0.dp))
+                            return@itemsIndexed
+                        }
+                        val isSelectingThis = isScrollWindowActive && idx == activeScrollRange!!.first
 
                         val formatted = remember(paragraph, state.settings.bionicReading, state.activeHighlightQuery, paraAnns, surfaceColors.isDark) {
                             TextFormatter.formatParagraph(
@@ -567,6 +652,12 @@ fun ReaderScreen(
                                     onTextLayout = { layoutResult = it },
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .drawColoredUnderlines(
+                                            text = paragraph,
+                                            annotations = paraAnns,
+                                            layoutResult = layoutResult,
+                                            isDarkSurface = surfaceColors.isDark
+                                        )
                                         .pointerInput(paragraph, paraAnns) {
                                             detectTapGestures(
                                                 onTap = { pos ->
@@ -584,7 +675,23 @@ fun ReaderScreen(
                                                 },
                                                 onLongPress = { pos ->
                                                     val offset = layoutResult?.getOffsetForPosition(pos) ?: 0
-                                                    startInlineCursorSelection(scrollSliceKey, idx, paragraph, offset)
+                                                    // Build contiguous multi-paragraph selection window around long-pressed paragraph
+                                                    var startP = idx
+                                                    while (startP > 0 && idx - startP < 3 && EpubParser.parseImageToken(paragraphs[startP - 1]).isEmpty()) {
+                                                        startP--
+                                                    }
+                                                    var endP = idx
+                                                    while (endP < paragraphs.lastIndex && endP - idx < 5 && EpubParser.parseImageToken(paragraphs[endP + 1]).isEmpty()) {
+                                                        endP++
+                                                    }
+                                                    val windowItems = (startP..endP).map { p -> p to paragraphs[p] }
+                                                    startMultiParagraphSelection(
+                                                        sliceKey = "scroll_window_${chapter.index}_${startP}_$endP",
+                                                        items = windowItems,
+                                                        targetItemIndex = idx - startP,
+                                                        charOffsetInTarget = offset,
+                                                        scrollRange = startP..endP
+                                                    )
                                                 }
                                             )
                                         }
@@ -753,54 +860,54 @@ fun ReaderScreen(
                                     modifier = Modifier.padding(bottom = 4.dp)
                                 )
                             }
-                            activePage.slices.forEachIndexed { sliceIdx, slice ->
-                                if (slice.imageSpecs.isNotEmpty()) {
-                                    EpubImageBlock(
-                                        specs = slice.imageSpecs,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(1f, fill = false)
-                                            .padding(vertical = 4.dp)
-                                    )
-                                    return@forEachIndexed
-                                }
+                            val pagedPageKey = "paged_page_${chapter.index}_$safePageIdx"
+                            val isSelectingThisPage = selectionSliceKey == pagedPageKey
+                            if (isSelectingThisPage) {
+                                BasicTextField(
+                                    value = selectionTfv,
+                                    onValueChange = { nv ->
+                                        selectionTfv = nv.copy(text = selectionRawText)
+                                    },
+                                    readOnly = true,
+                                    textStyle = bodyStyle.copy(color = surfaceColors.ink),
+                                    cursorBrush = SolidColor(surfaceColors.ink),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                activePage.slices.forEachIndexed { sliceIdx, slice ->
+                                    if (slice.imageSpecs.isNotEmpty()) {
+                                        EpubImageBlock(
+                                            specs = slice.imageSpecs,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .weight(1f, fill = false)
+                                                .padding(vertical = 4.dp)
+                                        )
+                                        return@forEachIndexed
+                                    }
 
-                                val paraAnns = chapterAnnotations.filter {
-                                    it.paragraphIndex == slice.originalParagraphIndex &&
-                                        it.type != AnnotationType.BOOKMARK &&
-                                        it.type != AnnotationType.POST_IT
-                                }
-                                val pagedSliceKey = "paged_${chapter.index}_${safePageIdx}_$sliceIdx"
-                                val isSelectingThis = selectionSliceKey == pagedSliceKey
+                                    val paraAnns = chapterAnnotations.filter {
+                                        it.paragraphIndex == slice.originalParagraphIndex &&
+                                            it.type != AnnotationType.BOOKMARK &&
+                                            it.type != AnnotationType.POST_IT
+                                    }
 
-                                val formatted = remember(
-                                    slice.text,
-                                    state.settings.bionicReading,
-                                    state.activeHighlightQuery,
-                                    paraAnns,
-                                    surfaceColors.isDark
-                                ) {
-                                    TextFormatter.formatParagraph(
-                                        text = slice.text,
-                                        bionicReading = state.settings.bionicReading,
-                                        highlightQuery = state.activeHighlightQuery,
-                                        annotations = paraAnns,
-                                        isDarkSurface = surfaceColors.isDark
-                                    )
-                                }
+                                    val formatted = remember(
+                                        slice.text,
+                                        state.settings.bionicReading,
+                                        state.activeHighlightQuery,
+                                        paraAnns,
+                                        surfaceColors.isDark
+                                    ) {
+                                        TextFormatter.formatParagraph(
+                                            text = slice.text,
+                                            bionicReading = state.settings.bionicReading,
+                                            highlightQuery = state.activeHighlightQuery,
+                                            annotations = paraAnns,
+                                            isDarkSurface = surfaceColors.isDark
+                                        )
+                                    }
 
-                                if (isSelectingThis) {
-                                    BasicTextField(
-                                        value = selectionTfv,
-                                        onValueChange = { nv ->
-                                            selectionTfv = nv.copy(text = selectionRawText)
-                                        },
-                                        readOnly = true,
-                                        textStyle = bodyStyle.copy(color = surfaceColors.ink),
-                                        cursorBrush = SolidColor(surfaceColors.ink),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                } else {
                                     var itemRootX by remember { mutableStateOf(0f) }
                                     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
                                     Text(
@@ -810,8 +917,14 @@ fun ReaderScreen(
                                         onTextLayout = { layoutResult = it },
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .drawColoredUnderlines(
+                                                text = slice.text,
+                                                annotations = paraAnns,
+                                                layoutResult = layoutResult,
+                                                isDarkSurface = surfaceColors.isDark
+                                            )
                                             .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
-                                            .pointerInput(slice, paraAnns, safePageIdx, measuredPages.size, screenWidthPx, isRtl) {
+                                            .pointerInput(slice, activePage, paraAnns, safePageIdx, measuredPages.size, screenWidthPx, isRtl) {
                                                 detectTapGestures(
                                                     onTap = { localOffset ->
                                                         if (selectionSliceKey != null) {
@@ -828,11 +941,17 @@ fun ReaderScreen(
                                                     },
                                                     onLongPress = { localOffset ->
                                                         val charIdx = layoutResult?.getOffsetForPosition(localOffset) ?: 0
-                                                        startInlineCursorSelection(
-                                                            pagedSliceKey,
-                                                            slice.originalParagraphIndex,
-                                                            slice.text,
-                                                            charIdx
+                                                        val textSlicesWithIdx = activePage.slices
+                                                            .mapIndexedNotNull { sIdx, s ->
+                                                                if (s.imageSpecs.isEmpty()) sIdx to s else null
+                                                            }
+                                                        val targetPos = textSlicesWithIdx.indexOfFirst { it.first == sliceIdx }
+                                                            .coerceAtLeast(0)
+                                                        startMultiParagraphSelection(
+                                                            sliceKey = pagedPageKey,
+                                                            items = textSlicesWithIdx.map { it.second.originalParagraphIndex to it.second.text },
+                                                            targetItemIndex = targetPos,
+                                                            charOffsetInTarget = charIdx
                                                         )
                                                     }
                                                 )
@@ -956,7 +1075,7 @@ fun ReaderScreen(
                                     modifier = Modifier
                                         .size(20.dp)
                                         .clip(CircleShape)
-                                        .background(Color(tone.hexLight).copy(alpha = 0.9f))
+                                        .background(Color(tone.underlineLight))
                                         .border(
                                             if (isSel) 2.dp else 1.dp,
                                             if (isSel) surfaceColors.ink else surfaceColors.chromeBorder,
@@ -982,30 +1101,14 @@ fun ReaderScreen(
                             label = "밑줄",
                             selected = true,
                             onClick = {
-                                if (selectedSubstring.isNotBlank()) {
-                                    viewModel.addHighlightOrNote(
-                                        paragraphIndex = selectionParagraphIndex,
-                                        excerpt = selectedSubstring,
-                                        tone = selectionTone,
-                                        note = "",
-                                        asUnderline = true
-                                    )
-                                }
+                                saveSelectedAnnotation(asUnderline = true)
                                 clearInlineSelection()
                             }
                         )
                         RebookChip(
                             label = "형광펜",
                             onClick = {
-                                if (selectedSubstring.isNotBlank()) {
-                                    viewModel.addHighlightOrNote(
-                                        paragraphIndex = selectionParagraphIndex,
-                                        excerpt = selectedSubstring,
-                                        tone = selectionTone,
-                                        note = "",
-                                        asUnderline = false
-                                    )
-                                }
+                                saveSelectedAnnotation(asUnderline = false)
                                 clearInlineSelection()
                             }
                         )
@@ -1491,6 +1594,58 @@ private fun EpubInlineImage(
                 .then(sizeModifier)
                 .clip(RoundedCornerShape(4.dp))
         )
+    }
+}
+
+private data class SelectionParagraphSegment(
+    val paragraphIndex: Int,
+    val startOffset: Int,
+    val endOffset: Int
+)
+
+private fun Modifier.drawColoredUnderlines(
+    text: String,
+    annotations: List<BookAnnotation>,
+    layoutResult: TextLayoutResult?,
+    isDarkSurface: Boolean
+): Modifier = this.drawBehind {
+    val layout = layoutResult ?: return@drawBehind
+    val strokePx = 2.2.dp.toPx()
+    val yOffsetPx = 1.5.dp.toPx()
+    for (ann in annotations) {
+        if (ann.type != AnnotationType.UNDERLINE) continue
+        val excerpt = ann.excerpt.trim()
+        if (excerpt.isEmpty()) continue
+        val startIdx = text.indexOf(excerpt, ignoreCase = false)
+        val (s, e) = if (startIdx >= 0) {
+            startIdx to (startIdx + excerpt.length).coerceAtMost(text.length)
+        } else {
+            0 to text.length
+        }
+        if (s >= e || s >= text.length) continue
+        val safeEnd = e.coerceAtMost(text.length)
+        val startLine = layout.getLineForOffset(s)
+        val endLine = layout.getLineForOffset((safeEnd - 1).coerceAtLeast(s))
+        val lineColor = Color(if (isDarkSurface) ann.tone.underlineDark else ann.tone.underlineLight)
+
+        for (line in startLine..endLine) {
+            val segStart = if (line == startLine) s else layout.getLineStart(line)
+            val segEnd = if (line == endLine) safeEnd else layout.getLineEnd(line, visibleEnd = true)
+            if (segStart >= segEnd) continue
+            val x1 = layout.getHorizontalPosition(segStart, usePrimaryDirection = true)
+            val x2 = layout.getHorizontalPosition(segEnd, usePrimaryDirection = true)
+            val left = minOf(x1, x2)
+            val right = maxOf(x1, x2)
+            if (right - left < 1f) continue
+            val y = (layout.getLineBottom(line) - yOffsetPx).coerceIn(0f, size.height)
+            drawLine(
+                color = lineColor,
+                start = Offset(left, y),
+                end = Offset(right, y),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
+        }
     }
 }
 

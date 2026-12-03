@@ -435,17 +435,13 @@ fun PdfReaderContent(
                                 val y1 = (parts[1].toFloatOrNull() ?: continue) * size.height
                                 val x2 = (parts[2].toFloatOrNull() ?: continue) * size.width
                                 val y2 = (parts[3].toFloatOrNull() ?: continue) * size.height
-                                val baseColor = Color(ann.tone.hexLight)
-                                drawRect(
-                                    color = baseColor.copy(alpha = 0.28f),
-                                    topLeft = Offset(x1, y1),
-                                    size = Size((x2 - x1).coerceAtLeast(2f), (y2 - y1).coerceAtLeast(4f))
-                                )
+                                val lineColor = Color(if (surfaceColors.isDark) ann.tone.underlineDark else ann.tone.underlineLight)
                                 drawLine(
-                                    color = baseColor.copy(alpha = 0.95f),
+                                    color = lineColor,
                                     start = Offset(x1, y2),
                                     end = Offset(x2, y2),
-                                    strokeWidth = 5f
+                                    strokeWidth = 6f,
+                                    cap = androidx.compose.ui.graphics.StrokeCap.Round
                                 )
                             }
                         }
