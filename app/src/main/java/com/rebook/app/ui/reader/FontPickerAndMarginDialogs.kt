@@ -502,8 +502,8 @@ fun MarginSettingsDialog(
                         .clip(RoundedCornerShape(8.dp))
                         .background(colors.accentPrimary)
                         .clickable {
-                            val l = (leftStr.toFloatOrNull() ?: settings.marginLeftDp).coerceIn(0f, 160f)
-                            val r = (rightStr.toFloatOrNull() ?: settings.marginRightDp).coerceIn(0f, 160f)
+                            val l = (leftStr.toFloatOrNull() ?: settings.marginLeftDp).coerceIn(0f, 200f)
+                            val r = (rightStr.toFloatOrNull() ?: settings.marginRightDp).coerceIn(0f, 200f)
                             val t = (topStr.toFloatOrNull() ?: settings.marginTopDp).coerceIn(0f, 200f)
                             val b = (bottomStr.toFloatOrNull() ?: settings.marginBottomDp).coerceIn(0f, 200f)
                             onApply(l, r, t, b)

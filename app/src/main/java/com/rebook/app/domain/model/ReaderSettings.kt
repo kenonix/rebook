@@ -58,6 +58,7 @@ data class ReaderSettings(
     val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR,
     val pagedParagraphsPerPage: Int = 3,
     val splitLongParagraphsInPaged: Boolean = true,
+    val epubColumnsPerScreen: Int = 1, // 0 = Auto (2 in landscape, 1 in portrait), 1..3 = fixed columns
     val pdfTwoPageInLandscape: Boolean = true,
     val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
     val brightness: Float = -1f, // -1f = system default

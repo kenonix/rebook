@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -345,6 +346,7 @@ fun ReaderScreen(
     val listState = rememberLazyListState()
     var currentPageInChapter by remember(state.currentChapterIndex) { mutableIntStateOf(0) }
     var totalPagesInChapter by remember(state.currentChapterIndex) { mutableIntStateOf(1) }
+    var currentPageStep by remember { mutableIntStateOf(1) }
     var landOnLastPageNextChapter by remember { mutableStateOf(false) }
 
     // Keep screen on & brightness control
@@ -380,21 +382,25 @@ fun ReaderScreen(
         state.settings.readingMode,
         state.currentChapterIndex,
         currentPageInChapter,
-        totalPagesInChapter
+        totalPagesInChapter,
+        currentPageStep
     ) {
         if (state.settings.volumeKeyNavigation) {
             registerVolumeKeyHandler { isVolumeDown ->
                 if (state.settings.readingMode == ReadingMode.PAGED) {
+                    val step = currentPageStep.coerceAtLeast(1)
                     if (isVolumeDown) {
-                        if (currentPageInChapter + 1 < totalPagesInChapter) {
-                            currentPageInChapter += 1
+                        val spreadStart = (currentPageInChapter / step) * step
+                        if (spreadStart + step < totalPagesInChapter) {
+                            currentPageInChapter = spreadStart + step
                         } else {
                             landOnLastPageNextChapter = false
                             viewModel.nextChapter()
                         }
                     } else {
-                        if (currentPageInChapter > 0) {
-                            currentPageInChapter -= 1
+                        val spreadStart = (currentPageInChapter / step) * step
+                        if (spreadStart > 0) {
+                            currentPageInChapter = (spreadStart - step).coerceAtLeast(0)
                         } else {
                             landOnLastPageNextChapter = true
                             viewModel.previousChapter()
@@ -731,6 +737,22 @@ fun ReaderScreen(
                     val paraGapPx = with(density) { state.settings.paragraphSpacingDp.dp.toPx().toInt() }
                     val titleGapPx = with(density) { 18.dp.toPx().toInt() }
 
+                    // Horizontal multi-column (spread) count: 0 = Auto (2 in landscape, 1 in portrait), 1..3 = fixed
+                    val effectiveColumns = remember(state.settings.epubColumnsPerScreen, maxWidth, maxHeight) {
+                        if (state.settings.epubColumnsPerScreen == 0) {
+                            if (maxWidth > maxHeight) 2 else 1
+                        } else {
+                            state.settings.epubColumnsPerScreen.coerceIn(1, 3)
+                        }
+                    }
+                    LaunchedEffect(effectiveColumns) {
+                        currentPageStep = effectiveColumns
+                    }
+                    val columnGapDp = if (effectiveColumns > 1) 24.dp else 0.dp
+                    val columnGapPx = with(density) { columnGapDp.toPx().toInt() }
+                    val columnWidthPx = ((availWidthPx - columnGapPx * (effectiveColumns - 1)) / effectiveColumns)
+                        .coerceAtLeast(80)
+
                     val bodyStyle = remember(
                         fontFamily,
                         state.settings.fontSizeSp,
@@ -758,7 +780,7 @@ fun ReaderScreen(
                     val measuredPages = remember(
                         chapter.index,
                         paragraphs,
-                        availWidthPx,
+                        columnWidthPx,
                         availHeightPx,
                         bodyStyle,
                         titleStyle,
@@ -771,7 +793,7 @@ fun ReaderScreen(
                             textMeasurer = textMeasurer,
                             bodyStyle = bodyStyle,
                             titleStyle = titleStyle,
-                            viewportWidthPx = availWidthPx,
+                            viewportWidthPx = columnWidthPx,
                             viewportHeightPx = availHeightPx,
                             paragraphSpacingPx = paraGapPx,
                             titleBottomSpacingPx = titleGapPx,
@@ -780,21 +802,28 @@ fun ReaderScreen(
                         )
                     }
 
-                    LaunchedEffect(measuredPages.size, chapter.index) {
+                    LaunchedEffect(measuredPages.size, chapter.index, effectiveColumns) {
                         totalPagesInChapter = measuredPages.size.coerceAtLeast(1)
                         if (landOnLastPageNextChapter) {
-                            currentPageInChapter = (measuredPages.size - 1).coerceAtLeast(0)
+                            val lastIdx = (measuredPages.size - 1).coerceAtLeast(0)
+                            currentPageInChapter = (lastIdx / effectiveColumns) * effectiveColumns
                             landOnLastPageNextChapter = false
                         } else if (currentPageInChapter >= measuredPages.size) {
-                            currentPageInChapter = (measuredPages.size - 1).coerceAtLeast(0)
+                            val lastIdx = (measuredPages.size - 1).coerceAtLeast(0)
+                            currentPageInChapter = (lastIdx / effectiveColumns) * effectiveColumns
                         }
                     }
 
                     val safePageIdx = currentPageInChapter.coerceIn(0, (measuredPages.size - 1).coerceAtLeast(0))
-                    val activePage = measuredPages[safePageIdx]
+                    val spreadStart = (safePageIdx / effectiveColumns) * effectiveColumns
+                    val slotPages = (0 until effectiveColumns).map { offset ->
+                        measuredPages.getOrNull(spreadStart + offset)
+                    }
+                    val displaySlots = if (isRtl && effectiveColumns > 1) slotPages.reversed() else slotPages
+                    val primaryPage = measuredPages[spreadStart]
 
-                    LaunchedEffect(safePageIdx, chapter.index) {
-                        activePage.slices.firstOrNull()?.let { firstSlice ->
+                    LaunchedEffect(spreadStart, chapter.index) {
+                        primaryPage.slices.firstOrNull()?.let { firstSlice ->
                             viewModel.onParagraphVisible(firstSlice.originalParagraphIndex)
                         }
                     }
@@ -802,8 +831,8 @@ fun ReaderScreen(
                     var lastZoneTapAt by remember { mutableLongStateOf(0L) }
 
                     fun goPrevPage() {
-                        if (safePageIdx > 0) {
-                            currentPageInChapter = safePageIdx - 1
+                        if (spreadStart > 0) {
+                            currentPageInChapter = (spreadStart - effectiveColumns).coerceAtLeast(0)
                         } else if (state.currentChapterIndex > 0) {
                             landOnLastPageNextChapter = true
                             viewModel.previousChapter()
@@ -811,8 +840,8 @@ fun ReaderScreen(
                     }
 
                     fun goNextPage() {
-                        if (safePageIdx + 1 < measuredPages.size) {
-                            currentPageInChapter = safePageIdx + 1
+                        if (spreadStart + effectiveColumns < measuredPages.size) {
+                            currentPageInChapter = spreadStart + effectiveColumns
                         } else {
                             landOnLastPageNextChapter = false
                             viewModel.nextChapter()
@@ -835,13 +864,13 @@ fun ReaderScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(safePageIdx, measuredPages.size, screenWidthPx, isRtl) {
+                            .pointerInput(spreadStart, effectiveColumns, measuredPages.size, screenWidthPx, isRtl) {
                                 detectTapGestures(
                                     onTap = { offset -> handleZoneTap(offset.x) }
                                 )
                             }
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(
@@ -849,114 +878,138 @@ fun ReaderScreen(
                                     end = rightPadDp,
                                     top = topPadDp,
                                     bottom = bottomPadDp
-                                ),
-                            verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
+                                )
                         ) {
-                            if (activePage.showChapterTitle) {
-                                Text(
-                                    text = chapter.title,
-                                    color = surfaceColors.ink,
-                                    style = titleStyle,
-                                    modifier = Modifier.padding(bottom = 4.dp)
-                                )
-                            }
-                            val pagedPageKey = "paged_page_${chapter.index}_$safePageIdx"
-                            val isSelectingThisPage = selectionSliceKey == pagedPageKey
-                            if (isSelectingThisPage) {
-                                BasicTextField(
-                                    value = selectionTfv,
-                                    onValueChange = { nv ->
-                                        selectionTfv = nv.copy(text = selectionRawText)
-                                    },
-                                    readOnly = true,
-                                    textStyle = bodyStyle.copy(color = surfaceColors.ink),
-                                    cursorBrush = SolidColor(surfaceColors.ink),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            } else {
-                                activePage.slices.forEachIndexed { sliceIdx, slice ->
-                                    if (slice.imageSpecs.isNotEmpty()) {
-                                        EpubImageBlock(
-                                            specs = slice.imageSpecs,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .weight(1f, fill = false)
-                                                .padding(vertical = 4.dp)
-                                        )
-                                        return@forEachIndexed
-                                    }
-
-                                    val paraAnns = chapterAnnotations.filter {
-                                        it.paragraphIndex == slice.originalParagraphIndex &&
-                                            it.type != AnnotationType.BOOKMARK &&
-                                            it.type != AnnotationType.POST_IT
-                                    }
-
-                                    val formatted = remember(
-                                        slice.text,
-                                        state.settings.bionicReading,
-                                        state.activeHighlightQuery,
-                                        paraAnns,
-                                        surfaceColors.isDark
-                                    ) {
-                                        TextFormatter.formatParagraph(
-                                            text = slice.text,
-                                            bionicReading = state.settings.bionicReading,
-                                            highlightQuery = state.activeHighlightQuery,
-                                            annotations = paraAnns,
-                                            isDarkSurface = surfaceColors.isDark
-                                        )
-                                    }
-
-                                    var itemRootX by remember { mutableStateOf(0f) }
-                                    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
-                                    Text(
-                                        text = formatted,
-                                        color = surfaceColors.ink,
-                                        style = bodyStyle,
-                                        onTextLayout = { layoutResult = it },
+                            displaySlots.forEachIndexed { slotIdx, slotPage ->
+                                if (slotIdx > 0) {
+                                    Box(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .drawColoredUnderlines(
-                                                text = slice.text,
-                                                annotations = paraAnns,
-                                                layoutResult = layoutResult,
-                                                isDarkSurface = surfaceColors.isDark
-                                            )
-                                            .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
-                                            .pointerInput(slice, activePage, paraAnns, safePageIdx, measuredPages.size, screenWidthPx, isRtl) {
-                                                detectTapGestures(
-                                                    onTap = { localOffset ->
-                                                        if (selectionSliceKey != null) {
-                                                            clearInlineSelection()
-                                                            return@detectTapGestures
-                                                        }
-                                                        val charIdx = layoutResult?.getOffsetForPosition(localOffset) ?: -1
-                                                        val hit = if (charIdx >= 0) findClickedAnnotation(slice.text, charIdx, paraAnns) else null
-                                                        if (hit != null) {
-                                                            editingBlockAnnotation = hit
-                                                        } else {
-                                                            handleZoneTap(itemRootX + localOffset.x)
-                                                        }
-                                                    },
-                                                    onLongPress = { localOffset ->
-                                                        val charIdx = layoutResult?.getOffsetForPosition(localOffset) ?: 0
-                                                        val textSlicesWithIdx = activePage.slices
-                                                            .mapIndexedNotNull { sIdx, s ->
-                                                                if (s.imageSpecs.isEmpty()) sIdx to s else null
-                                                            }
-                                                        val targetPos = textSlicesWithIdx.indexOfFirst { it.first == sliceIdx }
-                                                            .coerceAtLeast(0)
-                                                        startMultiParagraphSelection(
-                                                            sliceKey = pagedPageKey,
-                                                            items = textSlicesWithIdx.map { it.second.originalParagraphIndex to it.second.text },
-                                                            targetItemIndex = targetPos,
-                                                            charOffsetInTarget = charIdx
-                                                        )
-                                                    }
+                                            .width(columnGapDp)
+                                            .fillMaxHeight(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(1.dp)
+                                                .fillMaxHeight()
+                                                .background(surfaceColors.chromeBorder.copy(alpha = 0.45f))
+                                        )
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight(),
+                                    verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
+                                ) {
+                                    if (slotPage == null) return@Column
+                                    if (slotPage.showChapterTitle) {
+                                        Text(
+                                            text = chapter.title,
+                                            color = surfaceColors.ink,
+                                            style = titleStyle,
+                                            modifier = Modifier.padding(bottom = 4.dp)
+                                        )
+                                    }
+                                    val pagedPageKey = "paged_page_${chapter.index}_${slotPage.pageIndex}"
+                                    val isSelectingThisPage = selectionSliceKey == pagedPageKey
+                                    if (isSelectingThisPage) {
+                                        BasicTextField(
+                                            value = selectionTfv,
+                                            onValueChange = { nv ->
+                                                selectionTfv = nv.copy(text = selectionRawText)
+                                            },
+                                            readOnly = true,
+                                            textStyle = bodyStyle.copy(color = surfaceColors.ink),
+                                            cursorBrush = SolidColor(surfaceColors.ink),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    } else {
+                                        slotPage.slices.forEachIndexed { sliceIdx, slice ->
+                                            if (slice.imageSpecs.isNotEmpty()) {
+                                                EpubImageBlock(
+                                                    specs = slice.imageSpecs,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .weight(1f, fill = false)
+                                                        .padding(vertical = 4.dp)
+                                                )
+                                                return@forEachIndexed
+                                            }
+
+                                            val paraAnns = chapterAnnotations.filter {
+                                                it.paragraphIndex == slice.originalParagraphIndex &&
+                                                    it.type != AnnotationType.BOOKMARK &&
+                                                    it.type != AnnotationType.POST_IT
+                                            }
+
+                                            val formatted = remember(
+                                                slice.text,
+                                                state.settings.bionicReading,
+                                                state.activeHighlightQuery,
+                                                paraAnns,
+                                                surfaceColors.isDark
+                                            ) {
+                                                TextFormatter.formatParagraph(
+                                                    text = slice.text,
+                                                    bionicReading = state.settings.bionicReading,
+                                                    highlightQuery = state.activeHighlightQuery,
+                                                    annotations = paraAnns,
+                                                    isDarkSurface = surfaceColors.isDark
                                                 )
                                             }
-                                    )
+
+                                            var itemRootX by remember { mutableStateOf(0f) }
+                                            var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+                                            Text(
+                                                text = formatted,
+                                                color = surfaceColors.ink,
+                                                style = bodyStyle,
+                                                onTextLayout = { layoutResult = it },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .drawColoredUnderlines(
+                                                        text = slice.text,
+                                                        annotations = paraAnns,
+                                                        layoutResult = layoutResult,
+                                                        isDarkSurface = surfaceColors.isDark
+                                                    )
+                                                    .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
+                                                    .pointerInput(slice, slotPage, paraAnns, spreadStart, effectiveColumns, measuredPages.size, screenWidthPx, isRtl) {
+                                                        detectTapGestures(
+                                                            onTap = { localOffset ->
+                                                                if (selectionSliceKey != null) {
+                                                                    clearInlineSelection()
+                                                                    return@detectTapGestures
+                                                                }
+                                                                val charIdx = layoutResult?.getOffsetForPosition(localOffset) ?: -1
+                                                                val hit = if (charIdx >= 0) findClickedAnnotation(slice.text, charIdx, paraAnns) else null
+                                                                if (hit != null) {
+                                                                    editingBlockAnnotation = hit
+                                                                } else {
+                                                                    handleZoneTap(itemRootX + localOffset.x)
+                                                                }
+                                                            },
+                                                            onLongPress = { localOffset ->
+                                                                val charIdx = layoutResult?.getOffsetForPosition(localOffset) ?: 0
+                                                                val textSlicesWithIdx = slotPage.slices
+                                                                    .mapIndexedNotNull { sIdx, s ->
+                                                                        if (s.imageSpecs.isEmpty()) sIdx to s else null
+                                                                    }
+                                                                val targetPos = textSlicesWithIdx.indexOfFirst { it.first == sliceIdx }
+                                                                    .coerceAtLeast(0)
+                                                                startMultiParagraphSelection(
+                                                                    sliceKey = pagedPageKey,
+                                                                    items = textSlicesWithIdx.map { it.second.originalParagraphIndex to it.second.text },
+                                                                    targetItemIndex = targetPos,
+                                                                    charOffsetInTarget = charIdx
+                                                                )
+                                                            }
+                                                        )
+                                                    }
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1023,7 +1076,11 @@ fun ReaderScreen(
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = if (state.settings.readingMode == ReadingMode.PAGED) {
-                            "${currentPageInChapter + 1}/$totalPagesInChapter · ${(state.overallProgress * 100).toInt()}%"
+                            val step = currentPageStep.coerceAtLeast(1)
+                            val startNum = ((currentPageInChapter / step) * step) + 1
+                            val endNum = (startNum + step - 1).coerceAtMost(totalPagesInChapter)
+                            val pageLabel = if (step > 1 && endNum > startNum) "$startNum-$endNum" else "$startNum"
+                            "$pageLabel/$totalPagesInChapter · ${(state.overallProgress * 100).toInt()}%"
                         } else {
                             "${(state.overallProgress * 100).toInt()}% · ${state.book?.estimatedMinutesLeft ?: 0}m left"
                         },

@@ -48,6 +48,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PAGE_TURN_DIRECTION = stringPreferencesKey("page_turn_direction")
         val PAGED_PARAGRAPHS_PER_PAGE = intPreferencesKey("paged_paragraphs_per_page")
         val SPLIT_LONG_PARAGRAPHS = booleanPreferencesKey("split_long_paragraphs_in_paged")
+        val EPUB_COLUMNS_PER_SCREEN = intPreferencesKey("epub_columns_per_screen")
         val PDF_TWO_PAGE_LANDSCAPE = booleanPreferencesKey("pdf_two_page_landscape")
         val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
         val BRIGHTNESS = floatPreferencesKey("brightness")
@@ -102,6 +103,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 ?: PageTurnDirection.LTR,
             pagedParagraphsPerPage = prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] ?: 3,
             splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
+            epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
             pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
             textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                 ?: TextAlignMode.LEFT,
@@ -147,6 +149,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                     ?: PageTurnDirection.LTR,
                 pagedParagraphsPerPage = prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] ?: 3,
                 splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
+                epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
                 pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
                 textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                     ?: TextAlignMode.LEFT,
@@ -187,6 +190,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PAGE_TURN_DIRECTION] = updated.pageTurnDirection.name
             prefs[Keys.PAGED_PARAGRAPHS_PER_PAGE] = updated.pagedParagraphsPerPage
             prefs[Keys.SPLIT_LONG_PARAGRAPHS] = updated.splitLongParagraphsInPaged
+            prefs[Keys.EPUB_COLUMNS_PER_SCREEN] = updated.epubColumnsPerScreen
             prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] = updated.pdfTwoPageInLandscape
             prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
             prefs[Keys.BRIGHTNESS] = updated.brightness

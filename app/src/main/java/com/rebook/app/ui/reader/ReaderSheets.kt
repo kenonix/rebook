@@ -409,8 +409,8 @@ fun TypographySettingsSheet(
                     SliderRow(
                         label = "좌우 여백",
                         valueText = "좌 ${settings.marginLeftDp.roundToInt()} / 우 ${settings.marginRightDp.roundToInt()} dp",
-                        value = settings.horizontalMarginDp,
-                        range = 4f..56f,
+                        value = settings.horizontalMarginDp.coerceIn(0f, 200f),
+                        range = 0f..200f,
                         onValueChange = { v ->
                             onUpdateSettings {
                                 it.copy(horizontalMarginDp = v, marginLeftDp = v, marginRightDp = v)
@@ -421,8 +421,8 @@ fun TypographySettingsSheet(
                     SliderRow(
                         label = "상하 여백",
                         valueText = "상 ${settings.marginTopDp.roundToInt()} / 하 ${settings.marginBottomDp.roundToInt()} dp",
-                        value = settings.verticalMarginDp,
-                        range = 12f..96f,
+                        value = settings.verticalMarginDp.coerceIn(0f, 200f),
+                        range = 0f..200f,
                         onValueChange = { v ->
                             onUpdateSettings {
                                 it.copy(verticalMarginDp = v, marginTopDp = v, marginBottomDp = v)
@@ -486,6 +486,28 @@ fun TypographySettingsSheet(
                         onCheckedChange = { v -> onUpdateSettings { it.copy(splitLongParagraphsInPaged = v) } }
                     )
                     RebookDivider()
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "한 화면 가로 페이지(단) 수",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.foreground
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                0 to "자동(가로 2쪽)",
+                                1 to "1쪽",
+                                2 to "2쪽",
+                                3 to "3쪽"
+                            ).forEach { (cols, label) ->
+                                RebookChip(
+                                    label = label,
+                                    selected = settings.epubColumnsPerScreen == cols,
+                                    onClick = { onUpdateSettings { it.copy(epubColumnsPerScreen = cols) } }
+                                )
+                            }
+                        }
+                    }
+                    RebookDivider()
                     ToggleRow(
                         label = "PDF 가로 2페이지 양면 보기",
                         checked = settings.pdfTwoPageInLandscape,
@@ -526,8 +548,8 @@ fun TypographySettingsSheet(
                     SliderRow(
                         label = "Side Margins",
                         valueText = "${settings.horizontalMarginDp.roundToInt()} dp",
-                        value = settings.horizontalMarginDp,
-                        range = 10f..44f,
+                        value = settings.horizontalMarginDp.coerceIn(0f, 200f),
+                        range = 0f..200f,
                         onValueChange = { v -> onUpdateSettings { it.copy(horizontalMarginDp = v) } }
                     )
                     SliderRow(
