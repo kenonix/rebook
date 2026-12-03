@@ -33,8 +33,16 @@ jobs:
         with:
           workspaces: rust/rebook-core
 
+      - name: Cache cargo-ndk binary
+        uses: actions/cache@v4
+        id: cache-cargo-ndk
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-v3.5.4-${{ runner.os }}
+
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        if: steps.cache-cargo-ndk.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version 3.5.4 --locked
 
       - name: Build Rust UniFFI native EPUB core & Kotlin bindings
         run: |
