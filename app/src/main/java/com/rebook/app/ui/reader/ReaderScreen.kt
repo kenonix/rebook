@@ -35,10 +35,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -108,11 +112,13 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontSynthesis
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
@@ -138,6 +144,8 @@ import com.rebook.app.domain.model.TextAlignMode
 import com.rebook.app.domain.model.VerticalAlignMode
 import com.rebook.app.reader.CustomFontManager
 import com.rebook.app.reader.PagePaginator
+import com.rebook.app.reader.VerticalTextPageCanvas
+import com.rebook.app.reader.VerticalTextPaginator
 import com.rebook.app.reader.TextFormatter
 import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookChip
@@ -471,14 +479,18 @@ fun ReaderScreen(
         }
     }
 
-    val customFontFamily = remember(state.settings.customFontPath) {
-        CustomFontManager.loadFontFamily(state.settings.customFontPath)
-    }
-    val fontFamily = customFontFamily ?: when (state.settings.fontFamily) {
-        ReaderFontFamily.SANS -> FontFamily.SansSerif
-        ReaderFontFamily.SERIF -> FontFamily.Serif
-        ReaderFontFamily.MONO -> FontFamily.Monospace
-        ReaderFontFamily.CURSIVE -> FontFamily.Cursive
+    val fontFamily = remember(
+        state.settings.fontFamily,
+        state.settings.customFontPath,
+        state.settings.textBold,
+        state.settings.textItalic
+    ) {
+        CustomFontManager.resolveComposeFontFamily(
+            builtIn = state.settings.fontFamily,
+            customFontPath = state.settings.customFontPath,
+            bold = state.settings.textBold,
+            italic = state.settings.textItalic
+        )
     }
     val textAlign = when (state.settings.textAlignMode) {
         TextAlignMode.LEFT -> TextAlign.Start
@@ -487,7 +499,7 @@ fun ReaderScreen(
     val isRtl = state.effectivePageTurnDirection == PageTurnDirection.RTL
     val effectiveLetterSpacingSp = (state.settings.letterSpacingSp + if (state.settings.tightSpacing) -0.45f else 0f).sp
     val effectiveLineHeightSp = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier * if (state.settings.tightSpacing) 0.90f else 1f).sp
-    val effectiveFontWeight = if (state.settings.textBold) FontWeight.Bold else FontWeight.Normal
+    val effectiveFontWeight = if (state.settings.textBold) FontWeight.ExtraBold else FontWeight.Normal
     val effectiveFontStyle = if (state.settings.textItalic) FontStyle.Italic else FontStyle.Normal
     val effectiveTextDecoration = if (state.settings.textUnderline) TextDecoration.Underline else TextDecoration.None
     val effectiveShadow = if (state.settings.textShadow) {
@@ -506,12 +518,21 @@ fun ReaderScreen(
     } else {
         LineBreak.Paragraph
     }
-    val effectiveVerticalAlign = when (state.settings.verticalAlignMode) {
-        VerticalAlignMode.TOP -> Alignment.Top
-        VerticalAlignMode.CENTER -> Alignment.CenterVertically
-        VerticalAlignMode.BOTTOM -> Alignment.Bottom
-    }
     val letterSpacingSp = effectiveLetterSpacingSp
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPadding = WindowInsets.displayCutout.asPaddingValues()
+    val navPadding = WindowInsets.navigationBars.asPaddingValues()
+    val rawLeftInset = maxOf(
+        cutoutPadding.calculateLeftPadding(layoutDir),
+        navPadding.calculateLeftPadding(layoutDir)
+    )
+    val rawRightInset = maxOf(
+        cutoutPadding.calculateRightPadding(layoutDir),
+        navPadding.calculateRightPadding(layoutDir)
+    )
+    val symmetricHorizontalMargins = kotlin.math.abs(state.settings.marginLeftDp - state.settings.marginRightDp) < 0.5f
+    val safeLeftInset = if (symmetricHorizontalMargins) maxOf(rawLeftInset, rawRightInset) else rawLeftInset
+    val safeRightInset = if (symmetricHorizontalMargins) maxOf(rawLeftInset, rawRightInset) else rawRightInset
 
     Box(
         modifier = Modifier
@@ -584,7 +605,143 @@ fun ReaderScreen(
                 chapterAnnotations.filter { it.type == AnnotationType.POST_IT }
             }
 
-            if (state.settings.readingMode == ReadingMode.SCROLL) {
+            if (state.settings.verticalTextMode) {
+                // Traditional East Asian Vertical Writing (세로쓰기 / Tategaki: top-to-bottom, right-to-left)
+                val density = LocalDensity.current
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val rawLeftDp = state.settings.marginLeftDp.dp + safeLeftInset
+                    val rawRightDp = state.settings.marginRightDp.dp + safeRightInset
+                    val maxTotalHPad = (maxWidth - 80.dp).coerceAtLeast(0.dp)
+                    val totalHPad = rawLeftDp + rawRightDp
+                    val hScale = if (totalHPad > maxTotalHPad && totalHPad.value > 0f) {
+                        maxTotalHPad.value / totalHPad.value
+                    } else 1f
+                    val effLeftDp = rawLeftDp * hScale
+                    val effRightDp = rawRightDp * hScale
+                    val effTopDp = (state.settings.marginTopDp + 16f).dp
+                    val effBottomDp = (state.settings.marginBottomDp + 24f).dp
+
+                    val screenWidthPx = with(density) { maxWidth.toPx() }
+                    val availW = with(density) { (maxWidth - effLeftDp - effRightDp).toPx() }.coerceAtLeast(80f)
+                    val availH = with(density) { (maxHeight - effTopDp - effBottomDp).toPx() }.coerceAtLeast(120f)
+                    val fontSizePx = with(density) { state.settings.fontSizeSp.sp.toPx() }
+                    val letterSpacingPx = with(density) { state.settings.letterSpacingSp.sp.toPx() }
+                    val paraGapPx = with(density) { state.settings.paragraphSpacingDp.dp.toPx() }
+
+                    val verticalPages = remember(
+                        chapter.index,
+                        paragraphs,
+                        availW,
+                        availH,
+                        fontSizePx,
+                        letterSpacingPx,
+                        state.settings.lineHeightMultiplier,
+                        paraGapPx,
+                        state.settings.tightSpacing
+                    ) {
+                        VerticalTextPaginator.paginate(
+                            chapterTitle = chapter.title,
+                            paragraphs = paragraphs,
+                            viewportWidthPx = availW,
+                            viewportHeightPx = availH,
+                            fontSizePx = fontSizePx,
+                            letterSpacingPx = letterSpacingPx,
+                            lineHeightMultiplier = state.settings.lineHeightMultiplier,
+                            paragraphSpacingPx = paraGapPx,
+                            tightSpacing = state.settings.tightSpacing
+                        )
+                    }
+
+                    LaunchedEffect(verticalPages.size, chapter.index, pendingTempBookmarkPage) {
+                        currentPageStep = 1
+                        totalPagesInChapter = verticalPages.size.coerceAtLeast(1)
+                        val pending = pendingTempBookmarkPage
+                        if (pending != null) {
+                            currentPageInChapter = pending.coerceIn(0, (verticalPages.size - 1).coerceAtLeast(0))
+                            pendingTempBookmarkPage = null
+                        } else if (landOnLastPageNextChapter) {
+                            currentPageInChapter = (verticalPages.size - 1).coerceAtLeast(0)
+                            landOnLastPageNextChapter = false
+                        } else if (currentPageInChapter >= verticalPages.size) {
+                            currentPageInChapter = (verticalPages.size - 1).coerceAtLeast(0)
+                        }
+                    }
+
+                    val safeVIdx = currentPageInChapter.coerceIn(0, (verticalPages.size - 1).coerceAtLeast(0))
+                    val activeVPage = verticalPages[safeVIdx]
+
+                    LaunchedEffect(safeVIdx, chapter.index) {
+                        activeVPage.columns.firstOrNull()?.let { col ->
+                            viewModel.onParagraphVisible(col.originalParagraphIndex)
+                        }
+                    }
+
+                    var lastVTapAt by remember { mutableLongStateOf(0L) }
+                    fun goNextVerticalPage() {
+                        if (safeVIdx + 1 < verticalPages.size) {
+                            currentPageInChapter = safeVIdx + 1
+                        } else {
+                            landOnLastPageNextChapter = false
+                            viewModel.nextChapter()
+                        }
+                    }
+                    fun goPrevVerticalPage() {
+                        if (safeVIdx > 0) {
+                            currentPageInChapter = safeVIdx - 1
+                        } else if (state.currentChapterIndex > 0) {
+                            landOnLastPageNextChapter = true
+                            viewModel.previousChapter()
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(safeVIdx, verticalPages.size, screenWidthPx) {
+                                detectTapGestures(
+                                    onTap = { offset ->
+                                        val now = SystemClock.elapsedRealtime()
+                                        if (now - lastVTapAt < 180L) return@detectTapGestures
+                                        lastVTapAt = now
+                                        val ratio = if (screenWidthPx > 0f) offset.x / screenWidthPx else 0.5f
+                                        // Traditional vertical book flows right-to-left: left tap = next, right tap = prev
+                                        when {
+                                            ratio < 0.28f -> goNextVerticalPage()
+                                            ratio > 0.72f -> goPrevVerticalPage()
+                                            else -> showHud = !showHud
+                                        }
+                                    }
+                                )
+                            }
+                            .padding(
+                                start = effLeftDp,
+                                end = effRightDp,
+                                top = effTopDp,
+                                bottom = effBottomDp
+                            )
+                    ) {
+                        VerticalTextPageCanvas(
+                            page = activeVPage,
+                            settings = state.settings,
+                            inkColor = surfaceColors.ink,
+                            isDarkSurface = surfaceColors.isDark,
+                            fontSizePx = fontSizePx,
+                            letterSpacingPx = letterSpacingPx,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            } else if (state.settings.readingMode == ReadingMode.SCROLL) {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val rawLeftDp = state.settings.marginLeftDp.dp + safeLeftInset
+                    val rawRightDp = state.settings.marginRightDp.dp + safeRightInset
+                    val maxTotalHPad = (maxWidth - 80.dp).coerceAtLeast(0.dp)
+                    val totalHPad = rawLeftDp + rawRightDp
+                    val hScale = if (totalHPad > maxTotalHPad && totalHPad.value > 0f) {
+                        maxTotalHPad.value / totalHPad.value
+                    } else 1f
+                    val effScrollLeftDp = rawLeftDp * hScale
+                    val effScrollRightDp = rawRightDp * hScale
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -594,8 +751,8 @@ fun ReaderScreen(
                             indication = null
                         ) { showHud = !showHud },
                     contentPadding = PaddingValues(
-                        start = state.settings.marginLeftDp.dp,
-                        end = state.settings.marginRightDp.dp,
+                        start = effScrollLeftDp,
+                        end = effScrollRightDp,
                         top = (state.settings.marginTopDp + 24f).dp,
                         bottom = (state.settings.marginBottomDp + 36f).dp
                     ),
@@ -700,6 +857,7 @@ fun ReaderScreen(
                                         fontSize = state.settings.fontSizeSp.sp,
                                         fontWeight = effectiveFontWeight,
                                         fontStyle = effectiveFontStyle,
+                                        fontSynthesis = FontSynthesis.All,
                                         textDecoration = effectiveTextDecoration,
                                         shadow = effectiveShadow,
                                         letterSpacing = letterSpacingSp,
@@ -772,6 +930,7 @@ fun ReaderScreen(
                         Spacer(modifier = Modifier.height(24.dp))
                     }
                 }
+                }
             } else {
                 // Paged Mode: TRUE pixel-accurate screen-height pagination (fills each full screen naturally)
                 val textMeasurer = rememberTextMeasurer()
@@ -779,8 +938,15 @@ fun ReaderScreen(
 
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val screenWidthPx = with(density) { maxWidth.toPx() }
-                    val leftPadDp = state.settings.marginLeftDp.dp
-                    val rightPadDp = state.settings.marginRightDp.dp
+                    val rawLeftPadDp = state.settings.marginLeftDp.dp + safeLeftInset
+                    val rawRightPadDp = state.settings.marginRightDp.dp + safeRightInset
+                    val maxTotalHPad = (maxWidth - 80.dp).coerceAtLeast(0.dp)
+                    val totalHPad = rawLeftPadDp + rawRightPadDp
+                    val hScale = if (totalHPad > maxTotalHPad && totalHPad.value > 0f) {
+                        maxTotalHPad.value / totalHPad.value
+                    } else 1f
+                    val leftPadDp = rawLeftPadDp * hScale
+                    val rightPadDp = rawRightPadDp * hScale
                     val topPadDp = (state.settings.marginTopDp + 16f).dp
                     val bottomPadDp = (state.settings.marginBottomDp + 24f).dp
 
@@ -824,6 +990,7 @@ fun ReaderScreen(
                             fontSize = state.settings.fontSizeSp.sp,
                             fontWeight = effectiveFontWeight,
                             fontStyle = effectiveFontStyle,
+                            fontSynthesis = FontSynthesis.All,
                             textDecoration = effectiveTextDecoration,
                             shadow = effectiveShadow,
                             letterSpacing = letterSpacingSp,
@@ -849,7 +1016,8 @@ fun ReaderScreen(
                         bodyStyle,
                         titleStyle,
                         paraGapPx,
-                        state.settings.splitLongParagraphsInPaged
+                        state.settings.splitLongParagraphsInPaged,
+                        state.settings.breakByCharacter
                     ) {
                         PagePaginator.paginate(
                             chapterTitle = chapter.title,
@@ -862,7 +1030,8 @@ fun ReaderScreen(
                             paragraphSpacingPx = paraGapPx,
                             titleBottomSpacingPx = titleGapPx,
                             splitParagraphAcrossPages = state.settings.splitLongParagraphsInPaged,
-                            density = density.density
+                            density = density.density,
+                            breakByCharacter = state.settings.breakByCharacter
                         )
                     }
 
@@ -957,8 +1126,8 @@ fun ReaderScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(
-                                    start = if (centerEachColumn) 0.dp else leftPadDp,
-                                    end = if (centerEachColumn) 0.dp else rightPadDp,
+                                    start = leftPadDp,
+                                    end = rightPadDp,
                                     top = topPadDp,
                                     bottom = bottomPadDp
                                 )
@@ -967,7 +1136,7 @@ fun ReaderScreen(
                                 if (slotIdx > 0) {
                                     Box(
                                         modifier = Modifier
-                                            .width(if (centerEachColumn) 1.dp else columnGapDp)
+                                            .width(columnGapDp)
                                             .fillMaxHeight(),
                                         contentAlignment = Alignment.Center
                                     ) {
@@ -988,10 +1157,7 @@ fun ReaderScreen(
                                 Column(
                                     modifier = (if (centerEachColumn) Modifier.width(columnWidthDp) else Modifier.fillMaxWidth())
                                         .fillMaxHeight(),
-                                    verticalArrangement = Arrangement.spacedBy(
-                                        state.settings.paragraphSpacingDp.dp,
-                                        effectiveVerticalAlign
-                                    )
+                                    verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
                                 ) {
                                     if (slotPage == null) return@Column
                                     if (slotPage.showChapterTitle) {
@@ -1169,7 +1335,7 @@ fun ReaderScreen(
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
-                        text = if (state.settings.readingMode == ReadingMode.PAGED) {
+                        text = if (state.settings.verticalTextMode || state.settings.readingMode == ReadingMode.PAGED) {
                             val step = currentPageStep.coerceAtLeast(1)
                             val startNum = ((currentPageInChapter / step) * step) + 1
                             val endNum = (startNum + step - 1).coerceAtMost(totalPagesInChapter)

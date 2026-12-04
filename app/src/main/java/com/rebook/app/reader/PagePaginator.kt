@@ -38,7 +38,8 @@ object PagePaginator {
         paragraphSpacingPx: Int,
         titleBottomSpacingPx: Int,
         splitParagraphAcrossPages: Boolean,
-        density: Float = 2.5f
+        density: Float = 2.5f,
+        breakByCharacter: Boolean = false
     ): List<MeasuredPage> {
         if (viewportWidthPx <= 40 || viewportHeightPx <= 40) {
             return listOf(
@@ -102,8 +103,9 @@ object PagePaginator {
             var guard = 0
             while (pending.isNotEmpty() && guard < 200) {
                 guard++
+                val measureText = if (breakByCharacter) TextFormatter.insertCharBreakOpportunities(pending) else pending
                 val layout = textMeasurer.measure(
-                    text = pending,
+                    text = measureText,
                     style = bodyStyle,
                     constraints = constraints
                 )
@@ -144,8 +146,13 @@ object PagePaginator {
                     }
                 }
 
-                val cutOffset = layout.getLineEnd(lastFittingLine, visibleEnd = true)
-                    .coerceIn(1, pending.length)
+                val rawCutOffset = layout.getLineEnd(lastFittingLine, visibleEnd = true)
+                    .coerceIn(1, measureText.length)
+                val cutOffset = if (breakByCharacter) {
+                    measureText.substring(0, rawCutOffset).count { it != '\u200B' }.coerceIn(1, pending.length)
+                } else {
+                    rawCutOffset.coerceIn(1, pending.length)
+                }
                 val head = pending.substring(0, cutOffset).trimEnd()
                 val tail = pending.substring(cutOffset).trimStart()
 

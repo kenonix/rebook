@@ -3,8 +3,10 @@ package com.rebook.app.reader
 import android.content.Context
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import androidx.compose.ui.text.font.FontFamily
+import com.rebook.app.domain.model.ReaderFontFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -31,6 +33,7 @@ object CustomFontManager {
     )
 
     private val familyCache = ConcurrentHashMap<String, FontFamily>()
+    private val typefaceCache = ConcurrentHashMap<String, Typeface>()
 
     private fun fontsDir(context: Context): File =
         File(context.filesDir, "custom_fonts").apply { if (!exists()) mkdirs() }
@@ -51,15 +54,85 @@ object CustomFontManager {
             }
     }
 
-    fun loadFontFamily(filePath: String?): FontFamily? {
+    fun loadFontFamily(filePath: String?, bold: Boolean = false, italic: Boolean = false): FontFamily? {
         if (filePath.isNullOrBlank()) return null
-        familyCache[filePath]?.let { return it }
+        val key = "$filePath|$bold|$italic"
+        familyCache[key]?.let { return it }
         val file = File(filePath)
         if (!file.exists()) return null
         return runCatching {
-            val typeface = Typeface.createFromFile(file)
-            FontFamily(typeface).also { familyCache[filePath] = it }
+            val base = typefaceCache.getOrPut(filePath) { Typeface.createFromFile(file) }
+            val styled = applyStyleToTypeface(base, bold, italic)
+            FontFamily(styled).also { familyCache[key] = it }
         }.getOrNull()
+    }
+
+    /**
+     * Resolves an Android [Typeface] for both built-in and custom fonts with guaranteed
+     * Bold/Italic synthesis (even for single-weight Korean/CJK TTF/OTF fonts).
+     */
+    fun resolveAndroidTypeface(
+        builtIn: ReaderFontFamily,
+        customFontPath: String?,
+        bold: Boolean,
+        italic: Boolean
+    ): Typeface {
+        val key = "${customFontPath ?: "builtin_${builtIn.name}"}|$bold|$italic"
+        typefaceCache[key]?.let { return it }
+        val base = if (!customFontPath.isNullOrBlank()) {
+            val file = File(customFontPath)
+            if (file.exists()) {
+                runCatching { typefaceCache.getOrPut(customFontPath) { Typeface.createFromFile(file) } }.getOrNull()
+            } else null
+        } else null
+        val resolvedBase = base ?: when (builtIn) {
+            ReaderFontFamily.SANS -> Typeface.SANS_SERIF
+            ReaderFontFamily.SERIF -> Typeface.SERIF
+            ReaderFontFamily.MONO -> Typeface.MONOSPACE
+            ReaderFontFamily.CURSIVE -> Typeface.create("cursive", Typeface.NORMAL)
+        }
+        return applyStyleToTypeface(resolvedBase, bold, italic).also { typefaceCache[key] = it }
+    }
+
+    /**
+     * Resolves a Compose [FontFamily] that properly honors [bold] and [italic] for both
+     * custom TTF/OTF files and built-in Android Korean/Latin font families.
+     */
+    fun resolveComposeFontFamily(
+        builtIn: ReaderFontFamily,
+        customFontPath: String?,
+        bold: Boolean,
+        italic: Boolean
+    ): FontFamily {
+        loadFontFamily(customFontPath, bold, italic)?.let { return it }
+        if (!bold && !italic) {
+            return when (builtIn) {
+                ReaderFontFamily.SANS -> FontFamily.SansSerif
+                ReaderFontFamily.SERIF -> FontFamily.Serif
+                ReaderFontFamily.MONO -> FontFamily.Monospace
+                ReaderFontFamily.CURSIVE -> FontFamily.Cursive
+            }
+        }
+        val key = "builtin_${builtIn.name}|$bold|$italic"
+        return familyCache.getOrPut(key) {
+            FontFamily(resolveAndroidTypeface(builtIn, null, bold, italic))
+        }
+    }
+
+    private fun applyStyleToTypeface(base: Typeface, bold: Boolean, italic: Boolean): Typeface {
+        if (!bold && !italic) return base
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Weight 800 ensures Minikin triggers faux-bold even on Medium-weight single-file CJK fonts
+            Typeface.create(base, if (bold) 800 else 400, italic)
+        } else {
+            val style = when {
+                bold && italic -> Typeface.BOLD_ITALIC
+                bold -> Typeface.BOLD
+                italic -> Typeface.ITALIC
+                else -> Typeface.NORMAL
+            }
+            Typeface.create(base, style)
+        }
     }
 
     suspend fun importFontFolder(context: Context, treeUri: Uri): Result<Int> = withContext(Dispatchers.IO) {

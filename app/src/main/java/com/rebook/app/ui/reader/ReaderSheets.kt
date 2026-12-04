@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -39,14 +40,18 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import android.widget.Toast
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
@@ -110,16 +115,22 @@ fun TypographySettingsSheet(
 ) {
     val colors = RebookTokens.colors
     val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val sheetScope = rememberCoroutineScope()
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded || sheetState.targetValue == SheetValue.Expanded
     var showReaderThemeCreator by remember { mutableStateOf(false) }
     var showReaderThemeImport by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        scrimColor = Color.Transparent,
         containerColor = colors.surface,
         contentColor = colors.foreground
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .fillMaxHeight()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 28.dp),
@@ -131,7 +142,21 @@ fun TypographySettingsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(tr("화면 및 글꼴 설정", "Appearance & Typography"), style = MaterialTheme.typography.titleLarge)
-                RebookBadge(text = "${settings.fontSizeSp.roundToInt()}sp · ${settings.readerTheme.localizedLabel()}")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RebookChip(
+                        label = if (isExpanded) tr("미리보기", "Preview") else tr("전체 보기", "Expand"),
+                        selected = isExpanded,
+                        onClick = {
+                            sheetScope.launch {
+                                if (isExpanded) sheetState.partialExpand() else sheetState.expand()
+                            }
+                        }
+                    )
+                    RebookBadge(text = "${settings.fontSizeSp.roundToInt()}sp")
+                }
             }
 
             // App Language Switcher
@@ -686,22 +711,11 @@ fun TypographySettingsSheet(
                         onCheckedChange = { v -> onUpdateSettings { it.copy(tightSpacing = v) } }
                     )
                     RebookDivider()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(tr("텍스트 세로 정렬", "Vertical Alignment"), style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            VerticalAlignMode.entries.forEach { vAlign ->
-                                RebookChip(
-                                    label = tr(vAlign.labelKo, vAlign.labelEn),
-                                    selected = settings.verticalAlignMode == vAlign,
-                                    onClick = { onUpdateSettings { it.copy(verticalAlignMode = vAlign) } }
-                                )
-                            }
-                        }
-                    }
+                    ToggleRow(
+                        label = tr("텍스트 세로 쓰기 (전통 세로 읽기)", "Vertical Writing (Traditional)"),
+                        checked = settings.verticalTextMode,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(verticalTextMode = v) } }
+                    )
                 }
             }
 

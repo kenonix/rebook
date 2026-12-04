@@ -75,6 +75,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val BREAK_BY_CHARACTER = booleanPreferencesKey("break_by_character")
         val TIGHT_SPACING = booleanPreferencesKey("tight_spacing")
         val VERTICAL_ALIGN_MODE = stringPreferencesKey("vertical_align_mode")
+        val VERTICAL_TEXT_MODE = booleanPreferencesKey("vertical_text_mode")
         val BRIGHTNESS = floatPreferencesKey("brightness")
         val WARMTH_ALPHA = floatPreferencesKey("warmth_alpha")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
@@ -196,6 +197,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             tightSpacing = prefs[Keys.TIGHT_SPACING] ?: false,
             verticalAlignMode = prefs[Keys.VERTICAL_ALIGN_MODE]?.let { runCatching { VerticalAlignMode.valueOf(it) }.getOrNull() }
                 ?: VerticalAlignMode.TOP,
+            verticalTextMode = prefs[Keys.VERTICAL_TEXT_MODE] ?: false,
             brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
             warmthAlpha = prefs[Keys.WARMTH_ALPHA] ?: 0f,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
@@ -266,6 +268,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 tightSpacing = prefs[Keys.TIGHT_SPACING] ?: false,
                 verticalAlignMode = prefs[Keys.VERTICAL_ALIGN_MODE]?.let { runCatching { VerticalAlignMode.valueOf(it) }.getOrNull() }
                     ?: VerticalAlignMode.TOP,
+                verticalTextMode = prefs[Keys.VERTICAL_TEXT_MODE] ?: false,
                 brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
                 warmthAlpha = prefs[Keys.WARMTH_ALPHA] ?: 0f,
                 keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
@@ -329,6 +332,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.BREAK_BY_CHARACTER] = updated.breakByCharacter
             prefs[Keys.TIGHT_SPACING] = updated.tightSpacing
             prefs[Keys.VERTICAL_ALIGN_MODE] = updated.verticalAlignMode.name
+            prefs[Keys.VERTICAL_TEXT_MODE] = updated.verticalTextMode
             prefs[Keys.BRIGHTNESS] = updated.brightness
             prefs[Keys.WARMTH_ALPHA] = updated.warmthAlpha
             prefs[Keys.KEEP_SCREEN_ON] = updated.keepScreenOn

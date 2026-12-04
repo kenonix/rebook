@@ -86,6 +86,7 @@ data class ReaderSettings(
     val breakByCharacter: Boolean = false,
     val tightSpacing: Boolean = false,
     val verticalAlignMode: VerticalAlignMode = VerticalAlignMode.TOP,
+    val verticalTextMode: Boolean = false,
     val brightness: Float = -1f, // -1f = system default
     val warmthAlpha: Float = 0f, // 0f..0.35f warm amber filter
     val keepScreenOn: Boolean = true,
