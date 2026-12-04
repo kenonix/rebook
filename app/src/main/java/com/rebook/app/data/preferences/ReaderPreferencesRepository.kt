@@ -53,6 +53,10 @@ class ReaderPreferencesRepository(private val context: Context) {
         val EPUB_COLUMNS_PER_SCREEN = intPreferencesKey("epub_columns_per_screen")
         val EPUB_CENTER_EACH_COLUMN = booleanPreferencesKey("epub_center_each_column")
         val PDF_TWO_PAGE_LANDSCAPE = booleanPreferencesKey("pdf_two_page_landscape")
+        val PDF_INVERT_NIGHT = booleanPreferencesKey("pdf_invert_night")
+        val PDF_ZOOM_LOCKED = booleanPreferencesKey("pdf_zoom_locked")
+        val PDF_LOCKED_ZOOM_SCALE = floatPreferencesKey("pdf_locked_zoom_scale")
+        val PDF_AUTO_CROP_MARGINS = booleanPreferencesKey("pdf_auto_crop_margins")
         val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
         val BRIGHTNESS = floatPreferencesKey("brightness")
         val WARMTH_ALPHA = floatPreferencesKey("warmth_alpha")
@@ -111,6 +115,10 @@ class ReaderPreferencesRepository(private val context: Context) {
             epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
             epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
             pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
+            pdfInvertNight = prefs[Keys.PDF_INVERT_NIGHT] ?: false,
+            pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
+            pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
+            pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
             textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                 ?: TextAlignMode.LEFT,
             brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
@@ -160,6 +168,10 @@ class ReaderPreferencesRepository(private val context: Context) {
                 epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
                 epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
                 pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
+                pdfInvertNight = prefs[Keys.PDF_INVERT_NIGHT] ?: false,
+                pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
+                pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
+                pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
                 textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                     ?: TextAlignMode.LEFT,
                 brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
@@ -203,6 +215,10 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.EPUB_COLUMNS_PER_SCREEN] = updated.epubColumnsPerScreen
             prefs[Keys.EPUB_CENTER_EACH_COLUMN] = updated.epubCenterEachColumn
             prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] = updated.pdfTwoPageInLandscape
+            prefs[Keys.PDF_INVERT_NIGHT] = updated.pdfInvertNight
+            prefs[Keys.PDF_ZOOM_LOCKED] = updated.pdfZoomLocked
+            prefs[Keys.PDF_LOCKED_ZOOM_SCALE] = updated.pdfLockedZoomScale
+            prefs[Keys.PDF_AUTO_CROP_MARGINS] = updated.pdfAutoCropMargins
             prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
             prefs[Keys.BRIGHTNESS] = updated.brightness
             prefs[Keys.WARMTH_ALPHA] = updated.warmthAlpha

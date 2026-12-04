@@ -17,13 +17,18 @@ fun RebookTheme(
     appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     content: @Composable () -> Unit
 ) {
-    val isDark = when (appThemeMode) {
-        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
-        AppThemeMode.LIGHT -> false
-        AppThemeMode.DARK -> true
+    val systemDark = isSystemInDarkTheme()
+    val palette = when (appThemeMode) {
+        AppThemeMode.SYSTEM -> if (systemDark) DarkRebookPalette else LightRebookPalette
+        AppThemeMode.LIGHT -> LightRebookPalette
+        AppThemeMode.DARK -> DarkRebookPalette
+        AppThemeMode.SEPIA -> SepiaRebookPalette
+        AppThemeMode.NORD -> NordRebookPalette
+        AppThemeMode.FOREST -> ForestRebookPalette
+        AppThemeMode.ROSE -> RoseRebookPalette
+        AppThemeMode.AMOLED -> AmoledRebookPalette
     }
-
-    val palette = if (isDark) DarkRebookPalette else LightRebookPalette
+    val isDark = palette.isDark
 
     val colorScheme = if (isDark) {
         darkColorScheme(

@@ -7,7 +7,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -529,6 +532,7 @@ fun ColorPalettePickerDialog(
     previewTextHex: Long,
     isEditingBackground: Boolean,
     onSelectColor: (Long) -> Unit,
+    onSelectCompanionColor: ((Long) -> Unit)? = null,
     onReset: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -542,6 +546,7 @@ fun ColorPalettePickerDialog(
     var hue by remember { mutableFloatStateOf(initHsv[0]) }
     var sat by remember { mutableFloatStateOf(initHsv[1]) }
     var value by remember { mutableFloatStateOf(initHsv[2]) }
+    var selectedCompanionHex by remember { mutableStateOf<Long?>(null) }
 
     val pickedArgb = AndroidColor.HSVToColor(floatArrayOf(hue, sat, value))
     val pickedHex = (pickedArgb.toLong() and 0xFFFFFFFFL)
@@ -549,6 +554,10 @@ fun ColorPalettePickerDialog(
 
     var hexInput by remember(pickedHex) {
         mutableStateOf(String.format("#%06X", pickedArgb and 0xFFFFFF))
+    }
+
+    val recommendations = remember(pickedHex, isEditingBackground) {
+        recommendHarmoniousCompanionColors(pickedHex, isEditingBackground)
     }
 
     val quickSwatches = if (isEditingBackground) {
@@ -571,6 +580,7 @@ fun ColorPalettePickerDialog(
                 .clip(shape)
                 .background(colors.surfaceElevated)
                 .border(1.dp, colors.borderStrong, shape)
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -588,21 +598,37 @@ fun ColorPalettePickerDialog(
                 }
             }
 
-            // Live reading sample preview
-            val previewBg = if (isEditingBackground) pickedColor else Color(previewBackgroundHex)
-            val previewInk = if (isEditingBackground) Color(previewTextHex) else pickedColor
-            Box(
+            // Live reading sample preview with WCAG contrast ratio
+            val effectiveBgHex = if (isEditingBackground) pickedHex else (selectedCompanionHex ?: previewBackgroundHex)
+            val effectiveInkHex = if (isEditingBackground) (selectedCompanionHex ?: previewTextHex) else pickedHex
+            val previewBg = Color(effectiveBgHex)
+            val previewInk = Color(effectiveInkHex)
+            val contrast = remember(effectiveBgHex, effectiveInkHex) {
+                wcagContrastRatio(effectiveBgHex, effectiveInkHex)
+            }
+            val contrastBadge = when {
+                contrast >= 7.0 -> String.format("%.1f:1 · 매우 선명", contrast)
+                contrast >= 4.5 -> String.format("%.1f:1 · 양호", contrast)
+                else -> String.format("%.1f:1 · 대비 낮음", contrast)
+            }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(previewBg)
                     .border(1.dp, colors.borderStrong, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = "다람쥐 헌 쳇바퀴에 타고파 · Preview Aa",
                     color = previewInk,
                     style = MaterialTheme.typography.bodyLarge
+                )
+                Text(
+                    text = "가독성 대비 $contrastBadge",
+                    color = previewInk.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelSmall
                 )
             }
 
@@ -721,6 +747,56 @@ fun ColorPalettePickerDialog(
                 }
             }
 
+            // Harmonious Companion Color Recommendations (WCAG high-readability theme pairs)
+            if (onSelectCompanionColor != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (isEditingBackground) "어울리는 추천 글씨색 (탭하여 함께 적용)" else "어울리는 추천 배경색 (탭하여 함께 적용)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.foregroundMuted
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        recommendations.forEach { (label, recHex) ->
+                            val isRecSelected = selectedCompanionHex == recHex
+                            val chipBg = if (isEditingBackground) pickedColor else Color(recHex)
+                            val chipInk = if (isEditingBackground) Color(recHex) else pickedColor
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(chipBg)
+                                    .border(
+                                        width = if (isRecSelected) 2.dp else 1.dp,
+                                        color = if (isRecSelected) colors.accentPrimary else colors.borderStrong,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable {
+                                        selectedCompanionHex = if (isRecSelected) null else recHex
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = "Aa",
+                                    color = chipInk,
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                Text(
+                                    text = label,
+                                    color = chipInk.copy(alpha = 0.85f),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Hex input + Apply
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -754,6 +830,7 @@ fun ColorPalettePickerDialog(
                         .background(colors.accentPrimary)
                         .clickable {
                             onSelectColor(pickedHex)
+                            selectedCompanionHex?.let { comp -> onSelectCompanionColor?.invoke(comp) }
                             onDismiss()
                         }
                         .padding(horizontal = 16.dp, vertical = 10.dp)
@@ -763,4 +840,78 @@ fun ColorPalettePickerDialog(
             }
         }
     }
+}
+
+private fun relativeLuminance(hex: Long): Double {
+    val argb = hex.toInt()
+    fun linear(channel: Int): Double {
+        val c = channel / 255.0
+        return if (c <= 0.03928) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+    }
+    val r = linear((argb shr 16) and 0xFF)
+    val g = linear((argb shr 8) and 0xFF)
+    val b = linear(argb and 0xFF)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+private fun wcagContrastRatio(hexA: Long, hexB: Long): Double {
+    val l1 = relativeLuminance(hexA)
+    val l2 = relativeLuminance(hexB)
+    val hi = maxOf(l1, l2)
+    val lo = minOf(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+}
+
+private fun recommendHarmoniousCompanionColors(
+    baseHex: Long,
+    isBaseBackground: Boolean
+): List<Pair<String, Long>> {
+    val hsv = FloatArray(3)
+    AndroidColor.colorToHSV(baseHex.toInt(), hsv)
+    val baseHue = hsv[0]
+    val baseLum = relativeLuminance(baseHex)
+
+    fun hsvHex(h: Float, s: Float, v: Float): Long {
+        return AndroidColor.HSVToColor(floatArrayOf((h % 360f + 360f) % 360f, s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)))
+            .toLong() and 0xFFFFFFFFL
+    }
+
+    val candidates = if (isBaseBackground) {
+        if (baseLum > 0.35) {
+            listOf(
+                "동일계열 잉크" to hsvHex(baseHue, 0.26f, 0.14f),
+                "딥 차콜" to 0xFF18181BL,
+                "웜 세피아" to 0xFF33261AL,
+                "딥 네이비" to 0xFF172554L,
+                "포레스트" to 0xFF143326L
+            )
+        } else {
+            listOf(
+                "동일계열 라이트" to hsvHex(baseHue, 0.12f, 0.93f),
+                "클린 화이트" to 0xFFF4F4F5L,
+                "웜 크림" to 0xFFEDE3D2L,
+                "아이스 블루" to 0xFFDCE6F2L,
+                "세이지 미스트" to 0xFFD6EADFL
+            )
+        }
+    } else {
+        if (baseLum < 0.35) {
+            listOf(
+                "동일계열 페이퍼" to hsvHex(baseHue, 0.05f, 0.98f),
+                "퓨어 페이퍼" to 0xFFFCFCFBL,
+                "클래식 세피아" to 0xFFF6EFE2L,
+                "소프트 세이지" to 0xFFEDF6F0L,
+                "쿨 미스트" to 0xFFF0F4FAL
+            )
+        } else {
+            listOf(
+                "동일계열 딥다크" to hsvHex(baseHue, 0.22f, 0.12f),
+                "슬레이트" to 0xFF181A1FL,
+                "노드 미드나잇" to 0xFF242933L,
+                "에스프레소" to 0xFF1E1916L,
+                "AMOLED" to 0xFF09090BL
+            )
+        }
+    }
+    return candidates.sortedByDescending { wcagContrastRatio(baseHex, it.second) }
 }

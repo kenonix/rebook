@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 
 /**
@@ -37,7 +38,7 @@ import java.security.MessageDigest
 class PdfPageCacheEngine(
     private val context: Context,
     private val sourceUri: Uri,
-    private val workerCount: Int = 3
+    private val workerCount: Int = 6
 ) {
     private data class Worker(
         val pfd: ParcelFileDescriptor,
@@ -54,19 +55,22 @@ class PdfPageCacheEngine(
     var pageCount: Int = 0
         private set
 
-    // ~36 MB in-memory LRU cache of ready-to-draw ImageBitmaps
-    private val fullCache = object : LruCache<Int, Pair<ImageBitmap, Float>>(36 * 1024) {
+    // ~64 MB in-memory LRU cache of ready-to-draw ImageBitmaps (supports fast 2-page spreads)
+    private val fullCache = object : LruCache<Int, Pair<ImageBitmap, Float>>(64 * 1024) {
         override fun sizeOf(key: Int, value: Pair<ImageBitmap, Float>): Int {
             // RGB_565 = 2 bytes per pixel
             return ((value.first.width * value.first.height * 2) / 1024).coerceAtLeast(1)
         }
     }
 
-    private val fastCache = object : LruCache<Int, Pair<ImageBitmap, Float>>(8 * 1024) {
+    private val fastCache = object : LruCache<Int, Pair<ImageBitmap, Float>>(12 * 1024) {
         override fun sizeOf(key: Int, value: Pair<ImageBitmap, Float>): Int {
             return ((value.first.width * value.first.height * 2) / 1024).coerceAtLeast(1)
         }
     }
+
+    private fun cacheKey(pageIndex: Int, autoCropMargins: Boolean): Int =
+        if (autoCropMargins) pageIndex + 1_000_000 else pageIndex
 
     suspend fun open(): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
@@ -85,35 +89,53 @@ class PdfPageCacheEngine(
     }
 
     /** Zero-latency synchronous cache lookup for instant 0ms page flips. */
-    fun getCachedFull(pageIndex: Int): Pair<ImageBitmap, Float>? = fullCache.get(pageIndex)
+    fun getCachedFull(pageIndex: Int, autoCropMargins: Boolean = false): Pair<ImageBitmap, Float>? =
+        fullCache.get(cacheKey(pageIndex, autoCropMargins))
 
-    fun getCachedAny(pageIndex: Int): Pair<ImageBitmap, Float>? =
-        fullCache.get(pageIndex) ?: fastCache.get(pageIndex)
+    fun getCachedAny(pageIndex: Int, autoCropMargins: Boolean = false): Pair<ImageBitmap, Float>? {
+        val k = cacheKey(pageIndex, autoCropMargins)
+        return fullCache.get(k) ?: fastCache.get(k)
+    }
 
-    suspend fun renderFastPreview(pageIndex: Int): Pair<ImageBitmap, Float>? {
+    suspend fun renderFastPreview(
+        pageIndex: Int,
+        autoCropMargins: Boolean = false
+    ): Pair<ImageBitmap, Float>? {
         if (pageIndex !in 0 until pageCount) return null
-        fullCache.get(pageIndex)?.let { return it }
-        fastCache.get(pageIndex)?.let { return it }
-        return renderInternal(pageIndex, targetWidthPx = 540)?.also {
-            fastCache.put(pageIndex, it)
+        val k = cacheKey(pageIndex, autoCropMargins)
+        fullCache.get(k)?.let { return it }
+        fastCache.get(k)?.let { return it }
+        return renderInternal(pageIndex, targetWidthPx = 480, autoCropMargins = autoCropMargins)?.also {
+            fastCache.put(k, it)
         }
     }
 
-    suspend fun renderFull(pageIndex: Int, targetWidthPx: Int = 1440): Pair<ImageBitmap, Float>? {
+    suspend fun renderFull(
+        pageIndex: Int,
+        targetWidthPx: Int = 1440,
+        autoCropMargins: Boolean = false
+    ): Pair<ImageBitmap, Float>? {
         if (pageIndex !in 0 until pageCount) return null
-        fullCache.get(pageIndex)?.let { return it }
-        return renderInternal(pageIndex, targetWidthPx = targetWidthPx)?.also {
-            fullCache.put(pageIndex, it)
+        val k = cacheKey(pageIndex, autoCropMargins)
+        fullCache.get(k)?.let { return it }
+        return renderInternal(pageIndex, targetWidthPx = targetWidthPx, autoCropMargins = autoCropMargins)?.also {
+            fullCache.put(k, it)
         }
     }
 
     /**
      * Aggressively pre-renders upcoming & previous pages across all native workers in parallel.
+     * In 2-page spread mode, uses 960px per half-screen page (~2.25x faster per page).
      */
-    fun prefetchAround(currentPage: Int, isTwoPageSpread: Boolean) {
+    fun prefetchAround(
+        currentPage: Int,
+        isTwoPageSpread: Boolean,
+        autoCropMargins: Boolean = false
+    ) {
         if (workers.isEmpty() || pageCount <= 0) return
         prefetchJob?.cancel()
 
+        val targetW = if (isTwoPageSpread) 960 else 1440
         val priorityOffsets = if (isTwoPageSpread) {
             listOf(0, 1, 2, 3, 4, 5, 6, 7, -2, -1)
         } else {
@@ -122,7 +144,7 @@ class PdfPageCacheEngine(
 
         val targets = priorityOffsets
             .map { currentPage + it }
-            .filter { it in 0 until pageCount && fullCache.get(it) == null }
+            .filter { it in 0 until pageCount && fullCache.get(cacheKey(it, autoCropMargins)) == null }
             .distinct()
 
         if (targets.isEmpty()) return
@@ -131,15 +153,19 @@ class PdfPageCacheEngine(
             targets.forEach { targetPage ->
                 if (!isActive) return@launch
                 launch {
-                    if (isActive && fullCache.get(targetPage) == null) {
-                        renderFull(targetPage)
+                    if (isActive && fullCache.get(cacheKey(targetPage, autoCropMargins)) == null) {
+                        renderFull(targetPage, targetWidthPx = targetW, autoCropMargins = autoCropMargins)
                     }
                 }
             }
         }
     }
 
-    private suspend fun renderInternal(pageIndex: Int, targetWidthPx: Int): Pair<ImageBitmap, Float>? {
+    private suspend fun renderInternal(
+        pageIndex: Int,
+        targetWidthPx: Int,
+        autoCropMargins: Boolean
+    ): Pair<ImageBitmap, Float>? {
         if (workers.isEmpty() || pageIndex !in 0 until pageCount) return null
         val worker = workers[pageIndex % workers.size]
         return withContext(Dispatchers.IO) {
@@ -160,8 +186,33 @@ class PdfPageCacheEngine(
                         val rgb565 = argb.copy(Bitmap.Config.RGB_565, false)
                         argb.recycle()
 
-                        val finalBmp = rgb565 ?: return@runCatching null
-                        finalBmp.asImageBitmap() to (outW.toFloat() / outH.toFloat())
+                        var finalBmp = rgb565 ?: return@runCatching null
+                        if (autoCropMargins && finalBmp.width >= 32 && finalBmp.height >= 32) {
+                            val byteCount = finalBmp.byteCount
+                            val buf = ByteBuffer.allocate(byteCount)
+                            finalBmp.copyPixelsToBuffer(buf)
+                            val bounds = runCatching {
+                                uniffi.rebook_core.detectPdfContentBounds(
+                                    buf.array(),
+                                    finalBmp.width.toUInt(),
+                                    finalBmp.height.toUInt(),
+                                    2u,
+                                    242u
+                                )
+                            }.getOrNull()
+                            if (bounds != null) {
+                                val left = bounds.left.toInt().coerceIn(0, finalBmp.width - 1)
+                                val top = bounds.top.toInt().coerceIn(0, finalBmp.height - 1)
+                                val cropW = (bounds.right.toInt() - left + 1).coerceIn(16, finalBmp.width - left)
+                                val cropH = (bounds.bottom.toInt() - top + 1).coerceIn(16, finalBmp.height - top)
+                                if (cropW < finalBmp.width - 12 || cropH < finalBmp.height - 12) {
+                                    val cropped = Bitmap.createBitmap(finalBmp, left, top, cropW, cropH)
+                                    finalBmp.recycle()
+                                    finalBmp = cropped
+                                }
+                            }
+                        }
+                        finalBmp.asImageBitmap() to (finalBmp.width.toFloat() / finalBmp.height.toFloat().coerceAtLeast(1f))
                     }
                 }.getOrNull()
             }

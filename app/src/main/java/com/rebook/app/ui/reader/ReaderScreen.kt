@@ -52,6 +52,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -62,16 +63,21 @@ import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StickyNote2
+import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.TextFields
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -106,6 +112,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -131,6 +138,7 @@ import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookProgressBar
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.toSurfaceColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -158,11 +166,10 @@ fun ReaderScreen(
         PdfReaderContent(
             book = loadedBook,
             annotations = state.annotations,
+            settings = state.settings,
             surfaceColors = surfaceColors,
-            warmthAlpha = state.settings.warmthAlpha,
-            volumeKeyNavigation = state.settings.volumeKeyNavigation,
-            pdfTwoPageInLandscape = state.settings.pdfTwoPageInLandscape,
             pageTurnDirection = state.effectivePageTurnDirection,
+            onUpdateSettings = viewModel::updateSettings,
             onTogglePageTurnDirection = viewModel::toggleBookPageTurnDirection,
             onAddPdfUnderline = viewModel::addPdfUnderlineRegion,
             onAddPostIt = { pageIdx, text, tone ->
@@ -347,6 +354,9 @@ fun ReaderScreen(
     var currentPageInChapter by remember(state.currentChapterIndex) { mutableIntStateOf(0) }
     var totalPagesInChapter by remember(state.currentChapterIndex) { mutableIntStateOf(1) }
     var currentPageStep by remember { mutableIntStateOf(1) }
+    var showGoToPageDialog by remember { mutableStateOf(false) }
+    var tempBookmarkTarget by remember(state.book?.id) { mutableStateOf<Pair<Int, Int>?>(null) }
+    var pendingTempBookmarkPage by remember { mutableStateOf<Int?>(null) }
     var landOnLastPageNextChapter by remember { mutableStateOf(false) }
 
     // Keep screen on & brightness control
@@ -804,11 +814,19 @@ fun ReaderScreen(
                         )
                     }
 
-                    LaunchedEffect(measuredPages.size, chapter.index, effectiveColumns) {
+                    LaunchedEffect(measuredPages.size, chapter.index, effectiveColumns, pendingTempBookmarkPage) {
                         totalPagesInChapter = measuredPages.size.coerceAtLeast(1)
-                        if (landOnLastPageNextChapter) {
+                        val pending = pendingTempBookmarkPage
+                        if (pending != null) {
+                            currentPageInChapter = pending.coerceIn(0, (measuredPages.size - 1).coerceAtLeast(0))
+                            pendingTempBookmarkPage = null
+                        } else if (landOnLastPageNextChapter) {
                             val lastIdx = (measuredPages.size - 1).coerceAtLeast(0)
-                            currentPageInChapter = (lastIdx / effectiveColumns) * effectiveColumns
+                            currentPageInChapter = if (chapter.index == 0 && effectiveColumns > 1 && lastIdx > 0) {
+                                1 + ((lastIdx - 1) / effectiveColumns) * effectiveColumns
+                            } else {
+                                (lastIdx / effectiveColumns) * effectiveColumns
+                            }
                             landOnLastPageNextChapter = false
                         } else if (currentPageInChapter >= measuredPages.size) {
                             val lastIdx = (measuredPages.size - 1).coerceAtLeast(0)
@@ -817,11 +835,19 @@ fun ReaderScreen(
                     }
 
                     val safePageIdx = currentPageInChapter.coerceIn(0, (measuredPages.size - 1).coerceAtLeast(0))
-                    val spreadStart = (safePageIdx / effectiveColumns) * effectiveColumns
-                    val slotPages = (0 until effectiveColumns).map { offset ->
+                    // First page of the book (cover) always displays alone as 1 page even in multi-column spread mode
+                    val isCoverSinglePage = effectiveColumns > 1 && chapter.index == 0 && safePageIdx == 0
+                    val spreadStart = when {
+                        isCoverSinglePage -> 0
+                        effectiveColumns > 1 && chapter.index == 0 && safePageIdx > 0 ->
+                            1 + ((safePageIdx - 1) / effectiveColumns) * effectiveColumns
+                        else -> (safePageIdx / effectiveColumns) * effectiveColumns
+                    }
+                    val activeColumnCount = if (isCoverSinglePage) 1 else effectiveColumns
+                    val slotPages = (0 until activeColumnCount).map { offset ->
                         measuredPages.getOrNull(spreadStart + offset)
                     }
-                    val displaySlots = if (isRtl && effectiveColumns > 1) slotPages.reversed() else slotPages
+                    val displaySlots = if (isRtl && activeColumnCount > 1) slotPages.reversed() else slotPages
                     val primaryPage = measuredPages[spreadStart]
 
                     LaunchedEffect(spreadStart, chapter.index) {
@@ -833,7 +859,9 @@ fun ReaderScreen(
                     var lastZoneTapAt by remember { mutableLongStateOf(0L) }
 
                     fun goPrevPage() {
-                        if (spreadStart > 0) {
+                        if (effectiveColumns > 1 && chapter.index == 0 && spreadStart == 1) {
+                            currentPageInChapter = 0
+                        } else if (spreadStart > 0) {
                             currentPageInChapter = (spreadStart - effectiveColumns).coerceAtLeast(0)
                         } else if (state.currentChapterIndex > 0) {
                             landOnLastPageNextChapter = true
@@ -842,8 +870,9 @@ fun ReaderScreen(
                     }
 
                     fun goNextPage() {
-                        if (spreadStart + effectiveColumns < measuredPages.size) {
-                            currentPageInChapter = spreadStart + effectiveColumns
+                        val step = if (isCoverSinglePage) 1 else effectiveColumns
+                        if (spreadStart + step < measuredPages.size) {
+                            currentPageInChapter = spreadStart + step
                         } else {
                             landOnLastPageNextChapter = false
                             viewModel.nextChapter()
@@ -1293,6 +1322,21 @@ fun ReaderScreen(
                         IconButton(onClick = { showSearchDialog = true }, modifier = Modifier.size(36.dp)) {
                             Icon(Icons.Outlined.Search, contentDescription = "Search", tint = surfaceColors.ink, modifier = Modifier.size(20.dp))
                         }
+                        IconButton(
+                            onClick = {
+                                val cur = state.currentChapterIndex to currentPageInChapter
+                                tempBookmarkTarget = if (tempBookmarkTarget == cur) null else cur
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            val isPinnedHere = tempBookmarkTarget == (state.currentChapterIndex to currentPageInChapter)
+                            Icon(
+                                imageVector = Icons.Outlined.PushPin,
+                                contentDescription = tr("임시 북마크", "Temp bookmark"),
+                                tint = if (isPinnedHere) Color(0xFFD97706) else surfaceColors.ink,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                         IconButton(onClick = viewModel::toggleBookmarkAtCurrent, modifier = Modifier.size(36.dp)) {
                             Icon(
                                 imageVector = if (state.isCurrentParagraphBookmarked) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
@@ -1348,19 +1392,25 @@ fun ReaderScreen(
                         ) {
                             HudActionButton(
                                 icon = Icons.AutoMirrored.Outlined.FormatListBulleted,
-                                label = "Contents",
+                                label = tr("목차", "Contents"),
                                 tint = surfaceColors.ink,
                                 onClick = { showContentsSheet = true }
                             )
                             HudActionButton(
                                 icon = Icons.Outlined.TextFields,
-                                label = "Display",
+                                label = tr("화면 설정", "Display"),
                                 tint = surfaceColors.ink,
                                 onClick = { showTypographySheet = true }
                             )
                             HudActionButton(
+                                icon = Icons.Outlined.Tag,
+                                label = tr("페이지 이동", "Go to"),
+                                tint = surfaceColors.ink,
+                                onClick = { showGoToPageDialog = true }
+                            )
+                            HudActionButton(
                                 icon = Icons.Outlined.RecordVoiceOver,
-                                label = if (state.ttsState.isSpeaking) "TTS On" else "Listen",
+                                label = if (state.ttsState.isSpeaking) tr("TTS 켜짐", "TTS On") else tr("음성 읽기", "Listen"),
                                 tint = surfaceColors.ink,
                                 onClick = { showTtsSheet = true }
                             )
@@ -1376,6 +1426,50 @@ fun ReaderScreen(
             }
         }
 
+        // Floating quick return chip when a temporary bookmark is set on another chapter/page
+        val pinnedTarget = tempBookmarkTarget
+        if (pinnedTarget != null && pinnedTarget != (state.currentChapterIndex to currentPageInChapter)) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = 14.dp, bottom = if (showHud) 128.dp else 40.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(surfaceColors.chromeSurface.copy(alpha = 0.95f))
+                    .border(1.dp, Color(0xFFD97706), RoundedCornerShape(999.dp))
+                    .clickable {
+                        val (targetCh, targetPg) = pinnedTarget
+                        if (targetCh == state.currentChapterIndex) {
+                            currentPageInChapter = targetPg.coerceIn(0, (totalPagesInChapter - 1).coerceAtLeast(0))
+                        } else {
+                            pendingTempBookmarkPage = targetPg
+                            viewModel.jumpTo(targetCh, 0)
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Outlined.PushPin, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(14.dp))
+                Text(
+                    text = tr(
+                        "임시 북마크 (${pinnedTarget.first + 1}장 ${pinnedTarget.second + 1}쪽)",
+                        "Return (Ch.${pinnedTarget.first + 1} p.${pinnedTarget.second + 1})"
+                    ),
+                    color = surfaceColors.ink,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "Clear pin",
+                    tint = surfaceColors.mutedInk,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clickable { tempBookmarkTarget = null }
+                )
+            }
+        }
+
         // Warmth / Blue-light filter overlay (non-intercepting)
         if (state.settings.warmthAlpha > 0.005f) {
             Box(
@@ -1384,6 +1478,59 @@ fun ReaderScreen(
                     .background(Color(0xFFFF9800).copy(alpha = state.settings.warmthAlpha))
             )
         }
+    }
+
+    if (showGoToPageDialog) {
+        val maxPage = if (state.settings.readingMode == ReadingMode.PAGED) {
+            totalPagesInChapter.coerceAtLeast(1)
+        } else {
+            state.chapters.size.coerceAtLeast(1)
+        }
+        val initialNum = if (state.settings.readingMode == ReadingMode.PAGED) {
+            currentPageInChapter + 1
+        } else {
+            state.currentChapterIndex + 1
+        }
+        var pageInput by remember { mutableStateOf(initialNum.toString()) }
+        AlertDialog(
+            onDismissRequest = { showGoToPageDialog = false },
+            title = {
+                Text(
+                    if (state.settings.readingMode == ReadingMode.PAGED) tr("페이지 이동", "Go to Page")
+                    else tr("챕터 이동", "Go to Chapter")
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = pageInput,
+                    onValueChange = { pageInput = it.filter { ch -> ch.isDigit() }.take(5) },
+                    label = { Text("1 ~ $maxPage") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pageInput.toIntOrNull()?.let { num ->
+                        val zeroIdx = (num - 1).coerceIn(0, maxPage - 1)
+                        if (state.settings.readingMode == ReadingMode.PAGED) {
+                            currentPageInChapter = zeroIdx
+                        } else {
+                            viewModel.jumpTo(zeroIdx, 0)
+                        }
+                    }
+                    showGoToPageDialog = false
+                }) {
+                    Text(tr("이동", "Go"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoToPageDialog = false }) {
+                    Text(tr("취소", "Cancel"))
+                }
+            }
+        )
     }
 
     if (showTypographySheet) {

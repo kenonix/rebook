@@ -3,7 +3,12 @@ package com.rebook.app.domain.model
 enum class AppThemeMode(val label: String) {
     SYSTEM("System"),
     LIGHT("Light"),
-    DARK("Dark")
+    DARK("Dark"),
+    SEPIA("Sepia"),
+    NORD("Nord"),
+    FOREST("Forest"),
+    ROSE("Rose"),
+    AMOLED("AMOLED")
 }
 
 enum class AppLanguage(val label: String) {
@@ -67,6 +72,10 @@ data class ReaderSettings(
     val epubColumnsPerScreen: Int = 1, // 0 = Auto (2 in landscape, 1 in portrait), 1..3 = fixed columns
     val epubCenterEachColumn: Boolean = true, // Center each column within its 1/N slot instead of clumping together
     val pdfTwoPageInLandscape: Boolean = true,
+    val pdfInvertNight: Boolean = false,
+    val pdfZoomLocked: Boolean = false,
+    val pdfLockedZoomScale: Float = 1f,
+    val pdfAutoCropMargins: Boolean = false,
     val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
     val brightness: Float = -1f, // -1f = system default
     val warmthAlpha: Float = 0f, // 0f..0.35f warm amber filter

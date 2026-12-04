@@ -267,12 +267,13 @@ fun TypographySettingsSheet(
 
             if (showBgColorPalette) {
                 ColorPalettePickerDialog(
-                    title = "배경 색상 팔레트",
+                    title = tr("배경 색상 팔레트", "Background Color Palette"),
                     initialColorHex = effectiveBgHex,
                     previewBackgroundHex = effectiveBgHex,
                     previewTextHex = effectiveInkHex,
                     isEditingBackground = true,
                     onSelectColor = { hex -> onUpdateSettings { it.copy(customBackgroundHex = hex) } },
+                    onSelectCompanionColor = { inkHex -> onUpdateSettings { it.copy(customTextColorHex = inkHex) } },
                     onReset = { onUpdateSettings { it.copy(customBackgroundHex = null) } },
                     onDismiss = { showBgColorPalette = false }
                 )
@@ -280,12 +281,13 @@ fun TypographySettingsSheet(
 
             if (showTextColorPalette) {
                 ColorPalettePickerDialog(
-                    title = "글씨 색상 팔레트",
+                    title = tr("글씨 색상 팔레트", "Text Color Palette"),
                     initialColorHex = effectiveInkHex,
                     previewBackgroundHex = effectiveBgHex,
                     previewTextHex = effectiveInkHex,
                     isEditingBackground = false,
                     onSelectColor = { hex -> onUpdateSettings { it.copy(customTextColorHex = hex) } },
+                    onSelectCompanionColor = { bgHex -> onUpdateSettings { it.copy(customBackgroundHex = bgHex) } },
                     onReset = { onUpdateSettings { it.copy(customTextColorHex = null) } },
                     onDismiss = { showTextColorPalette = false }
                 )

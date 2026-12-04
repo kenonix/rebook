@@ -51,6 +51,96 @@ pub struct NativeCoverResult {
     pub cover_path: Option<String>,
 }
 
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeCropBounds {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+/// Parallel Rayon scanner for rendered PDF page buffers (RGB_565 = 2 bpp, ARGB_8888 = 4 bpp).
+/// Detects the tightest bounding box of non-white ink pixels so PDF margins can be cropped
+/// cleanly and text scales up automatically.
+#[uniffi::export]
+pub fn detect_pdf_content_bounds(
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u32,
+    white_threshold: u32,
+) -> Option<NativeCropBounds> {
+    let w = width as usize;
+    let h = height as usize;
+    let bpp = bytes_per_pixel as usize;
+    if w < 16 || h < 16 || (bpp != 2 && bpp != 4) || pixels.len() < w * h * bpp {
+        return None;
+    }
+    let thresh = white_threshold.min(254);
+    let row_stride = w * bpp;
+
+    let bounds = (0..h)
+        .into_par_iter()
+        .filter_map(|y| {
+            let row = &pixels[y * row_stride..(y + 1) * row_stride];
+            let mut row_min_x = usize::MAX;
+            let mut row_max_x = 0usize;
+            let mut x = 0usize;
+            while x < w {
+                let off = x * bpp;
+                let (r, g, b) = if bpp == 2 {
+                    // Android RGB_565 little-endian: RRRRRGGGGGGBBBBB
+                    let v = u16::from_le_bytes([row[off], row[off + 1]]);
+                    let r = (((v >> 11) & 0x1F) as u32) * 255 / 31;
+                    let g = (((v >> 5) & 0x3F) as u32) * 255 / 63;
+                    let b = ((v & 0x1F) as u32) * 255 / 31;
+                    (r, g, b)
+                } else {
+                    // Android ARGB_8888 copyPixelsToBuffer byte order: R, G, B, A
+                    (row[off] as u32, row[off + 1] as u32, row[off + 2] as u32)
+                };
+                if r < thresh || g < thresh || b < thresh {
+                    if x < row_min_x {
+                        row_min_x = x;
+                    }
+                    if x > row_max_x {
+                        row_max_x = x;
+                    }
+                }
+                x += 2;
+            }
+            if row_min_x <= row_max_x {
+                Some((row_min_x, y, row_max_x, y))
+            } else {
+                None
+            }
+        })
+        .reduce_with(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+
+    let pad_x = (w / 45).max(6);
+    let pad_y = (h / 45).max(6);
+    let left = bounds.0.saturating_sub(pad_x);
+    let top = bounds.1.saturating_sub(pad_y);
+    let right = (bounds.2 + pad_x).min(w - 1);
+    let bottom = (bounds.3 + pad_y).min(h - 1);
+
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let crop_w = right - left + 1;
+    let crop_h = bottom - top + 1;
+    // Skip blank/nearly-empty pages or pages that already have almost no margins
+    if crop_w < w / 6 || crop_h < h / 6 {
+        return None;
+    }
+    Some(NativeCropBounds {
+        left: left as u32,
+        top: top as u32,
+        right: right as u32,
+        bottom: bottom as u32,
+    })
+}
+
 #[derive(Clone, Debug)]
 struct OpfData {
     title: String,

@@ -45,6 +45,11 @@ fun AppThemeMode.localizedLabel(): String = when (this) {
     AppThemeMode.SYSTEM -> tr("시스템", "System")
     AppThemeMode.LIGHT -> tr("라이트", "Light")
     AppThemeMode.DARK -> tr("다크", "Dark")
+    AppThemeMode.SEPIA -> tr("세피아", "Sepia")
+    AppThemeMode.NORD -> tr("노드", "Nord")
+    AppThemeMode.FOREST -> tr("포레스트", "Forest")
+    AppThemeMode.ROSE -> tr("로즈", "Rose")
+    AppThemeMode.AMOLED -> "AMOLED"
 }
 
 @Composable

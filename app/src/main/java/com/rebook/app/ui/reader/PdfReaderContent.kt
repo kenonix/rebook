@@ -31,21 +31,30 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.BorderColor
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.CropPortrait
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +80,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rebook.app.domain.model.AnnotationType
@@ -78,9 +88,12 @@ import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
+import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.reader.PdfPageCacheEngine
 import com.rebook.app.ui.components.RebookBadge
+import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.ReaderSurfaceColors
 
 private val INVERT_COLOR_MATRIX = ColorMatrix(
@@ -104,11 +117,10 @@ private val INVERT_COLOR_MATRIX = ColorMatrix(
 fun PdfReaderContent(
     book: Book,
     annotations: List<BookAnnotation>,
+    settings: ReaderSettings,
     surfaceColors: ReaderSurfaceColors,
-    warmthAlpha: Float,
-    volumeKeyNavigation: Boolean,
-    pdfTwoPageInLandscape: Boolean,
     pageTurnDirection: PageTurnDirection,
+    onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
     onTogglePageTurnDirection: () -> Unit,
     onAddPdfUnderline: (pageIndex: Int, x1: Float, y1: Float, x2: Float, y2: Float, tone: HighlightTone) -> Unit,
     onAddPostIt: (pageIndex: Int, text: String, tone: HighlightTone) -> Unit,
@@ -122,20 +134,29 @@ fun PdfReaderContent(
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val isRtl = pageTurnDirection == PageTurnDirection.RTL
+    val warmthAlpha = settings.warmthAlpha
+    val volumeKeyNavigation = settings.volumeKeyNavigation
+    val pdfTwoPageInLandscape = settings.pdfTwoPageInLandscape
 
     var showHud by remember { mutableStateOf(false) }
-    var invertNight by remember { mutableStateOf(surfaceColors.isDark) }
+    val invertNight = settings.pdfInvertNight
+    val zoomLocked = settings.pdfZoomLocked
+    val autoCropMargins = settings.pdfAutoCropMargins
+
     var manualTwoPageOverride by remember { mutableStateOf<Boolean?>(null) }
     val isTwoPageSpread = manualTwoPageOverride ?: (isLandscape && pdfTwoPageInLandscape)
-    val pageStep = if (isTwoPageSpread) 2 else 1
 
-    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var zoomScale by remember(settings.pdfZoomLocked, settings.pdfLockedZoomScale) {
+        mutableFloatStateOf(if (settings.pdfZoomLocked) settings.pdfLockedZoomScale.coerceIn(1f, 3.5f) else 1f)
+    }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var underlinePenMode by remember { mutableStateOf(false) }
     var dragStartNorm by remember { mutableStateOf<Offset?>(null) }
     var dragEndNorm by remember { mutableStateOf<Offset?>(null) }
 
     var showNewPostItDialog by remember { mutableStateOf(false) }
+    var showGoToPageDialog by remember { mutableStateOf(false) }
+    var tempBookmarkPage by remember(book.id) { mutableStateOf<Int?>(null) }
     var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
     var editingPdfBlock by remember { mutableStateOf<BookAnnotation?>(null) }
 
@@ -144,6 +165,11 @@ fun PdfReaderContent(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var engineReady by remember { mutableStateOf<PdfPageCacheEngine?>(null) }
     var lastTapAt by remember { mutableLongStateOf(0L) }
+
+    // Cover (page 0) always displays alone as 1 page even in 2-page spread mode
+    val showCoverAlone = isTwoPageSpread && currentPage == 0
+    val effectiveTwoPage = isTwoPageSpread && !showCoverAlone && currentPage + 1 < pageCount
+    val pageStep = if (effectiveTwoPage) 2 else 1
 
     val pagePostIts = remember(annotations, currentPage) {
         annotations.filter { it.type == AnnotationType.POST_IT && it.chapterIndex == currentPage }
@@ -159,13 +185,13 @@ fun PdfReaderContent(
             return@LaunchedEffect
         }
         errorMessage = null
-        val engine = PdfPageCacheEngine(context, Uri.parse(uriStr), workerCount = 3)
+        val engine = PdfPageCacheEngine(context, Uri.parse(uriStr), workerCount = 6)
         engine.open()
             .onSuccess { count ->
                 pageCount = count
                 currentPage = currentPage.coerceIn(0, (count - 1).coerceAtLeast(0))
                 engineReady = engine
-                engine.prefetchAround(currentPage, isTwoPageSpread)
+                engine.prefetchAround(currentPage, isTwoPageSpread, autoCropMargins)
             }
             .onFailure { err ->
                 engine.close()
@@ -178,27 +204,39 @@ fun PdfReaderContent(
         onDispose { activeEngine?.close() }
     }
 
+    fun jumpToPage(target: Int) {
+        currentPage = target.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+        if (!zoomLocked) {
+            zoomScale = 1f
+            panOffset = Offset.Zero
+        }
+    }
+
     fun goNext() {
-        val next = currentPage + pageStep
+        val step = if (isTwoPageSpread && currentPage == 0) 1 else if (isTwoPageSpread) 2 else 1
+        val next = currentPage + step
         if (next < pageCount) {
-            currentPage = next
-            panOffset = Offset.Zero
+            jumpToPage(next)
         } else if (currentPage < pageCount - 1) {
-            currentPage = pageCount - 1
-            panOffset = Offset.Zero
+            jumpToPage(pageCount - 1)
         }
     }
 
     fun goPrev() {
-        currentPage = (currentPage - pageStep).coerceAtLeast(0)
-        panOffset = Offset.Zero
+        val target = if (isTwoPageSpread && currentPage == 1) {
+            0
+        } else {
+            val step = if (isTwoPageSpread) 2 else 1
+            (currentPage - step).coerceAtLeast(0)
+        }
+        jumpToPage(target)
     }
 
-    LaunchedEffect(currentPage, pageCount, isTwoPageSpread, engineReady) {
+    LaunchedEffect(currentPage, pageCount, isTwoPageSpread, autoCropMargins, engineReady) {
         if (pageCount > 0) {
             onPageChanged(currentPage, pageCount)
         }
-        engineReady?.prefetchAround(currentPage, isTwoPageSpread)
+        engineReady?.prefetchAround(currentPage, isTwoPageSpread, autoCropMargins)
     }
 
     DisposableEffect(volumeKeyNavigation, pageCount, pageStep, currentPage) {
@@ -299,9 +337,9 @@ fun PdfReaderContent(
                                 }
                             } else {
                                 Modifier
-                                    .pointerInput(widthPx, heightPx) {
+                                    .pointerInput(widthPx, heightPx, zoomLocked) {
                                         detectTransformGestures { _, pan, zoom, _ ->
-                                            val newScale = (zoomScale * zoom).coerceIn(1f, 3.5f)
+                                            val newScale = if (zoomLocked) zoomScale else (zoomScale * zoom).coerceIn(1f, 3.5f)
                                             zoomScale = newScale
                                             if (newScale > 1.02f) {
                                                 val maxPanX = (widthPx * (newScale - 1f)) / 2f
@@ -315,9 +353,10 @@ fun PdfReaderContent(
                                             }
                                         }
                                     }
-                                    .pointerInput(widthPx, heightPx, pageCount, pageStep, currentPage, isRtl, pageUnderlines) {
+                                    .pointerInput(widthPx, heightPx, pageCount, pageStep, currentPage, isRtl, pageUnderlines, zoomLocked) {
                                         detectTapGestures(
                                             onDoubleTap = {
+                                                if (zoomLocked) return@detectTapGestures
                                                 if (zoomScale > 1.05f) {
                                                     zoomScale = 1f
                                                     panOffset = Offset.Zero
@@ -369,7 +408,7 @@ fun PdfReaderContent(
                         .padding(horizontal = if (isTwoPageSpread) 0.dp else 4.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (isTwoPageSpread) {
+                    if (effectiveTwoPage) {
                         val firstPage = currentPage
                         val secondPage = currentPage + 1
                         val leftPageIndex = if (isRtl) secondPage else firstPage
@@ -391,6 +430,8 @@ fun PdfReaderContent(
                                         engine = engine,
                                         pageIndex = leftPageIndex,
                                         invertNight = invertNight,
+                                        autoCropMargins = autoCropMargins,
+                                        targetWidthPx = 960,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterEnd,
                                         roundedCorners = false
@@ -408,6 +449,8 @@ fun PdfReaderContent(
                                         engine = engine,
                                         pageIndex = rightPageIndex,
                                         invertNight = invertNight,
+                                        autoCropMargins = autoCropMargins,
+                                        targetWidthPx = 960,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterStart,
                                         roundedCorners = false
@@ -420,6 +463,8 @@ fun PdfReaderContent(
                             engine = engine,
                             pageIndex = currentPage,
                             invertNight = invertNight,
+                            autoCropMargins = autoCropMargins,
+                            targetWidthPx = 1440,
                             surfaceColors = surfaceColors,
                             imageAlignment = Alignment.Center,
                             roundedCorners = true
@@ -524,12 +569,45 @@ fun PdfReaderContent(
             }
         }
 
+        // Floating quick return chip when a temporary bookmark is set on another page
+        val pinnedPage = tempBookmarkPage
+        if (pinnedPage != null && pinnedPage != currentPage) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = 14.dp, bottom = if (showHud) 104.dp else 40.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(surfaceColors.chromeSurface.copy(alpha = 0.95f))
+                    .border(1.dp, Color(0xFFD97706), RoundedCornerShape(999.dp))
+                    .clickable { jumpToPage(pinnedPage) }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Outlined.PushPin, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(14.dp))
+                Text(
+                    text = tr("임시 북마크 (p.${pinnedPage + 1})", "Return to p.${pinnedPage + 1}"),
+                    color = surfaceColors.ink,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "Clear pin",
+                    tint = surfaceColors.mutedInk,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clickable { tempBookmarkPage = null }
+                )
+            }
+        }
+
         // Minimal bottom telemetry when HUD is hidden
         if (!showHud && engine != null) {
-            val pageText = if (isTwoPageSpread && currentPage + 1 < pageCount) {
-                "Pages ${currentPage + 1}-${currentPage + 2} / $pageCount"
+            val pageText = if (effectiveTwoPage) {
+                "${currentPage + 1}-${currentPage + 2} / $pageCount"
             } else {
-                "Page ${currentPage + 1} / $pageCount"
+                "${currentPage + 1} / $pageCount"
             }
             Row(
                 modifier = Modifier
@@ -590,7 +668,7 @@ fun PdfReaderContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val label = if (isTwoPageSpread && currentPage + 1 < pageCount) {
+                        val label = if (effectiveTwoPage) {
                             "PDF 2P · ${currentPage + 1}-${currentPage + 2}/$pageCount · ${String.format("%.0f%%", zoomScale * 100)}"
                         } else {
                             "PDF · ${currentPage + 1}/$pageCount · ${String.format("%.0f%%", zoomScale * 100)}"
@@ -601,57 +679,85 @@ fun PdfReaderContent(
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
-                    RebookBadge(
-                        text = if (isRtl) "← 좌넘김" else "우넘김 →",
-                        textColor = surfaceColors.ink,
-                        backgroundColor = surfaceColors.background,
-                        borderColor = surfaceColors.chromeBorder,
-                        modifier = Modifier
-                            .padding(end = 2.dp)
-                            .clickable(onClick = onTogglePageTurnDirection)
-                    )
-                    IconButton(onClick = { underlinePenMode = !underlinePenMode }, modifier = Modifier.size(34.dp)) {
+                    IconButton(
+                        onClick = {
+                            tempBookmarkPage = if (tempBookmarkPage == currentPage) null else currentPage
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
                         Icon(
-                            Icons.Outlined.BorderColor,
-                            contentDescription = "Underline block",
-                            tint = if (underlinePenMode) Color(0xFFD97706) else surfaceColors.ink,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            Icons.Outlined.StickyNote2,
-                            contentDescription = "Post-it note",
-                            tint = surfaceColors.ink,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    IconButton(onClick = { manualTwoPageOverride = !isTwoPageSpread }, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            imageVector = if (isTwoPageSpread) Icons.Outlined.AutoStories else Icons.Outlined.CropPortrait,
-                            contentDescription = "Toggle 1P / 2P",
-                            tint = surfaceColors.ink,
-                            modifier = Modifier.size(19.dp)
+                            Icons.Outlined.PushPin,
+                            contentDescription = tr("임시 북마크", "Temp bookmark"),
+                            tint = if (tempBookmarkPage == currentPage) Color(0xFFD97706) else surfaceColors.ink,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                     IconButton(
                         onClick = {
-                            val next = (zoomScale - 0.35f).coerceAtLeast(1f)
-                            zoomScale = next
-                            if (next <= 1.02f) panOffset = Offset.Zero
+                            val nextLock = !zoomLocked
+                            onUpdateSettings {
+                                it.copy(
+                                    pdfZoomLocked = nextLock,
+                                    pdfLockedZoomScale = if (nextLock) zoomScale else 1f
+                                )
+                            }
                         },
                         modifier = Modifier.size(32.dp)
                     ) {
-                        Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = surfaceColors.ink, modifier = Modifier.size(19.dp))
+                        Icon(
+                            imageVector = if (zoomLocked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                            contentDescription = tr("확대 잠금", "Zoom lock"),
+                            tint = if (zoomLocked) Color(0xFFD97706) else surfaceColors.ink,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                     IconButton(
-                        onClick = { zoomScale = (zoomScale + 0.35f).coerceAtMost(3.5f) },
+                        onClick = {
+                            onUpdateSettings { it.copy(pdfAutoCropMargins = !it.pdfAutoCropMargins) }
+                        },
                         modifier = Modifier.size(32.dp)
                     ) {
-                        Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = surfaceColors.ink, modifier = Modifier.size(19.dp))
+                        Icon(
+                            imageVector = Icons.Outlined.Crop,
+                            contentDescription = tr("여백 자동 제거", "Auto crop margins"),
+                            tint = if (autoCropMargins) Color(0xFFD97706) else surfaceColors.ink,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
-                    IconButton(onClick = { invertNight = !invertNight }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Outlined.Contrast, contentDescription = "Invert colors", tint = surfaceColors.ink, modifier = Modifier.size(19.dp))
+                    IconButton(onClick = { underlinePenMode = !underlinePenMode }, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Outlined.BorderColor,
+                            contentDescription = tr("밑줄 블록", "Underline block"),
+                            tint = if (underlinePenMode) Color(0xFFD97706) else surfaceColors.ink,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Outlined.StickyNote2,
+                            contentDescription = tr("포스트잇", "Post-it note"),
+                            tint = surfaceColors.ink,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = { manualTwoPageOverride = !isTwoPageSpread }, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = if (isTwoPageSpread) Icons.Outlined.AutoStories else Icons.Outlined.CropPortrait,
+                            contentDescription = "Toggle 1P / 2P",
+                            tint = surfaceColors.ink,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { onUpdateSettings { it.copy(pdfInvertNight = !it.pdfInvertNight) } },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.Contrast,
+                            contentDescription = tr("색상 반전", "Invert colors"),
+                            tint = if (invertNight) Color(0xFFD97706) else surfaceColors.ink,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
                 RebookDivider()
@@ -675,34 +781,93 @@ fun PdfReaderContent(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Slider(
                         value = currentPage.toFloat(),
                         onValueChange = { target ->
-                            currentPage = target.toInt().coerceIn(0, pageCount - 1)
-                            panOffset = Offset.Zero
+                            jumpToPage(target.toInt())
                         },
                         valueRange = 0f..(pageCount - 1).coerceAtLeast(1).toFloat(),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "더블탭·핀치 확대 / 드래그 이동",
-                            color = surfaceColors.mutedInk,
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                        Text(
-                            text = "${currentPage + 1} / $pageCount",
-                            color = surfaceColors.mutedInk,
-                            style = MaterialTheme.typography.labelSmall
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RebookBadge(
+                                text = if (isRtl) tr("← 좌넘김", "← RTL") else tr("우넘김 →", "LTR →"),
+                                textColor = surfaceColors.ink,
+                                backgroundColor = surfaceColors.background,
+                                borderColor = surfaceColors.chromeBorder,
+                                modifier = Modifier.clickable(onClick = onTogglePageTurnDirection)
+                            )
+                            IconButton(
+                                onClick = {
+                                    val next = (zoomScale - 0.35f).coerceAtLeast(1f)
+                                    zoomScale = next
+                                    if (next <= 1.02f) panOffset = Offset.Zero
+                                    if (zoomLocked) onUpdateSettings { it.copy(pdfLockedZoomScale = next) }
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = surfaceColors.ink, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    val next = (zoomScale + 0.35f).coerceAtMost(3.5f)
+                                    zoomScale = next
+                                    if (zoomLocked) onUpdateSettings { it.copy(pdfLockedZoomScale = next) }
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = surfaceColors.ink, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        RebookChip(
+                            label = tr("${currentPage + 1} / $pageCount · 페이지 이동", "${currentPage + 1} / $pageCount · Go"),
+                            mono = true,
+                            onClick = { showGoToPageDialog = true }
                         )
                     }
                 }
             }
+        }
+
+        if (showGoToPageDialog) {
+            var pageInput by remember { mutableStateOf((currentPage + 1).toString()) }
+            AlertDialog(
+                onDismissRequest = { showGoToPageDialog = false },
+                title = { Text(tr("페이지 이동", "Go to Page")) },
+                text = {
+                    OutlinedTextField(
+                        value = pageInput,
+                        onValueChange = { pageInput = it.filter { ch -> ch.isDigit() }.take(5) },
+                        label = { Text("1 ~ $pageCount") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pageInput.toIntOrNull()?.let { num ->
+                            jumpToPage((num - 1).coerceIn(0, pageCount - 1))
+                        }
+                        showGoToPageDialog = false
+                    }) {
+                        Text(tr("이동", "Go"))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showGoToPageDialog = false }) {
+                        Text(tr("취소", "Cancel"))
+                    }
+                }
+            )
         }
 
         if (warmthAlpha > 0.005f) {
@@ -752,26 +917,28 @@ private fun FastPdfPageView(
     engine: PdfPageCacheEngine,
     pageIndex: Int,
     invertNight: Boolean,
+    autoCropMargins: Boolean,
+    targetWidthPx: Int,
     surfaceColors: ReaderSurfaceColors,
     imageAlignment: Alignment = Alignment.Center,
     roundedCorners: Boolean = true
 ) {
-    var renderedBitmap by remember(engine, pageIndex) {
-        mutableStateOf<ImageBitmap?>(engine.getCachedAny(pageIndex)?.first)
+    var renderedBitmap by remember(engine, pageIndex, autoCropMargins) {
+        mutableStateOf<ImageBitmap?>(engine.getCachedAny(pageIndex, autoCropMargins)?.first)
     }
 
-    LaunchedEffect(engine, pageIndex) {
-        val fullHit = engine.getCachedFull(pageIndex)
+    LaunchedEffect(engine, pageIndex, autoCropMargins, targetWidthPx) {
+        val fullHit = engine.getCachedFull(pageIndex, autoCropMargins)
         if (fullHit != null) {
             renderedBitmap = fullHit.first
             return@LaunchedEffect
         }
         if (renderedBitmap == null) {
-            engine.renderFastPreview(pageIndex)?.let { (fastBmp, _) ->
+            engine.renderFastPreview(pageIndex, autoCropMargins)?.let { (fastBmp, _) ->
                 renderedBitmap = fastBmp
             }
         }
-        engine.renderFull(pageIndex)?.let { (fullBmp, _) ->
+        engine.renderFull(pageIndex, targetWidthPx = targetWidthPx, autoCropMargins = autoCropMargins)?.let { (fullBmp, _) ->
             renderedBitmap = fullBmp
         }
     }

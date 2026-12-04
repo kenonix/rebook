@@ -347,11 +347,8 @@ class LibraryViewModel(
     fun cycleAppTheme() {
         viewModelScope.launch {
             preferences.updateSettings { current ->
-                val next = when (current.appThemeMode) {
-                    AppThemeMode.SYSTEM -> AppThemeMode.LIGHT
-                    AppThemeMode.LIGHT -> AppThemeMode.DARK
-                    AppThemeMode.DARK -> AppThemeMode.SYSTEM
-                }
+                val entries = AppThemeMode.entries
+                val next = entries[(entries.indexOf(current.appThemeMode) + 1) % entries.size]
                 current.copy(appThemeMode = next)
             }
         }
