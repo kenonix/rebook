@@ -142,6 +142,7 @@ import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
 import com.rebook.app.domain.model.VerticalAlignMode
+import com.rebook.app.reader.AliasedParagraphText
 import com.rebook.app.reader.CustomFontManager
 import com.rebook.app.reader.PagePaginator
 import com.rebook.app.reader.VerticalTextPageCanvas
@@ -853,6 +854,23 @@ fun ReaderScreen(
                                     cursorBrush = SolidColor(surfaceColors.ink),
                                     modifier = Modifier.fillMaxWidth()
                                 )
+                            } else if (!state.settings.textAntiAlias) {
+                                AliasedParagraphText(
+                                    text = paragraph,
+                                    settings = state.settings,
+                                    inkColor = surfaceColors.ink,
+                                    isDarkSurface = surfaceColors.isDark,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pointerInput(paragraph) {
+                                            detectTapGestures(
+                                                onTap = {
+                                                    if (selectionSliceKey != null) clearInlineSelection()
+                                                    else showHud = !showHud
+                                                }
+                                            )
+                                        }
+                                )
                             } else {
                                 var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
                                 Text(
@@ -1225,6 +1243,28 @@ fun ReaderScreen(
                                             }
 
                                             var itemRootX by remember { mutableStateOf(0f) }
+                                            if (!state.settings.textAntiAlias) {
+                                                AliasedParagraphText(
+                                                    text = slice.text,
+                                                    settings = state.settings,
+                                                    inkColor = surfaceColors.ink,
+                                                    isDarkSurface = surfaceColors.isDark,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
+                                                        .pointerInput(slice, slotPage, spreadStart, effectiveColumns, measuredPages.size, screenWidthPx, isRtl) {
+                                                            detectTapGestures(
+                                                                onTap = { localOffset ->
+                                                                    if (selectionSliceKey != null) {
+                                                                        clearInlineSelection()
+                                                                    } else {
+                                                                        handleZoneTap(itemRootX + localOffset.x)
+                                                                    }
+                                                                }
+                                                            )
+                                                        }
+                                                )
+                                            } else {
                                             var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
                                             Text(
                                                 text = formatted,
@@ -1273,6 +1313,7 @@ fun ReaderScreen(
                                                         )
                                                     }
                                             )
+                                            }
                                         }
                                     }
                                 }
