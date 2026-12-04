@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import com.rebook.app.data.parser.EpubImageSpec
 import com.rebook.app.data.parser.EpubParser
 import com.rebook.app.domain.model.ReaderSettings
 
@@ -24,8 +25,15 @@ data class VerticalColumn(
 data class VerticalPage(
     val pageIndex: Int,
     val columns: List<VerticalColumn>,
-    val columnXCentersPx: List<Float>
+    val columnXCentersPx: List<Float>,
+    val imageSpecs: List<EpubImageSpec> = emptyList(),
+    val originalParagraphIndex: Int = 0
 )
+
+private sealed class VerticalFlowItem {
+    data class TextCol(val column: VerticalColumn) : VerticalFlowItem()
+    data class ImageBlock(val originalParagraphIndex: Int, val specs: List<EpubImageSpec>) : VerticalFlowItem()
+}
 
 /**
  * Traditional East Asian vertical writing (세로쓰기 / Tategaki) paginator and renderer.
@@ -48,7 +56,7 @@ object VerticalTextPaginator {
             return listOf(VerticalPage(0, emptyList(), emptyList()))
         }
 
-        val allColumns = buildAllColumns(
+        val flowItems = buildFlowItems(
             chapterTitle = chapterTitle,
             paragraphs = paragraphs,
             viewportHeightPx = viewportHeightPx,
@@ -57,7 +65,7 @@ object VerticalTextPaginator {
             paragraphSpacingPx = paragraphSpacingPx,
             tightSpacing = tightSpacing
         )
-        if (allColumns.isEmpty()) {
+        if (flowItems.isEmpty()) {
             return listOf(VerticalPage(0, emptyList(), emptyList()))
         }
 
@@ -69,25 +77,47 @@ object VerticalTextPaginator {
         var currentXs = mutableListOf<Float>()
         var cursorX = viewportWidthPx - halfCol
 
-        for (col in allColumns) {
-            if (currentCols.isNotEmpty() && cursorX < halfCol) {
-                pages.add(VerticalPage(pages.size, currentCols, currentXs))
+        fun flushTextPage() {
+            if (currentCols.isNotEmpty()) {
+                val firstPara = currentCols.first().originalParagraphIndex
+                pages.add(VerticalPage(pages.size, currentCols, currentXs, originalParagraphIndex = firstPara))
                 currentCols = mutableListOf()
                 currentXs = mutableListOf()
                 cursorX = viewportWidthPx - halfCol
             }
-            currentCols.add(col)
-            currentXs.add(cursorX)
-            cursorX -= (colStepPx + col.extraTrailingGapPx)
         }
 
-        if (currentCols.isNotEmpty()) {
-            pages.add(VerticalPage(pages.size, currentCols, currentXs))
+        for (item in flowItems) {
+            when (item) {
+                is VerticalFlowItem.ImageBlock -> {
+                    flushTextPage()
+                    pages.add(
+                        VerticalPage(
+                            pageIndex = pages.size,
+                            columns = emptyList(),
+                            columnXCentersPx = emptyList(),
+                            imageSpecs = item.specs,
+                            originalParagraphIndex = item.originalParagraphIndex
+                        )
+                    )
+                }
+                is VerticalFlowItem.TextCol -> {
+                    val col = item.column
+                    if (currentCols.isNotEmpty() && cursorX < halfCol) {
+                        flushTextPage()
+                    }
+                    currentCols.add(col)
+                    currentXs.add(cursorX)
+                    cursorX -= (colStepPx + col.extraTrailingGapPx)
+                }
+            }
         }
-        return pages
+
+        flushTextPage()
+        return pages.ifEmpty { listOf(VerticalPage(0, emptyList(), emptyList())) }
     }
 
-    fun buildAllColumns(
+    private fun buildFlowItems(
         chapterTitle: String,
         paragraphs: List<String>,
         viewportHeightPx: Float,
@@ -95,12 +125,12 @@ object VerticalTextPaginator {
         letterSpacingPx: Float,
         paragraphSpacingPx: Float,
         tightSpacing: Boolean
-    ): List<VerticalColumn> {
+    ): List<VerticalFlowItem> {
         val charStepPx = computeCharStepPx(fontSizePx, letterSpacingPx, tightSpacing)
         val charsPerCol = ((viewportHeightPx - fontSizePx * 0.4f) / charStepPx).toInt().coerceAtLeast(1)
         val paraGap = (paragraphSpacingPx * 0.55f).coerceIn(0f, fontSizePx * 4f)
 
-        val result = mutableListOf<VerticalColumn>()
+        val result = mutableListOf<VerticalFlowItem>()
 
         val firstPara = paragraphs.firstOrNull()?.trim().orEmpty()
         val isFirstImage = firstPara.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && firstPara.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)
@@ -112,11 +142,13 @@ object VerticalTextPaginator {
             val chunks = titleChars.chunked(charsPerCol)
             chunks.forEachIndexed { idx, chunk ->
                 result.add(
-                    VerticalColumn(
-                        originalParagraphIndex = 0,
-                        chars = chunk,
-                        isTitle = true,
-                        extraTrailingGapPx = if (idx == chunks.lastIndex) fontSizePx * 0.9f else 0f
+                    VerticalFlowItem.TextCol(
+                        VerticalColumn(
+                            originalParagraphIndex = 0,
+                            chars = chunk,
+                            isTitle = true,
+                            extraTrailingGapPx = if (idx == chunks.lastIndex) fontSizePx * 0.9f else 0f
+                        )
                     )
                 )
             }
@@ -125,17 +157,23 @@ object VerticalTextPaginator {
         paragraphs.forEachIndexed { pIdx, raw ->
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return@forEachIndexed
-            if (EpubParser.parseImageToken(trimmed).isNotEmpty()) return@forEachIndexed
+            val imageSpecs = EpubParser.parseImageToken(trimmed)
+            if (imageSpecs.isNotEmpty()) {
+                result.add(VerticalFlowItem.ImageBlock(pIdx, imageSpecs))
+                return@forEachIndexed
+            }
 
             val chars = trimmed.toList()
             val chunks = chars.chunked(charsPerCol)
             chunks.forEachIndexed { cIdx, chunk ->
                 result.add(
-                    VerticalColumn(
-                        originalParagraphIndex = pIdx,
-                        chars = chunk,
-                        isTitle = false,
-                        extraTrailingGapPx = if (cIdx == chunks.lastIndex) paraGap else 0f
+                    VerticalFlowItem.TextCol(
+                        VerticalColumn(
+                            originalParagraphIndex = pIdx,
+                            chars = chunk,
+                            isTitle = false,
+                            extraTrailingGapPx = if (cIdx == chunks.lastIndex) paraGap else 0f
+                        )
                     )
                 )
             }

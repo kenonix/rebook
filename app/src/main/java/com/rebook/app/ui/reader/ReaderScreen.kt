@@ -671,9 +671,7 @@ fun ReaderScreen(
                     val activeVPage = verticalPages[safeVIdx]
 
                     LaunchedEffect(safeVIdx, chapter.index) {
-                        activeVPage.columns.firstOrNull()?.let { col ->
-                            viewModel.onParagraphVisible(col.originalParagraphIndex)
-                        }
+                        viewModel.onParagraphVisible(activeVPage.originalParagraphIndex)
                     }
 
                     var lastVTapAt by remember { mutableLongStateOf(0L) }
@@ -718,17 +716,25 @@ fun ReaderScreen(
                                 end = effRightDp,
                                 top = effTopDp,
                                 bottom = effBottomDp
-                            )
+                            ),
+                        contentAlignment = Alignment.Center
                     ) {
-                        VerticalTextPageCanvas(
-                            page = activeVPage,
-                            settings = state.settings,
-                            inkColor = surfaceColors.ink,
-                            isDarkSurface = surfaceColors.isDark,
-                            fontSizePx = fontSizePx,
-                            letterSpacingPx = letterSpacingPx,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        if (activeVPage.imageSpecs.isNotEmpty()) {
+                            EpubImageBlock(
+                                specs = activeVPage.imageSpecs,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            VerticalTextPageCanvas(
+                                page = activeVPage,
+                                settings = state.settings,
+                                inkColor = surfaceColors.ink,
+                                isDarkSurface = surfaceColors.isDark,
+                                fontSizePx = fontSizePx,
+                                letterSpacingPx = letterSpacingPx,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             } else if (state.settings.readingMode == ReadingMode.SCROLL) {

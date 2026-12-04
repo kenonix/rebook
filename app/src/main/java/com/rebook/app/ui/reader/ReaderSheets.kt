@@ -1,19 +1,26 @@
 package com.rebook.app.ui.reader
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -63,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -115,49 +123,120 @@ fun TypographySettingsSheet(
 ) {
     val colors = RebookTokens.colors
     val context = LocalContext.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
-    val sheetScope = rememberCoroutineScope()
-    val isExpanded = sheetState.currentValue == SheetValue.Expanded || sheetState.targetValue == SheetValue.Expanded
+    var isExpanded by remember { mutableStateOf(false) }
+    val heightFraction by animateFloatAsState(
+        targetValue = if (isExpanded) 0.94f else 0.50f,
+        label = "settings_sheet_height"
+    )
     var showReaderThemeCreator by remember { mutableStateOf(false) }
     var showReaderThemeImport by remember { mutableStateOf(false) }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        scrimColor = Color.Transparent,
-        containerColor = colors.surface,
-        contentColor = colors.foreground
-    ) {
+
+    BackHandler(onBack = onDismiss)
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Transparent top scrim so live book changes remain 100% visible; tap outside sheet to dismiss
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+        )
+
+        val sheetShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
         Column(
             modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .fillMaxHeight()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .fillMaxHeight(heightFraction)
+                .clip(sheetShape)
+                .background(colors.surface)
+                .border(1.dp, colors.borderStrong, sheetShape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .navigationBarsPadding()
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Fixed draggable header bar ONLY — scrolling options below NEVER moves the sheet
+            var headerDragAccum = 0f
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(isExpanded) {
+                        detectVerticalDragGestures(
+                            onDragStart = { headerDragAccum = 0f },
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                headerDragAccum += dragAmount
+                            },
+                            onDragEnd = {
+                                when {
+                                    headerDragAccum < -45f -> isExpanded = true
+                                    headerDragAccum > 70f && isExpanded -> isExpanded = false
+                                    headerDragAccum > 90f && !isExpanded -> onDismiss()
+                                }
+                                headerDragAccum = 0f
+                            }
+                        )
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(tr("화면 및 글꼴 설정", "Appearance & Typography"), style = MaterialTheme.typography.titleLarge)
+                Box(
+                    modifier = Modifier
+                        .width(40.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(colors.borderStrong)
+                )
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    RebookChip(
-                        label = if (isExpanded) tr("미리보기", "Preview") else tr("전체 보기", "Expand"),
-                        selected = isExpanded,
-                        onClick = {
-                            sheetScope.launch {
-                                if (isExpanded) sheetState.partialExpand() else sheetState.expand()
-                            }
-                        }
+                    Text(
+                        text = tr("화면 및 글꼴 설정", "Appearance & Typography"),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.foreground
                     )
-                    RebookBadge(text = "${settings.fontSizeSp.roundToInt()}sp")
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RebookChip(
+                            label = if (isExpanded) tr("미리보기", "Preview") else tr("전체 보기", "Expand"),
+                            selected = isExpanded,
+                            onClick = { isExpanded = !isExpanded }
+                        )
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = tr("닫기", "Close"),
+                                tint = colors.foregroundMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
             }
+
+            RebookDivider()
+
+            // Independently scrollable options container — stays pinned at current sheet height
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
 
             // App Language Switcher
             RebookCard {
@@ -874,6 +953,7 @@ fun TypographySettingsSheet(
                         onCheckedChange = { v -> onUpdateSettings { it.copy(keepScreenOn = v) } }
                     )
                 }
+            }
             }
         }
     }
