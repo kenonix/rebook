@@ -11,22 +11,28 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import com.rebook.app.domain.model.AppThemeMode
+import com.rebook.app.domain.model.CustomThemePreset
 
 @Composable
 fun RebookTheme(
     appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    customAppTheme: CustomThemePreset? = null,
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
-    val palette = when (appThemeMode) {
-        AppThemeMode.SYSTEM -> if (systemDark) DarkRebookPalette else LightRebookPalette
-        AppThemeMode.LIGHT -> LightRebookPalette
-        AppThemeMode.DARK -> DarkRebookPalette
-        AppThemeMode.SEPIA -> SepiaRebookPalette
-        AppThemeMode.NORD -> NordRebookPalette
-        AppThemeMode.FOREST -> ForestRebookPalette
-        AppThemeMode.ROSE -> RoseRebookPalette
-        AppThemeMode.AMOLED -> AmoledRebookPalette
+    val palette = if (customAppTheme != null) {
+        buildCustomRebookPalette(customAppTheme)
+    } else {
+        when (appThemeMode) {
+            AppThemeMode.SYSTEM -> if (systemDark) DarkRebookPalette else LightRebookPalette
+            AppThemeMode.LIGHT -> LightRebookPalette
+            AppThemeMode.DARK -> DarkRebookPalette
+            AppThemeMode.SEPIA -> SepiaRebookPalette
+            AppThemeMode.NORD -> NordRebookPalette
+            AppThemeMode.FOREST -> ForestRebookPalette
+            AppThemeMode.ROSE -> RoseRebookPalette
+            AppThemeMode.AMOLED -> AmoledRebookPalette
+        }
     }
     val isDark = palette.isDark
 

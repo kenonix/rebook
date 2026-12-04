@@ -47,6 +47,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -547,6 +548,8 @@ fun ColorPalettePickerDialog(
     var sat by remember { mutableFloatStateOf(initHsv[1]) }
     var value by remember { mutableFloatStateOf(initHsv[2]) }
     var selectedCompanionHex by remember { mutableStateOf<Long?>(null) }
+    // 0 = Auto, 1 = Light tone recommendations, 2 = Dark tone recommendations
+    var recommendToneMode by remember { mutableIntStateOf(0) }
 
     val pickedArgb = AndroidColor.HSVToColor(floatArrayOf(hue, sat, value))
     val pickedHex = (pickedArgb.toLong() and 0xFFFFFFFFL)
@@ -556,8 +559,8 @@ fun ColorPalettePickerDialog(
         mutableStateOf(String.format("#%06X", pickedArgb and 0xFFFFFF))
     }
 
-    val recommendations = remember(pickedHex, isEditingBackground) {
-        recommendHarmoniousCompanionColors(pickedHex, isEditingBackground)
+    val recommendations = remember(pickedHex, isEditingBackground, recommendToneMode) {
+        recommendHarmoniousCompanionColors(pickedHex, isEditingBackground, recommendToneMode)
     }
 
     val quickSwatches = if (isEditingBackground) {
@@ -747,50 +750,73 @@ fun ColorPalettePickerDialog(
                 }
             }
 
-            // Harmonious Companion Color Recommendations (WCAG high-readability theme pairs)
+            // Harmonious Companion Color Recommendations (2-column grid + Auto/Light/Dark tone selector)
             if (onSelectCompanionColor != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = if (isEditingBackground) "어울리는 추천 글씨색 (탭하여 함께 적용)" else "어울리는 추천 배경색 (탭하여 함께 적용)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.foregroundMuted
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        recommendations.forEach { (label, recHex) ->
-                            val isRecSelected = selectedCompanionHex == recHex
-                            val chipBg = if (isEditingBackground) pickedColor else Color(recHex)
-                            val chipInk = if (isEditingBackground) Color(recHex) else pickedColor
+                        Text(
+                            text = if (isEditingBackground) "어울리는 추천 글씨색" else "어울리는 추천 배경색",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.foregroundMuted
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(0 to "자동", 1 to "라이트", 2 to "다크").forEach { (mode, lbl) ->
+                                RebookChip(
+                                    label = lbl,
+                                    selected = recommendToneMode == mode,
+                                    onClick = { recommendToneMode = mode }
+                                )
+                            }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        recommendations.chunked(2).forEach { rowItems ->
                             Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(chipBg)
-                                    .border(
-                                        width = if (isRecSelected) 2.dp else 1.dp,
-                                        color = if (isRecSelected) colors.accentPrimary else colors.borderStrong,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .clickable {
-                                        selectedCompanionHex = if (isRecSelected) null else recHex
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(
-                                    text = "Aa",
-                                    color = chipInk,
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                                Text(
-                                    text = label,
-                                    color = chipInk.copy(alpha = 0.85f),
-                                    style = MaterialTheme.typography.labelSmall
-                                )
+                                rowItems.forEach { (label, recHex) ->
+                                    val isRecSelected = selectedCompanionHex == recHex
+                                    val chipBg = if (isEditingBackground) pickedColor else Color(recHex)
+                                    val chipInk = if (isEditingBackground) Color(recHex) else pickedColor
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(chipBg)
+                                            .border(
+                                                width = if (isRecSelected) 2.dp else 1.dp,
+                                                color = if (isRecSelected) colors.accentPrimary else colors.borderStrong,
+                                                shape = RoundedCornerShape(8.dp)
+                                            )
+                                            .clickable {
+                                                selectedCompanionHex = if (isRecSelected) null else recHex
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(
+                                            text = "Aa",
+                                            color = chipInk,
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                        Text(
+                                            text = label,
+                                            color = chipInk.copy(alpha = 0.88f),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (rowItems.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
                             }
                         }
                     }
@@ -864,7 +890,8 @@ private fun wcagContrastRatio(hexA: Long, hexB: Long): Double {
 
 private fun recommendHarmoniousCompanionColors(
     baseHex: Long,
-    isBaseBackground: Boolean
+    isBaseBackground: Boolean,
+    toneMode: Int = 0 // 0 = Auto, 1 = Light, 2 = Dark
 ): List<Pair<String, Long>> {
     val hsv = FloatArray(3)
     AndroidColor.colorToHSV(baseHex.toInt(), hsv)
@@ -876,14 +903,21 @@ private fun recommendHarmoniousCompanionColors(
             .toLong() and 0xFFFFFFFFL
     }
 
+    val wantLightCompanion = when (toneMode) {
+        1 -> true
+        2 -> false
+        else -> if (isBaseBackground) baseLum <= 0.35 else baseLum < 0.35
+    }
+
     val candidates = if (isBaseBackground) {
-        if (baseLum > 0.35) {
+        if (!wantLightCompanion) {
             listOf(
                 "동일계열 잉크" to hsvHex(baseHue, 0.26f, 0.14f),
                 "딥 차콜" to 0xFF18181BL,
                 "웜 세피아" to 0xFF33261AL,
                 "딥 네이비" to 0xFF172554L,
-                "포레스트" to 0xFF143326L
+                "포레스트" to 0xFF143326L,
+                "에스프레소" to 0xFF2B1D14L
             )
         } else {
             listOf(
@@ -891,17 +925,19 @@ private fun recommendHarmoniousCompanionColors(
                 "클린 화이트" to 0xFFF4F4F5L,
                 "웜 크림" to 0xFFEDE3D2L,
                 "아이스 블루" to 0xFFDCE6F2L,
-                "세이지 미스트" to 0xFFD6EADFL
+                "세이지 미스트" to 0xFFD6EADFL,
+                "소프트 펄" to 0xFFE5E7EBL
             )
         }
     } else {
-        if (baseLum < 0.35) {
+        if (wantLightCompanion) {
             listOf(
                 "동일계열 페이퍼" to hsvHex(baseHue, 0.05f, 0.98f),
                 "퓨어 페이퍼" to 0xFFFCFCFBL,
                 "클래식 세피아" to 0xFFF6EFE2L,
                 "소프트 세이지" to 0xFFEDF6F0L,
-                "쿨 미스트" to 0xFFF0F4FAL
+                "쿨 미스트" to 0xFFF0F4FAL,
+                "웜 아이보리" to 0xFFFDF8EEL
             )
         } else {
             listOf(
@@ -909,7 +945,8 @@ private fun recommendHarmoniousCompanionColors(
                 "슬레이트" to 0xFF181A1FL,
                 "노드 미드나잇" to 0xFF242933L,
                 "에스프레소" to 0xFF1E1916L,
-                "AMOLED" to 0xFF09090BL
+                "AMOLED" to 0xFF09090BL,
+                "딥 포레스트" to 0xFF101F18L
             )
         }
     }

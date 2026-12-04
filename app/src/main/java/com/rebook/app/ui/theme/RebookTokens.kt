@@ -3,6 +3,8 @@ package com.rebook.app.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import com.rebook.app.domain.model.CustomThemePreset
 import com.rebook.app.domain.model.ReaderTheme
 
 /**
@@ -193,6 +195,47 @@ val AmoledRebookPalette = RebookPalette(
     chipBg = Color(0xFF121215),
     chipBorder = Color(0xFF27272A)
 )
+
+fun buildCustomRebookPalette(preset: CustomThemePreset): RebookPalette {
+    val bg = Color(preset.backgroundHex)
+    val fg = Color(preset.textHex)
+    val accent = Color(preset.accentHex)
+    val isDark = preset.isDark
+    val surface = if (isDark) lerp(bg, Color.White, 0.05f) else lerp(bg, Color.White, 0.45f)
+    val elevated = if (isDark) lerp(bg, Color.White, 0.09f) else lerp(bg, Color.White, 0.72f)
+    val muted = if (isDark) lerp(bg, Color.White, 0.08f) else lerp(bg, fg, 0.06f)
+    val borderSubtle = lerp(bg, fg, if (isDark) 0.16f else 0.12f)
+    val borderStrong = lerp(bg, fg, if (isDark) 0.28f else 0.22f)
+    val fgMuted = lerp(fg, bg, 0.28f)
+    val fgSubtle = lerp(fg, bg, 0.48f)
+    val onAccent = if (com.rebook.app.domain.model.CustomThemeCodec.isDarkColor(preset.accentHex)) {
+        Color(0xFFFAFAFA)
+    } else {
+        Color(0xFF111113)
+    }
+    return RebookPalette(
+        isDark = isDark,
+        canvas = bg,
+        surface = surface,
+        surfaceElevated = elevated,
+        surfaceMuted = muted,
+        borderSubtle = borderSubtle,
+        borderStrong = borderStrong,
+        foreground = fg,
+        foregroundMuted = fgMuted,
+        foregroundSubtle = fgSubtle,
+        accentPrimary = accent,
+        onAccentPrimary = onAccent,
+        statusSuccess = if (isDark) Color(0xFF34D399) else Color(0xFF059669),
+        statusSuccessBg = if (isDark) Color(0xFF064E3B) else Color(0xFFECFDF5),
+        statusWarning = if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706),
+        statusWarningBg = if (isDark) Color(0xFF451A03) else Color(0xFFFFFBEB),
+        statusError = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+        statusErrorBg = if (isDark) Color(0xFF450A0A) else Color(0xFFFEF2F2),
+        chipBg = muted,
+        chipBorder = borderSubtle
+    )
+}
 
 @Immutable
 data class ReaderSurfaceColors(

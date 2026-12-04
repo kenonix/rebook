@@ -7,6 +7,7 @@ import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
 import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
+import com.rebook.app.domain.model.CustomThemePreset
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReadingSession
 import kotlinx.coroutines.flow.SharingStarted
@@ -35,6 +36,8 @@ data class StatsUiState(
     val last7Days: List<DailyActivityPoint> = emptyList(),
     val recentSessions: List<ReadingSession> = emptyList(),
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val activeCustomAppThemeId: String? = null,
+    val customAppThemes: List<CustomThemePreset> = emptyList(),
     val appLanguage: AppLanguage = AppLanguage.KO,
     val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR
 )
@@ -48,8 +51,9 @@ class StatsViewModel(
         repository.sessionsFlow,
         repository.booksFlow,
         repository.allAnnotationsFlow,
-        preferences.settingsFlow
-    ) { sessions, books, annotations, settings ->
+        preferences.settingsFlow,
+        preferences.customAppThemesFlow
+    ) { sessions, books, annotations, settings, customAppThemes ->
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
 
@@ -86,6 +90,8 @@ class StatsViewModel(
             last7Days = last7,
             recentSessions = sessions.take(12),
             appThemeMode = settings.appThemeMode,
+            activeCustomAppThemeId = settings.activeCustomAppThemeId,
+            customAppThemes = customAppThemes,
             appLanguage = settings.appLanguage,
             pageTurnDirection = settings.pageTurnDirection
         )
@@ -103,7 +109,33 @@ class StatsViewModel(
 
     fun setAppTheme(mode: AppThemeMode) {
         viewModelScope.launch {
-            preferences.updateSettings { it.copy(appThemeMode = mode) }
+            preferences.updateSettings { it.copy(appThemeMode = mode, activeCustomAppThemeId = null) }
+        }
+    }
+
+    fun selectCustomAppTheme(id: String) {
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(activeCustomAppThemeId = id) }
+        }
+    }
+
+    fun saveCustomAppTheme(preset: CustomThemePreset) {
+        viewModelScope.launch {
+            preferences.saveCustomTheme(preset.copy(isAppTheme = true))
+            preferences.updateSettings { it.copy(activeCustomAppThemeId = preset.id) }
+        }
+    }
+
+    fun deleteCustomAppTheme(id: String) {
+        viewModelScope.launch {
+            preferences.deleteCustomTheme(id, isAppTheme = true)
+        }
+    }
+
+    fun importCustomAppThemes(json: String, onResult: (Int) -> Unit) {
+        viewModelScope.launch {
+            val count = preferences.importCustomThemes(json, isAppTheme = true)
+            onResult(count)
         }
     }
 

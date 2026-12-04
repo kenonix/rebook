@@ -98,6 +98,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -111,11 +112,14 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -131,6 +135,7 @@ import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
+import com.rebook.app.domain.model.VerticalAlignMode
 import com.rebook.app.reader.CustomFontManager
 import com.rebook.app.reader.PagePaginator
 import com.rebook.app.reader.TextFormatter
@@ -153,6 +158,7 @@ fun ReaderScreen(
     registerVolumeKeyHandler: (((Boolean) -> Boolean)?) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val customReaderThemes by viewModel.customReaderThemes.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val baseSurfaceColors = state.settings.readerTheme.toSurfaceColors()
     val surfaceColors = baseSurfaceColors.copy(
@@ -477,7 +483,33 @@ fun ReaderScreen(
         TextAlignMode.JUSTIFY -> TextAlign.Justify
     }
     val isRtl = state.effectivePageTurnDirection == PageTurnDirection.RTL
-    val letterSpacingSp = state.settings.letterSpacingSp.sp
+    val effectiveLetterSpacingSp = (state.settings.letterSpacingSp + if (state.settings.tightSpacing) -0.45f else 0f).sp
+    val effectiveLineHeightSp = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier * if (state.settings.tightSpacing) 0.90f else 1f).sp
+    val effectiveFontWeight = if (state.settings.textBold) FontWeight.Bold else FontWeight.Normal
+    val effectiveFontStyle = if (state.settings.textItalic) FontStyle.Italic else FontStyle.Normal
+    val effectiveTextDecoration = if (state.settings.textUnderline) TextDecoration.Underline else TextDecoration.None
+    val effectiveShadow = if (state.settings.textShadow) {
+        Shadow(
+            color = surfaceColors.ink.copy(alpha = if (surfaceColors.isDark) 0.45f else 0.26f),
+            offset = Offset(1.5f, 1.5f),
+            blurRadius = if (state.settings.textAntiAlias) 3f else 1f
+        )
+    } else null
+    val effectiveLineBreak = if (state.settings.breakByCharacter) {
+        LineBreak(
+            strategy = LineBreak.Strategy.Simple,
+            strictness = LineBreak.Strictness.Loose,
+            wordBreak = LineBreak.WordBreak.Default
+        )
+    } else {
+        LineBreak.Paragraph
+    }
+    val effectiveVerticalAlign = when (state.settings.verticalAlignMode) {
+        VerticalAlignMode.TOP -> Alignment.Top
+        VerticalAlignMode.CENTER -> Alignment.CenterVertically
+        VerticalAlignMode.BOTTOM -> Alignment.Bottom
+    }
+    val letterSpacingSp = effectiveLetterSpacingSp
 
     Box(
         modifier = Modifier
@@ -616,13 +648,14 @@ fun ReaderScreen(
                         }
                         val isSelectingThis = isScrollWindowActive && idx == activeScrollRange!!.first
 
-                        val formatted = remember(paragraph, state.settings.bionicReading, state.activeHighlightQuery, paraAnns, surfaceColors.isDark) {
+                        val formatted = remember(paragraph, state.settings.bionicReading, state.settings.breakByCharacter, state.activeHighlightQuery, paraAnns, surfaceColors.isDark) {
                             TextFormatter.formatParagraph(
                                 text = paragraph,
                                 bionicReading = state.settings.bionicReading,
                                 highlightQuery = state.activeHighlightQuery,
                                 annotations = paraAnns,
-                                isDarkSurface = surfaceColors.isDark
+                                isDarkSurface = surfaceColors.isDark,
+                                breakByCharacter = state.settings.breakByCharacter
                             )
                         }
 
@@ -660,11 +693,18 @@ fun ReaderScreen(
                                 Text(
                                     text = formatted,
                                     color = surfaceColors.ink,
-                                    fontFamily = fontFamily,
-                                    fontSize = state.settings.fontSizeSp.sp,
-                                    letterSpacing = letterSpacingSp,
-                                    lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
-                                    textAlign = textAlign,
+                                    style = TextStyle(
+                                        fontFamily = fontFamily,
+                                        fontSize = state.settings.fontSizeSp.sp,
+                                        fontWeight = effectiveFontWeight,
+                                        fontStyle = effectiveFontStyle,
+                                        textDecoration = effectiveTextDecoration,
+                                        shadow = effectiveShadow,
+                                        letterSpacing = letterSpacingSp,
+                                        lineHeight = effectiveLineHeightSp,
+                                        textAlign = textAlign,
+                                        lineBreak = effectiveLineBreak
+                                    ),
                                     onTextLayout = { layoutResult = it },
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -769,15 +809,25 @@ fun ReaderScreen(
                         fontFamily,
                         state.settings.fontSizeSp,
                         letterSpacingSp,
-                        state.settings.lineHeightMultiplier,
-                        textAlign
+                        effectiveLineHeightSp,
+                        textAlign,
+                        effectiveFontWeight,
+                        effectiveFontStyle,
+                        effectiveTextDecoration,
+                        effectiveShadow,
+                        effectiveLineBreak
                     ) {
                         TextStyle(
                             fontFamily = fontFamily,
                             fontSize = state.settings.fontSizeSp.sp,
+                            fontWeight = effectiveFontWeight,
+                            fontStyle = effectiveFontStyle,
+                            textDecoration = effectiveTextDecoration,
+                            shadow = effectiveShadow,
                             letterSpacing = letterSpacingSp,
-                            lineHeight = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier).sp,
-                            textAlign = textAlign
+                            lineHeight = effectiveLineHeightSp,
+                            textAlign = textAlign,
+                            lineBreak = effectiveLineBreak
                         )
                     }
                     val titleStyle = remember(fontFamily, state.settings.fontSizeSp) {
@@ -936,7 +986,10 @@ fun ReaderScreen(
                                 Column(
                                     modifier = (if (centerEachColumn) Modifier.width(columnWidthDp) else Modifier.fillMaxWidth())
                                         .fillMaxHeight(),
-                                    verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
+                                    verticalArrangement = Arrangement.spacedBy(
+                                        state.settings.paragraphSpacingDp.dp,
+                                        effectiveVerticalAlign
+                                    )
                                 ) {
                                     if (slotPage == null) return@Column
                                     if (slotPage.showChapterTitle) {
@@ -982,6 +1035,7 @@ fun ReaderScreen(
                                             val formatted = remember(
                                                 slice.text,
                                                 state.settings.bionicReading,
+                                                state.settings.breakByCharacter,
                                                 state.activeHighlightQuery,
                                                 paraAnns,
                                                 surfaceColors.isDark
@@ -991,7 +1045,8 @@ fun ReaderScreen(
                                                     bionicReading = state.settings.bionicReading,
                                                     highlightQuery = state.activeHighlightQuery,
                                                     annotations = paraAnns,
-                                                    isDarkSurface = surfaceColors.isDark
+                                                    isDarkSurface = surfaceColors.isDark,
+                                                    breakByCharacter = state.settings.breakByCharacter
                                                 )
                                             }
 
@@ -1537,8 +1592,12 @@ fun ReaderScreen(
         TypographySettingsSheet(
             settings = state.settings,
             customFonts = customFonts,
+            customReaderThemes = customReaderThemes,
             isAutoScrolling = state.isAutoScrolling,
             onUpdateSettings = viewModel::updateSettings,
+            onSaveCustomReaderTheme = viewModel::saveCustomReaderTheme,
+            onDeleteCustomReaderTheme = viewModel::deleteCustomReaderTheme,
+            onImportCustomReaderThemes = viewModel::importCustomReaderThemes,
             onImportFontFolder = { fontFolderPicker.launch(null) },
             onPickBackgroundImage = { bgImagePicker.launch(arrayOf("image/*")) },
             onClearBackgroundImage = viewModel::clearBackgroundImage,

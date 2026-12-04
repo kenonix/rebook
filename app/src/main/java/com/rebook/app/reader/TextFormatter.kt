@@ -63,15 +63,17 @@ object TextFormatter {
         highlightQuery: String = "",
         highlightBg: Color = Color(0x66F59E0B),
         annotations: List<BookAnnotation> = emptyList(),
-        isDarkSurface: Boolean = false
+        isDarkSurface: Boolean = false,
+        breakByCharacter: Boolean = false
     ): AnnotatedString {
+        val displayText = if (breakByCharacter) insertCharBreakOpportunities(text) else text
         if (!bionicReading && highlightQuery.isBlank() && annotations.isEmpty()) {
-            return AnnotatedString(text)
+            return AnnotatedString(displayText)
         }
 
         return buildAnnotatedString {
             if (bionicReading) {
-                val tokens = Regex("\\S+|\\s+").findAll(text)
+                val tokens = Regex("\\S+|\\s+").findAll(displayText)
                 for (token in tokens) {
                     val value = token.value
                     if (value.isBlank()) {
@@ -90,7 +92,7 @@ object TextFormatter {
                     }
                 }
             } else {
-                append(text)
+                append(displayText)
             }
 
             // Apply saved substring highlights (UNDERLINE is drawn as a colored stroke without block background fill)
@@ -98,30 +100,44 @@ object TextFormatter {
                 if (ann.type != AnnotationType.HIGHLIGHT && ann.type != AnnotationType.NOTE) {
                     continue
                 }
-                val excerpt = ann.excerpt.trim()
+                val excerpt = if (breakByCharacter) insertCharBreakOpportunities(ann.excerpt.trim()) else ann.excerpt.trim()
                 if (excerpt.isEmpty()) continue
-                val startIdx = text.indexOf(excerpt, ignoreCase = false)
+                val startIdx = displayText.indexOf(excerpt, ignoreCase = false)
                 val (s, e) = if (startIdx >= 0) {
-                    startIdx to (startIdx + excerpt.length).coerceAtMost(text.length)
+                    startIdx to (startIdx + excerpt.length).coerceAtMost(displayText.length)
                 } else {
-                    0 to text.length
+                    0 to displayText.length
                 }
                 val toneColor = Color(if (isDarkSurface) ann.tone.hexDark else ann.tone.hexLight)
                 addStyle(style = SpanStyle(background = toneColor), start = s, end = e)
             }
 
             if (highlightQuery.isNotBlank()) {
-                var start = text.indexOf(highlightQuery, ignoreCase = true)
+                val q = if (breakByCharacter) insertCharBreakOpportunities(highlightQuery) else highlightQuery
+                var start = displayText.indexOf(q, ignoreCase = true)
                 while (start >= 0) {
-                    val end = start + highlightQuery.length
+                    val end = start + q.length
                     addStyle(
                         style = SpanStyle(background = highlightBg, fontWeight = FontWeight.SemiBold),
                         start = start,
                         end = end
                     )
-                    start = text.indexOf(highlightQuery, startIndex = end, ignoreCase = true)
+                    start = displayText.indexOf(q, startIndex = end, ignoreCase = true)
                 }
             }
         }
+    }
+
+    fun insertCharBreakOpportunities(text: String): String {
+        if (text.length <= 1) return text
+        val sb = StringBuilder(text.length * 2)
+        for (i in text.indices) {
+            val ch = text[i]
+            sb.append(ch)
+            if (i + 1 < text.length && !ch.isWhitespace() && !text[i + 1].isWhitespace()) {
+                sb.append('\u200B')
+            }
+        }
+        return sb.toString()
     }
 }

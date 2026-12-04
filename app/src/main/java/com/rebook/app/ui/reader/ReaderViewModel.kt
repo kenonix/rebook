@@ -10,6 +10,7 @@ import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.Chapter
+import com.rebook.app.domain.model.CustomThemePreset
 import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderSettings
@@ -141,6 +142,38 @@ class ReaderViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = ReaderUiState()
     )
+
+    val customReaderThemes: StateFlow<List<CustomThemePreset>> = preferences.customReaderThemesFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList()
+        )
+
+    fun saveCustomReaderTheme(preset: CustomThemePreset) {
+        viewModelScope.launch {
+            preferences.saveCustomTheme(preset.copy(isAppTheme = false))
+            preferences.updateSettings {
+                it.copy(
+                    customBackgroundHex = preset.backgroundHex,
+                    customTextColorHex = preset.textHex
+                )
+            }
+        }
+    }
+
+    fun deleteCustomReaderTheme(id: String) {
+        viewModelScope.launch {
+            preferences.deleteCustomTheme(id, isAppTheme = false)
+        }
+    }
+
+    fun importCustomReaderThemes(json: String, onResult: (Int) -> Unit) {
+        viewModelScope.launch {
+            val count = preferences.importCustomThemes(json, isAppTheme = false)
+            onResult(count)
+        }
+    }
 
     private data class SearchAndError(
         val query: String,

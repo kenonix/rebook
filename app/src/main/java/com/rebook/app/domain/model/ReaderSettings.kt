@@ -48,6 +48,7 @@ enum class TextAlignMode(val label: String) {
 
 data class ReaderSettings(
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val activeCustomAppThemeId: String? = null,
     val appLanguage: AppLanguage = AppLanguage.KO,
     val readerTheme: ReaderTheme = ReaderTheme.PAPER,
     val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
@@ -77,6 +78,14 @@ data class ReaderSettings(
     val pdfLockedZoomScale: Float = 1f,
     val pdfAutoCropMargins: Boolean = false,
     val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
+    val textBold: Boolean = false,
+    val textItalic: Boolean = false,
+    val textUnderline: Boolean = false,
+    val textShadow: Boolean = false,
+    val textAntiAlias: Boolean = true,
+    val breakByCharacter: Boolean = false,
+    val tightSpacing: Boolean = false,
+    val verticalAlignMode: VerticalAlignMode = VerticalAlignMode.TOP,
     val brightness: Float = -1f, // -1f = system default
     val warmthAlpha: Float = 0f, // 0f..0.35f warm amber filter
     val keepScreenOn: Boolean = true,

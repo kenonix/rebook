@@ -1,8 +1,26 @@
 package com.rebook.app.ui.stats
 
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import com.rebook.app.ui.components.CustomThemeCreatorDialog
+import com.rebook.app.ui.components.ThemeImportDialog
+import com.rebook.app.ui.components.exportCustomThemes
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +67,9 @@ fun StatsScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = RebookTokens.colors
+    val context = LocalContext.current
+    var showAppThemeCreator by remember { mutableStateOf(false) }
+    var showAppThemeImport by remember { mutableStateOf(false) }
     val goalProgress = (state.todayMinutes.toFloat() / state.dailyGoalMinutes.coerceAtLeast(1)).coerceIn(0f, 1f)
 
     Column(
@@ -214,19 +235,103 @@ fun StatsScreen(
                         }
                         RebookDivider()
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(tr("앱 테마", "Workspace Theme"), style = MaterialTheme.typography.titleSmall)
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                AppThemeMode.entries.forEach { mode ->
+                                Text(tr("앱 테마", "Workspace Theme"), style = MaterialTheme.typography.titleSmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     RebookChip(
-                                        label = mode.localizedLabel(),
-                                        selected = state.appThemeMode == mode,
-                                        onClick = { viewModel.setAppTheme(mode) }
+                                        label = tr("만들기", "Create"),
+                                        leadingIcon = Icons.Outlined.Add,
+                                        onClick = { showAppThemeCreator = true }
                                     )
+                                    RebookChip(
+                                        label = tr("가져오기", "Import"),
+                                        leadingIcon = Icons.Outlined.Download,
+                                        onClick = { showAppThemeImport = true }
+                                    )
+                                    RebookChip(
+                                        label = tr("내보내기", "Export"),
+                                        leadingIcon = Icons.Outlined.IosShare,
+                                        onClick = {
+                                            exportCustomThemes(context, state.customAppThemes, "Rebook App Themes")
+                                        }
+                                    )
+                                }
+                            }
+                            // Built-in App Themes in clean 4-column grid (no cramped 1-line scroll)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                AppThemeMode.entries.chunked(4).forEach { rowModes ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        rowModes.forEach { mode ->
+                                            val isSel = state.activeCustomAppThemeId == null && state.appThemeMode == mode
+                                            Box(modifier = Modifier.weight(1f)) {
+                                                RebookChip(
+                                                    label = mode.localizedLabel(),
+                                                    selected = isSel,
+                                                    onClick = { viewModel.setAppTheme(mode) },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (state.customAppThemes.isNotEmpty()) {
+                                Text(
+                                    text = tr("내 커스텀 앱 테마", "My Custom App Themes"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.foregroundMuted
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    state.customAppThemes.chunked(2).forEach { rowPresets ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            rowPresets.forEach { preset ->
+                                                val isSel = state.activeCustomAppThemeId == preset.id
+                                                Row(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(Color(preset.backgroundHex))
+                                                        .border(
+                                                            if (isSel) 2.dp else 1.dp,
+                                                            if (isSel) colors.accentPrimary else colors.borderStrong,
+                                                            RoundedCornerShape(8.dp)
+                                                        )
+                                                        .clickable { viewModel.selectCustomAppTheme(preset.id) }
+                                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Text(
+                                                        text = preset.name,
+                                                        color = Color(preset.textHex),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        maxLines = 1
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.Close,
+                                                        contentDescription = "Delete",
+                                                        tint = Color(preset.textHex).copy(alpha = 0.7f),
+                                                        modifier = Modifier
+                                                            .size(14.dp)
+                                                            .clickable { viewModel.deleteCustomAppTheme(preset.id) }
+                                                    )
+                                                }
+                                            }
+                                            if (rowPresets.size == 1) {
+                                                Spacer(modifier = Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -316,6 +421,33 @@ fun StatsScreen(
                 }
             }
         }
+    }
+
+    if (showAppThemeCreator) {
+        CustomThemeCreatorDialog(
+            isAppTheme = true,
+            initialBgHex = colors.canvas.toArgb().toLong() and 0xFFFFFFFFL,
+            initialTextHex = colors.foreground.toArgb().toLong() and 0xFFFFFFFFL,
+            initialAccentHex = colors.accentPrimary.toArgb().toLong() and 0xFFFFFFFFL,
+            onSave = { preset -> viewModel.saveCustomAppTheme(preset) },
+            onDismiss = { showAppThemeCreator = false }
+        )
+    }
+
+    if (showAppThemeImport) {
+        ThemeImportDialog(
+            title = tr("앱 테마 가져오기 (JSON)", "Import App Theme (JSON)"),
+            onImportJson = { json ->
+                viewModel.importCustomAppThemes(json) { count ->
+                    Toast.makeText(
+                        context,
+                        if (count > 0) "${count}개 테마를 가져왔습니다" else "유효한 테마 JSON이 아닙니다",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onDismiss = { showAppThemeImport = false }
+        )
     }
 }
 

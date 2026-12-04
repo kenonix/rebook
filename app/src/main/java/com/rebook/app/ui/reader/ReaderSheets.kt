@@ -47,17 +47,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import android.widget.Toast
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.BookAnnotation
+import com.rebook.app.domain.model.CustomThemePreset
 import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
@@ -65,14 +73,18 @@ import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.ReaderTheme
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
+import com.rebook.app.domain.model.VerticalAlignMode
 import com.rebook.app.reader.CustomFontItem
 import com.rebook.app.reader.TtsState
+import com.rebook.app.ui.components.CustomThemeCreatorDialog
 import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookCard
 import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookExpandableSection
 import com.rebook.app.ui.components.RebookSectionHeader
+import com.rebook.app.ui.components.ThemeImportDialog
+import com.rebook.app.ui.components.exportCustomThemes
 import com.rebook.app.ui.i18n.localizedLabel
 import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
@@ -84,8 +96,12 @@ import kotlin.math.roundToInt
 fun TypographySettingsSheet(
     settings: ReaderSettings,
     customFonts: List<CustomFontItem>,
+    customReaderThemes: List<CustomThemePreset> = emptyList(),
     isAutoScrolling: Boolean,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
+    onSaveCustomReaderTheme: (CustomThemePreset) -> Unit = {},
+    onDeleteCustomReaderTheme: (String) -> Unit = {},
+    onImportCustomReaderThemes: (String, (Int) -> Unit) -> Unit = { _, _ -> },
     onImportFontFolder: () -> Unit,
     onPickBackgroundImage: () -> Unit,
     onClearBackgroundImage: () -> Unit,
@@ -93,6 +109,9 @@ fun TypographySettingsSheet(
     onDismiss: () -> Unit
 ) {
     val colors = RebookTokens.colors
+    val context = LocalContext.current
+    var showReaderThemeCreator by remember { mutableStateOf(false) }
+    var showReaderThemeImport by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = colors.surface,
@@ -293,6 +312,121 @@ fun TypographySettingsSheet(
                 )
             }
 
+            // Custom Reader Themes (Create / Save / Apply / Delete / Import / Export)
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(tr("내 책 테마", "Custom Reader Themes"), style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            RebookChip(
+                                label = tr("만들기", "Create"),
+                                leadingIcon = Icons.Outlined.Add,
+                                onClick = { showReaderThemeCreator = true }
+                            )
+                            RebookChip(
+                                label = tr("가져오기", "Import"),
+                                leadingIcon = Icons.Outlined.Download,
+                                onClick = { showReaderThemeImport = true }
+                            )
+                            RebookChip(
+                                label = tr("내보내기", "Export"),
+                                leadingIcon = Icons.Outlined.IosShare,
+                                onClick = { exportCustomThemes(context, customReaderThemes, "Rebook Reader Themes") }
+                            )
+                        }
+                    }
+                    if (customReaderThemes.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            customReaderThemes.chunked(2).forEach { rowPresets ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    rowPresets.forEach { preset ->
+                                        val isSel = settings.customBackgroundHex == preset.backgroundHex &&
+                                            settings.customTextColorHex == preset.textHex
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(Color(preset.backgroundHex))
+                                                .border(
+                                                    if (isSel) 2.dp else 1.dp,
+                                                    if (isSel) colors.accentPrimary else colors.borderStrong,
+                                                    RoundedCornerShape(8.dp)
+                                                )
+                                                .clickable {
+                                                    onUpdateSettings {
+                                                        it.copy(
+                                                            customBackgroundHex = preset.backgroundHex,
+                                                            customTextColorHex = preset.textHex
+                                                        )
+                                                    }
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = preset.name,
+                                                color = Color(preset.textHex),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Outlined.Close,
+                                                contentDescription = "Delete",
+                                                tint = Color(preset.textHex).copy(alpha = 0.7f),
+                                                modifier = Modifier
+                                                    .size(14.dp)
+                                                    .clickable { onDeleteCustomReaderTheme(preset.id) }
+                                            )
+                                        }
+                                    }
+                                    if (rowPresets.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showReaderThemeCreator) {
+                CustomThemeCreatorDialog(
+                    isAppTheme = false,
+                    initialBgHex = effectiveBgHex,
+                    initialTextHex = effectiveInkHex,
+                    onSave = { preset -> onSaveCustomReaderTheme(preset) },
+                    onDismiss = { showReaderThemeCreator = false }
+                )
+            }
+
+            if (showReaderThemeImport) {
+                ThemeImportDialog(
+                    title = tr("책 테마 가져오기 (JSON)", "Import Reader Theme (JSON)"),
+                    onImportJson = { json ->
+                        onImportCustomReaderThemes(json) { count ->
+                            Toast.makeText(
+                                context,
+                                if (count > 0) "${count}개 책 테마를 가져왔습니다" else "유효한 테마 JSON이 아닙니다",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onDismiss = { showReaderThemeImport = false }
+                )
+            }
+
             // Font Picker Launcher (dedicated modal for 160+ fonts) & Reading Mode
             var showFontPicker by remember { mutableStateOf(false) }
             var showMarginDialog by remember { mutableStateOf(false) }
@@ -426,10 +560,11 @@ fun TypographySettingsSheet(
                     )
                     RebookDivider()
                     SliderRow(
-                        label = "문단 간격",
+                        label = tr("문단 간격", "Paragraph Spacing"),
                         valueText = "${settings.paragraphSpacingDp.roundToInt()} dp",
-                        value = settings.paragraphSpacingDp,
-                        range = 0f..40f,
+                        value = settings.paragraphSpacingDp.coerceIn(0f, 200f),
+                        range = 0f..200f,
+                        step = 1f,
                         onValueChange = { v -> onUpdateSettings { it.copy(paragraphSpacingDp = v) } }
                     )
                     RebookDivider()
@@ -481,6 +616,92 @@ fun TypographySettingsSheet(
                         range = 0.05f..1f,
                         onValueChange = { v -> onUpdateSettings { it.copy(brightness = v) } }
                     )
+                }
+            }
+
+            // Text Style & Typesetting Options (9 controls)
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = tr("텍스트 스타일 · 정렬", "Text Style & Typesetting"),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.foreground
+                    )
+                    // 2-row quick style chips (굵게 / 기울임꼴 / 밑줄 / 그림자)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        RebookChip(
+                            label = tr("굵게", "Bold"),
+                            selected = settings.textBold,
+                            onClick = { onUpdateSettings { it.copy(textBold = !it.textBold) } },
+                            modifier = Modifier.weight(1f)
+                        )
+                        RebookChip(
+                            label = tr("기울임꼴", "Italic"),
+                            selected = settings.textItalic,
+                            onClick = { onUpdateSettings { it.copy(textItalic = !it.textItalic) } },
+                            modifier = Modifier.weight(1f)
+                        )
+                        RebookChip(
+                            label = tr("밑줄", "Underline"),
+                            selected = settings.textUnderline,
+                            onClick = { onUpdateSettings { it.copy(textUnderline = !it.textUnderline) } },
+                            modifier = Modifier.weight(1f)
+                        )
+                        RebookChip(
+                            label = tr("그림자", "Shadow"),
+                            selected = settings.textShadow,
+                            onClick = { onUpdateSettings { it.copy(textShadow = !it.textShadow) } },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    RebookDivider()
+                    ToggleRow(
+                        label = tr("부드럽게 (안티에일리어싱)", "Smooth Text (Anti-Aliasing)"),
+                        checked = settings.textAntiAlias,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(textAntiAlias = v) } }
+                    )
+                    ToggleRow(
+                        label = tr("텍스트 양쪽 정렬", "Justify Text"),
+                        checked = settings.textAlignMode == TextAlignMode.JUSTIFY,
+                        onCheckedChange = { v ->
+                            onUpdateSettings {
+                                it.copy(textAlignMode = if (v) TextAlignMode.JUSTIFY else TextAlignMode.LEFT)
+                            }
+                        }
+                    )
+                    ToggleRow(
+                        label = tr("단어가 아닌 글자 단위로 줄 나누기", "Break Lines by Character"),
+                        checked = settings.breakByCharacter,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(breakByCharacter = v) } }
+                    )
+                    ToggleRow(
+                        label = tr("촘촘하게 정렬", "Compact / Tight Spacing"),
+                        checked = settings.tightSpacing,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(tightSpacing = v) } }
+                    )
+                    RebookDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(tr("텍스트 세로 정렬", "Vertical Alignment"), style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            VerticalAlignMode.entries.forEach { vAlign ->
+                                RebookChip(
+                                    label = tr(vAlign.labelKo, vAlign.labelEn),
+                                    selected = settings.verticalAlignMode == vAlign,
+                                    onClick = { onUpdateSettings { it.copy(verticalAlignMode = vAlign) } }
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -588,8 +809,9 @@ fun TypographySettingsSheet(
                     SliderRow(
                         label = tr("문단 간격", "Paragraph Gap"),
                         valueText = "${settings.paragraphSpacingDp.roundToInt()} dp",
-                        value = settings.paragraphSpacingDp,
-                        range = 0f..40f,
+                        value = settings.paragraphSpacingDp.coerceIn(0f, 200f),
+                        range = 0f..200f,
+                        step = 1f,
                         onValueChange = { v -> onUpdateSettings { it.copy(paragraphSpacingDp = v) } }
                     )
                     SliderRow(
@@ -1145,9 +1367,18 @@ private fun SliderRow(
     valueText: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    step: Float? = null,
     onValueChange: (Float) -> Unit
 ) {
     val colors = RebookTokens.colors
+    val span = (range.endInclusive - range.start).coerceAtLeast(0.01f)
+    val effectiveStep = step ?: when {
+        span <= 1.0f -> 0.05f
+        span <= 5.0f -> 0.1f
+        else -> 1f
+    }
+    val clamped = value.coerceIn(range.start, range.endInclusive)
+
     Column {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1157,11 +1388,54 @@ private fun SliderRow(
             Text(label, style = MaterialTheme.typography.bodyMedium, color = colors.foreground)
             Text(valueText, style = MaterialTheme.typography.labelMedium, color = colors.foregroundMuted)
         }
-        Slider(
-            value = value.coerceIn(range.start, range.endInclusive),
-            onValueChange = onValueChange,
-            valueRange = range
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceMuted)
+                    .border(1.dp, colors.borderSubtle, CircleShape)
+                    .clickable {
+                        onValueChange((clamped - effectiveStep).coerceIn(range.start, range.endInclusive))
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Remove,
+                    contentDescription = "Decrease",
+                    tint = colors.foreground,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Slider(
+                value = clamped,
+                onValueChange = onValueChange,
+                valueRange = range,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceMuted)
+                    .border(1.dp, colors.borderSubtle, CircleShape)
+                    .clickable {
+                        onValueChange((clamped + effectiveStep).coerceIn(range.start, range.endInclusive))
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Add,
+                    contentDescription = "Increase",
+                    tint = colors.foreground,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
     }
 }
 

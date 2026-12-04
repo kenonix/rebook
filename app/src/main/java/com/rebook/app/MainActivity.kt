@@ -30,7 +30,14 @@ class MainActivity : ComponentActivity() {
             val settings by container.preferencesRepository.settingsFlow.collectAsStateWithLifecycle(
                 initialValue = ReaderSettings()
             )
-            RebookTheme(appThemeMode = settings.appThemeMode) {
+            val customAppThemes by container.preferencesRepository.customAppThemesFlow.collectAsStateWithLifecycle(
+                initialValue = emptyList()
+            )
+            val activeCustomTheme = customAppThemes.firstOrNull { it.id == settings.activeCustomAppThemeId }
+            RebookTheme(
+                appThemeMode = settings.appThemeMode,
+                customAppTheme = activeCustomTheme
+            ) {
                 RebookNavHost(
                     container = container,
                     incomingUri = incomingUriState.value,

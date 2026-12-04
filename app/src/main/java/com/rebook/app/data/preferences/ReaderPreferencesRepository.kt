@@ -14,12 +14,15 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.first
 import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
+import com.rebook.app.domain.model.CustomThemeCodec
+import com.rebook.app.domain.model.CustomThemePreset
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.ReaderTheme
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
+import com.rebook.app.domain.model.VerticalAlignMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -29,6 +32,9 @@ class ReaderPreferencesRepository(private val context: Context) {
 
     private object Keys {
         val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
+        val ACTIVE_CUSTOM_APP_THEME_ID = stringPreferencesKey("active_custom_app_theme_id")
+        val CUSTOM_APP_THEMES_JSON = stringPreferencesKey("custom_app_themes_json")
+        val CUSTOM_READER_THEMES_JSON = stringPreferencesKey("custom_reader_themes_json")
         val APP_LANGUAGE = stringPreferencesKey("app_language")
         val READER_THEME = stringPreferencesKey("reader_theme")
         val FONT_FAMILY = stringPreferencesKey("font_family")
@@ -58,6 +64,14 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PDF_LOCKED_ZOOM_SCALE = floatPreferencesKey("pdf_locked_zoom_scale")
         val PDF_AUTO_CROP_MARGINS = booleanPreferencesKey("pdf_auto_crop_margins")
         val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
+        val TEXT_BOLD = booleanPreferencesKey("text_bold")
+        val TEXT_ITALIC = booleanPreferencesKey("text_italic")
+        val TEXT_UNDERLINE = booleanPreferencesKey("text_underline")
+        val TEXT_SHADOW = booleanPreferencesKey("text_shadow")
+        val TEXT_ANTI_ALIAS = booleanPreferencesKey("text_anti_alias")
+        val BREAK_BY_CHARACTER = booleanPreferencesKey("break_by_character")
+        val TIGHT_SPACING = booleanPreferencesKey("tight_spacing")
+        val VERTICAL_ALIGN_MODE = stringPreferencesKey("vertical_align_mode")
         val BRIGHTNESS = floatPreferencesKey("brightness")
         val WARMTH_ALPHA = floatPreferencesKey("warmth_alpha")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
@@ -82,10 +96,55 @@ class ReaderPreferencesRepository(private val context: Context) {
         return context.dataStore.data.first()[Keys.IMPORTED_FOLDER_URIS].orEmpty()
     }
 
+    val customAppThemesFlow: Flow<List<CustomThemePreset>> = context.dataStore.data.map { prefs ->
+        CustomThemeCodec.decodeList(prefs[Keys.CUSTOM_APP_THEMES_JSON].orEmpty(), defaultIsAppTheme = true)
+    }
+
+    val customReaderThemesFlow: Flow<List<CustomThemePreset>> = context.dataStore.data.map { prefs ->
+        CustomThemeCodec.decodeList(prefs[Keys.CUSTOM_READER_THEMES_JSON].orEmpty(), defaultIsAppTheme = false)
+    }
+
+    suspend fun saveCustomTheme(preset: CustomThemePreset) {
+        val key = if (preset.isAppTheme) Keys.CUSTOM_APP_THEMES_JSON else Keys.CUSTOM_READER_THEMES_JSON
+        context.dataStore.edit { prefs ->
+            val list = CustomThemeCodec.decodeList(prefs[key].orEmpty(), preset.isAppTheme).toMutableList()
+            val idx = list.indexOfFirst { it.id == preset.id || it.name.equals(preset.name, ignoreCase = true) }
+            if (idx >= 0) list[idx] = preset else list.add(preset)
+            prefs[key] = CustomThemeCodec.encodeList(list)
+        }
+    }
+
+    suspend fun deleteCustomTheme(id: String, isAppTheme: Boolean) {
+        val key = if (isAppTheme) Keys.CUSTOM_APP_THEMES_JSON else Keys.CUSTOM_READER_THEMES_JSON
+        context.dataStore.edit { prefs ->
+            val list = CustomThemeCodec.decodeList(prefs[key].orEmpty(), isAppTheme).filterNot { it.id == id }
+            prefs[key] = CustomThemeCodec.encodeList(list)
+            if (isAppTheme && prefs[Keys.ACTIVE_CUSTOM_APP_THEME_ID] == id) {
+                prefs.remove(Keys.ACTIVE_CUSTOM_APP_THEME_ID)
+            }
+        }
+    }
+
+    suspend fun importCustomThemes(json: String, isAppTheme: Boolean): Int {
+        val parsed = CustomThemeCodec.decodeList(json, isAppTheme).map { it.copy(isAppTheme = isAppTheme) }
+        if (parsed.isEmpty()) return 0
+        val key = if (isAppTheme) Keys.CUSTOM_APP_THEMES_JSON else Keys.CUSTOM_READER_THEMES_JSON
+        context.dataStore.edit { prefs ->
+            val list = CustomThemeCodec.decodeList(prefs[key].orEmpty(), isAppTheme).toMutableList()
+            parsed.forEach { incoming ->
+                val idx = list.indexOfFirst { it.name.equals(incoming.name, ignoreCase = true) }
+                if (idx >= 0) list[idx] = incoming else list.add(incoming)
+            }
+            prefs[key] = CustomThemeCodec.encodeList(list)
+        }
+        return parsed.size
+    }
+
     val settingsFlow: Flow<ReaderSettings> = context.dataStore.data.map { prefs ->
         ReaderSettings(
             appThemeMode = prefs[Keys.APP_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
                 ?: AppThemeMode.SYSTEM,
+            activeCustomAppThemeId = prefs[Keys.ACTIVE_CUSTOM_APP_THEME_ID]?.ifBlank { null },
             appLanguage = prefs[Keys.APP_LANGUAGE]?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
                 ?: AppLanguage.KO,
             readerTheme = prefs[Keys.READER_THEME]?.let { runCatching { ReaderTheme.valueOf(it) }.getOrNull() }
@@ -121,6 +180,15 @@ class ReaderPreferencesRepository(private val context: Context) {
             pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
             textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                 ?: TextAlignMode.LEFT,
+            textBold = prefs[Keys.TEXT_BOLD] ?: false,
+            textItalic = prefs[Keys.TEXT_ITALIC] ?: false,
+            textUnderline = prefs[Keys.TEXT_UNDERLINE] ?: false,
+            textShadow = prefs[Keys.TEXT_SHADOW] ?: false,
+            textAntiAlias = prefs[Keys.TEXT_ANTI_ALIAS] ?: true,
+            breakByCharacter = prefs[Keys.BREAK_BY_CHARACTER] ?: false,
+            tightSpacing = prefs[Keys.TIGHT_SPACING] ?: false,
+            verticalAlignMode = prefs[Keys.VERTICAL_ALIGN_MODE]?.let { runCatching { VerticalAlignMode.valueOf(it) }.getOrNull() }
+                ?: VerticalAlignMode.TOP,
             brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
             warmthAlpha = prefs[Keys.WARMTH_ALPHA] ?: 0f,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
@@ -139,6 +207,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             val current = ReaderSettings(
                 appThemeMode = prefs[Keys.APP_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
                     ?: AppThemeMode.SYSTEM,
+                activeCustomAppThemeId = prefs[Keys.ACTIVE_CUSTOM_APP_THEME_ID]?.ifBlank { null },
                 appLanguage = prefs[Keys.APP_LANGUAGE]?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() }
                     ?: AppLanguage.KO,
                 readerTheme = prefs[Keys.READER_THEME]?.let { runCatching { ReaderTheme.valueOf(it) }.getOrNull() }
@@ -174,6 +243,15 @@ class ReaderPreferencesRepository(private val context: Context) {
                 pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
                 textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                     ?: TextAlignMode.LEFT,
+                textBold = prefs[Keys.TEXT_BOLD] ?: false,
+                textItalic = prefs[Keys.TEXT_ITALIC] ?: false,
+                textUnderline = prefs[Keys.TEXT_UNDERLINE] ?: false,
+                textShadow = prefs[Keys.TEXT_SHADOW] ?: false,
+                textAntiAlias = prefs[Keys.TEXT_ANTI_ALIAS] ?: true,
+                breakByCharacter = prefs[Keys.BREAK_BY_CHARACTER] ?: false,
+                tightSpacing = prefs[Keys.TIGHT_SPACING] ?: false,
+                verticalAlignMode = prefs[Keys.VERTICAL_ALIGN_MODE]?.let { runCatching { VerticalAlignMode.valueOf(it) }.getOrNull() }
+                    ?: VerticalAlignMode.TOP,
                 brightness = prefs[Keys.BRIGHTNESS] ?: -1f,
                 warmthAlpha = prefs[Keys.WARMTH_ALPHA] ?: 0f,
                 keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
@@ -187,6 +265,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             )
             val updated = transform(current)
             prefs[Keys.APP_THEME_MODE] = updated.appThemeMode.name
+            if (!updated.activeCustomAppThemeId.isNullOrBlank()) prefs[Keys.ACTIVE_CUSTOM_APP_THEME_ID] = updated.activeCustomAppThemeId
+            else prefs.remove(Keys.ACTIVE_CUSTOM_APP_THEME_ID)
             prefs[Keys.APP_LANGUAGE] = updated.appLanguage.name
             prefs[Keys.READER_THEME] = updated.readerTheme.name
             prefs[Keys.FONT_FAMILY] = updated.fontFamily.name
@@ -220,6 +300,14 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PDF_LOCKED_ZOOM_SCALE] = updated.pdfLockedZoomScale
             prefs[Keys.PDF_AUTO_CROP_MARGINS] = updated.pdfAutoCropMargins
             prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
+            prefs[Keys.TEXT_BOLD] = updated.textBold
+            prefs[Keys.TEXT_ITALIC] = updated.textItalic
+            prefs[Keys.TEXT_UNDERLINE] = updated.textUnderline
+            prefs[Keys.TEXT_SHADOW] = updated.textShadow
+            prefs[Keys.TEXT_ANTI_ALIAS] = updated.textAntiAlias
+            prefs[Keys.BREAK_BY_CHARACTER] = updated.breakByCharacter
+            prefs[Keys.TIGHT_SPACING] = updated.tightSpacing
+            prefs[Keys.VERTICAL_ALIGN_MODE] = updated.verticalAlignMode.name
             prefs[Keys.BRIGHTNESS] = updated.brightness
             prefs[Keys.WARMTH_ALPHA] = updated.warmthAlpha
             prefs[Keys.KEEP_SCREEN_ON] = updated.keepScreenOn
