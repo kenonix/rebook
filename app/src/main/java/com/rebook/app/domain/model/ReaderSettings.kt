@@ -95,5 +95,9 @@ data class ReaderSettings(
     val autoScrollSpeed: Float = 1.0f, // 0.5x..3.0x
     val ttsRate: Float = 1.0f,
     val ttsPitch: Float = 1.0f,
-    val dailyGoalMinutes: Int = 30
+    val dailyGoalMinutes: Int = 30,
+    val libraryLayout: LibraryLayout = LibraryLayout.LIST,
+    val libraryDensity: ViewDensity = ViewDensity.MEDIUM,
+    val librarySort: LibrarySort = LibrarySort.RECENT,
+    val libraryFolderTreeMode: Boolean = true
 )

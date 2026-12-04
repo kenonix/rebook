@@ -95,6 +95,7 @@ import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.ReaderSurfaceColors
+import com.rebook.app.ui.theme.RebookTokens
 
 private val INVERT_COLOR_MATRIX = ColorMatrix(
     floatArrayOf(
@@ -131,6 +132,7 @@ fun PdfReaderContent(
     registerVolumeKeyHandler: (((Boolean) -> Boolean)?) -> Unit
 ) {
     val context = LocalContext.current
+    val appColors = RebookTokens.colors
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val isRtl = pageTurnDirection == PageTurnDirection.RTL
@@ -634,7 +636,7 @@ fun PdfReaderContent(
             }
         }
 
-        // Top HUD
+        // Top HUD (follows App Theme)
         AnimatedVisibility(
             visible = showHud,
             enter = slideInVertically { -it } + fadeIn(),
@@ -644,7 +646,7 @@ fun PdfReaderContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(surfaceColors.chromeSurface.copy(alpha = 0.96f))
+                    .background(appColors.surface.copy(alpha = 0.96f))
                     .statusBarsPadding()
             ) {
                 Row(
@@ -657,13 +659,13 @@ fun PdfReaderContent(
                         Icon(
                             imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = "Back",
-                            tint = surfaceColors.ink
+                            tint = appColors.foreground
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = book.title,
-                            color = surfaceColors.ink,
+                            color = appColors.foreground,
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -675,7 +677,7 @@ fun PdfReaderContent(
                         }
                         Text(
                             text = label,
-                            color = surfaceColors.mutedInk,
+                            color = appColors.foregroundMuted,
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -688,7 +690,7 @@ fun PdfReaderContent(
                         Icon(
                             Icons.Outlined.PushPin,
                             contentDescription = tr("임시 북마크", "Temp bookmark"),
-                            tint = if (tempBookmarkPage == currentPage) Color(0xFFD97706) else surfaceColors.ink,
+                            tint = if (tempBookmarkPage == currentPage) Color(0xFFD97706) else appColors.foreground,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -707,7 +709,7 @@ fun PdfReaderContent(
                         Icon(
                             imageVector = if (zoomLocked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
                             contentDescription = tr("확대 잠금", "Zoom lock"),
-                            tint = if (zoomLocked) Color(0xFFD97706) else surfaceColors.ink,
+                            tint = if (zoomLocked) Color(0xFFD97706) else appColors.foreground,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -720,7 +722,7 @@ fun PdfReaderContent(
                         Icon(
                             imageVector = Icons.Outlined.Crop,
                             contentDescription = tr("여백 자동 제거", "Auto crop margins"),
-                            tint = if (autoCropMargins) Color(0xFFD97706) else surfaceColors.ink,
+                            tint = if (autoCropMargins) Color(0xFFD97706) else appColors.foreground,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -728,7 +730,7 @@ fun PdfReaderContent(
                         Icon(
                             Icons.Outlined.BorderColor,
                             contentDescription = tr("밑줄 블록", "Underline block"),
-                            tint = if (underlinePenMode) Color(0xFFD97706) else surfaceColors.ink,
+                            tint = if (underlinePenMode) Color(0xFFD97706) else appColors.foreground,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -736,7 +738,7 @@ fun PdfReaderContent(
                         Icon(
                             Icons.Outlined.StickyNote2,
                             contentDescription = tr("포스트잇", "Post-it note"),
-                            tint = surfaceColors.ink,
+                            tint = appColors.foreground,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -744,7 +746,7 @@ fun PdfReaderContent(
                         Icon(
                             imageVector = if (isTwoPageSpread) Icons.Outlined.AutoStories else Icons.Outlined.CropPortrait,
                             contentDescription = "Toggle 1P / 2P",
-                            tint = surfaceColors.ink,
+                            tint = appColors.foreground,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -755,7 +757,7 @@ fun PdfReaderContent(
                         Icon(
                             Icons.Outlined.Contrast,
                             contentDescription = tr("색상 반전", "Invert colors"),
-                            tint = if (invertNight) Color(0xFFD97706) else surfaceColors.ink,
+                            tint = if (invertNight) Color(0xFFD97706) else appColors.foreground,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -764,7 +766,7 @@ fun PdfReaderContent(
             }
         }
 
-        // Bottom Page Scrubber HUD
+        // Bottom Page Scrubber HUD (follows App Theme)
         AnimatedVisibility(
             visible = showHud && pageCount > 1,
             enter = slideInVertically { it } + fadeIn(),
@@ -774,7 +776,7 @@ fun PdfReaderContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(surfaceColors.chromeSurface.copy(alpha = 0.96f))
+                    .background(appColors.surface.copy(alpha = 0.96f))
                     .navigationBarsPadding()
             ) {
                 RebookDivider()
@@ -800,9 +802,9 @@ fun PdfReaderContent(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             RebookBadge(
                                 text = if (isRtl) tr("← 좌넘김", "← RTL") else tr("우넘김 →", "LTR →"),
-                                textColor = surfaceColors.ink,
-                                backgroundColor = surfaceColors.background,
-                                borderColor = surfaceColors.chromeBorder,
+                                textColor = appColors.foreground,
+                                backgroundColor = appColors.surfaceMuted,
+                                borderColor = appColors.borderSubtle,
                                 modifier = Modifier.clickable(onClick = onTogglePageTurnDirection)
                             )
                             IconButton(
@@ -814,7 +816,7 @@ fun PdfReaderContent(
                                 },
                                 modifier = Modifier.size(28.dp)
                             ) {
-                                Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = surfaceColors.ink, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = appColors.foreground, modifier = Modifier.size(18.dp))
                             }
                             IconButton(
                                 onClick = {
@@ -824,7 +826,7 @@ fun PdfReaderContent(
                                 },
                                 modifier = Modifier.size(28.dp)
                             ) {
-                                Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = surfaceColors.ink, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = appColors.foreground, modifier = Modifier.size(18.dp))
                             }
                         }
                         RebookChip(

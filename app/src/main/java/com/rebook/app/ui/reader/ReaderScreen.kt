@@ -144,6 +144,7 @@ import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookProgressBar
 import com.rebook.app.ui.i18n.tr
+import com.rebook.app.ui.theme.RebookTokens
 import com.rebook.app.ui.theme.toSurfaceColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -159,6 +160,7 @@ fun ReaderScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val customReaderThemes by viewModel.customReaderThemes.collectAsStateWithLifecycle()
+    val appColors = RebookTokens.colors
     val context = LocalContext.current
     val baseSurfaceColors = state.settings.readerTheme.toSurfaceColors()
     val surfaceColors = baseSurfaceColors.copy(
@@ -1319,7 +1321,7 @@ fun ReaderScreen(
                 }
             }
 
-            // Top Rebook HUD
+            // Top Rebook HUD (follows App Theme)
             AnimatedVisibility(
                 visible = showHud,
                 enter = slideInVertically { -it } + fadeIn(),
@@ -1329,7 +1331,7 @@ fun ReaderScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(surfaceColors.chromeSurface.copy(alpha = 0.96f))
+                        .background(appColors.surface.copy(alpha = 0.96f))
                         .statusBarsPadding()
                 ) {
                     Row(
@@ -1345,37 +1347,37 @@ fun ReaderScreen(
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                                 contentDescription = "Back",
-                                tint = surfaceColors.ink
+                                tint = appColors.foreground
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = state.book?.title.orEmpty(),
-                                color = surfaceColors.ink,
+                                color = appColors.foreground,
                                 style = MaterialTheme.typography.titleSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = "Ch ${state.currentChapterIndex + 1}/${state.chapters.size} · ${(state.overallProgress * 100).toInt()}%",
-                                color = surfaceColors.mutedInk,
+                                color = appColors.foregroundMuted,
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
                         RebookBadge(
-                            text = if (isRtl) "← 좌넘김" else "우넘김 →",
-                            textColor = surfaceColors.ink,
-                            backgroundColor = surfaceColors.background,
-                            borderColor = surfaceColors.chromeBorder,
+                            text = if (isRtl) tr("← 좌넘김", "← RTL") else tr("우넘김 →", "LTR →"),
+                            textColor = appColors.foreground,
+                            backgroundColor = appColors.surfaceMuted,
+                            borderColor = appColors.borderSubtle,
                             modifier = Modifier
                                 .padding(end = 2.dp)
                                 .clickable(onClick = viewModel::toggleBookPageTurnDirection)
                         )
                         IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Outlined.StickyNote2, contentDescription = "Post-it", tint = surfaceColors.ink, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Outlined.StickyNote2, contentDescription = "Post-it", tint = appColors.foreground, modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = { showSearchDialog = true }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Outlined.Search, contentDescription = "Search", tint = surfaceColors.ink, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Outlined.Search, contentDescription = "Search", tint = appColors.foreground, modifier = Modifier.size(20.dp))
                         }
                         IconButton(
                             onClick = {
@@ -1388,7 +1390,7 @@ fun ReaderScreen(
                             Icon(
                                 imageVector = Icons.Outlined.PushPin,
                                 contentDescription = tr("임시 북마크", "Temp bookmark"),
-                                tint = if (isPinnedHere) Color(0xFFD97706) else surfaceColors.ink,
+                                tint = if (isPinnedHere) Color(0xFFD97706) else appColors.foreground,
                                 modifier = Modifier.size(19.dp)
                             )
                         }
@@ -1396,7 +1398,7 @@ fun ReaderScreen(
                             Icon(
                                 imageVector = if (state.isCurrentParagraphBookmarked) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
                                 contentDescription = "Bookmark",
-                                tint = surfaceColors.ink,
+                                tint = appColors.foreground,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -1405,17 +1407,27 @@ fun ReaderScreen(
                 }
             }
 
-            // Bottom Rebook HUD
+            // Bottom Rebook HUD (follows App Theme)
             AnimatedVisibility(
                 visible = showHud,
                 enter = slideInVertically { it } + fadeIn(),
                 exit = slideOutVertically { it } + fadeOut(),
                 modifier = Modifier.align(Alignment.BottomCenter)
             ) {
+                val hudSurfaceColors = remember(appColors) {
+                    com.rebook.app.ui.theme.ReaderSurfaceColors(
+                        background = appColors.canvas,
+                        ink = appColors.foreground,
+                        mutedInk = appColors.foregroundMuted,
+                        chromeSurface = appColors.surface,
+                        chromeBorder = appColors.borderSubtle,
+                        isDark = appColors.isDark
+                    )
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(surfaceColors.chromeSurface.copy(alpha = 0.96f))
+                        .background(appColors.surface.copy(alpha = 0.96f))
                         .navigationBarsPadding()
                 ) {
                     RebookDivider()
@@ -1428,14 +1440,14 @@ fun ReaderScreen(
                             HierarchicalChapterScrubber(
                                 chapters = state.chapters,
                                 currentChapterIndex = state.currentChapterIndex,
-                                surfaceColors = surfaceColors,
+                                surfaceColors = hudSurfaceColors,
                                 onSelectChapter = { idx -> viewModel.jumpTo(idx, 0) }
                             )
                         } else {
                             RebookProgressBar(
                                 progress = state.overallProgress,
-                                fillColor = surfaceColors.ink,
-                                trackColor = surfaceColors.chromeBorder
+                                fillColor = appColors.accentPrimary,
+                                trackColor = appColors.borderSubtle
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                         }
@@ -1448,25 +1460,25 @@ fun ReaderScreen(
                             HudActionButton(
                                 icon = Icons.AutoMirrored.Outlined.FormatListBulleted,
                                 label = tr("목차", "Contents"),
-                                tint = surfaceColors.ink,
+                                tint = appColors.foreground,
                                 onClick = { showContentsSheet = true }
                             )
                             HudActionButton(
                                 icon = Icons.Outlined.TextFields,
                                 label = tr("화면 설정", "Display"),
-                                tint = surfaceColors.ink,
+                                tint = appColors.foreground,
                                 onClick = { showTypographySheet = true }
                             )
                             HudActionButton(
                                 icon = Icons.Outlined.Tag,
                                 label = tr("페이지 이동", "Go to"),
-                                tint = surfaceColors.ink,
+                                tint = appColors.foreground,
                                 onClick = { showGoToPageDialog = true }
                             )
                             HudActionButton(
                                 icon = Icons.Outlined.RecordVoiceOver,
                                 label = if (state.ttsState.isSpeaking) tr("TTS 켜짐", "TTS On") else tr("음성 읽기", "Listen"),
-                                tint = surfaceColors.ink,
+                                tint = appColors.foreground,
                                 onClick = { showTtsSheet = true }
                             )
                             if (state.activeHighlightQuery.isNotBlank()) {

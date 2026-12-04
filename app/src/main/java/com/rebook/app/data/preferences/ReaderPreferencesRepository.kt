@@ -16,6 +16,8 @@ import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.CustomThemeCodec
 import com.rebook.app.domain.model.CustomThemePreset
+import com.rebook.app.domain.model.LibraryLayout
+import com.rebook.app.domain.model.LibrarySort
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderFontFamily
 import com.rebook.app.domain.model.ReaderSettings
@@ -23,6 +25,7 @@ import com.rebook.app.domain.model.ReaderTheme
 import com.rebook.app.domain.model.ReadingMode
 import com.rebook.app.domain.model.TextAlignMode
 import com.rebook.app.domain.model.VerticalAlignMode
+import com.rebook.app.domain.model.ViewDensity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -82,6 +85,10 @@ class ReaderPreferencesRepository(private val context: Context) {
         val TTS_RATE = floatPreferencesKey("tts_rate")
         val TTS_PITCH = floatPreferencesKey("tts_pitch")
         val DAILY_GOAL_MINUTES = intPreferencesKey("daily_goal_minutes")
+        val LIBRARY_LAYOUT = stringPreferencesKey("library_layout")
+        val LIBRARY_DENSITY = stringPreferencesKey("library_density")
+        val LIBRARY_SORT = stringPreferencesKey("library_sort")
+        val LIBRARY_FOLDER_TREE_MODE = booleanPreferencesKey("library_folder_tree_mode")
         val IMPORTED_FOLDER_URIS = stringSetPreferencesKey("imported_folder_uris")
     }
 
@@ -198,7 +205,14 @@ class ReaderPreferencesRepository(private val context: Context) {
             autoScrollSpeed = prefs[Keys.AUTO_SCROLL_SPEED] ?: 1.0f,
             ttsRate = prefs[Keys.TTS_RATE] ?: 1.0f,
             ttsPitch = prefs[Keys.TTS_PITCH] ?: 1.0f,
-            dailyGoalMinutes = prefs[Keys.DAILY_GOAL_MINUTES] ?: 30
+            dailyGoalMinutes = prefs[Keys.DAILY_GOAL_MINUTES] ?: 30,
+            libraryLayout = prefs[Keys.LIBRARY_LAYOUT]?.let { runCatching { LibraryLayout.valueOf(it) }.getOrNull() }
+                ?: LibraryLayout.LIST,
+            libraryDensity = prefs[Keys.LIBRARY_DENSITY]?.let { runCatching { ViewDensity.valueOf(it) }.getOrNull() }
+                ?: ViewDensity.MEDIUM,
+            librarySort = prefs[Keys.LIBRARY_SORT]?.let { runCatching { LibrarySort.valueOf(it) }.getOrNull() }
+                ?: LibrarySort.RECENT,
+            libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true
         )
     }
 
@@ -261,7 +275,14 @@ class ReaderPreferencesRepository(private val context: Context) {
                 autoScrollSpeed = prefs[Keys.AUTO_SCROLL_SPEED] ?: 1.0f,
                 ttsRate = prefs[Keys.TTS_RATE] ?: 1.0f,
                 ttsPitch = prefs[Keys.TTS_PITCH] ?: 1.0f,
-                dailyGoalMinutes = prefs[Keys.DAILY_GOAL_MINUTES] ?: 30
+                dailyGoalMinutes = prefs[Keys.DAILY_GOAL_MINUTES] ?: 30,
+                libraryLayout = prefs[Keys.LIBRARY_LAYOUT]?.let { runCatching { LibraryLayout.valueOf(it) }.getOrNull() }
+                    ?: LibraryLayout.LIST,
+                libraryDensity = prefs[Keys.LIBRARY_DENSITY]?.let { runCatching { ViewDensity.valueOf(it) }.getOrNull() }
+                    ?: ViewDensity.MEDIUM,
+                librarySort = prefs[Keys.LIBRARY_SORT]?.let { runCatching { LibrarySort.valueOf(it) }.getOrNull() }
+                    ?: LibrarySort.RECENT,
+                libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true
             )
             val updated = transform(current)
             prefs[Keys.APP_THEME_MODE] = updated.appThemeMode.name
@@ -318,6 +339,10 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.TTS_RATE] = updated.ttsRate
             prefs[Keys.TTS_PITCH] = updated.ttsPitch
             prefs[Keys.DAILY_GOAL_MINUTES] = updated.dailyGoalMinutes
+            prefs[Keys.LIBRARY_LAYOUT] = updated.libraryLayout.name
+            prefs[Keys.LIBRARY_DENSITY] = updated.libraryDensity.name
+            prefs[Keys.LIBRARY_SORT] = updated.librarySort.name
+            prefs[Keys.LIBRARY_FOLDER_TREE_MODE] = updated.libraryFolderTreeMode
         }
     }
 }

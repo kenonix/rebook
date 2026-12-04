@@ -62,6 +62,14 @@ class LibraryViewModel(
         viewModelScope.launch {
             repository.ensureSeeded()
         }
+        viewModelScope.launch {
+            preferences.settingsFlow.collect { s ->
+                layoutFlow.value = s.libraryLayout
+                densityFlow.value = s.libraryDensity
+                sortFlow.value = s.librarySort
+                isFolderTreeModeFlow.value = s.libraryFolderTreeMode
+            }
+        }
     }
 
     private data class ViewOptions(
@@ -158,26 +166,41 @@ class LibraryViewModel(
 
     fun setSort(sort: LibrarySort) {
         sortFlow.value = sort
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(librarySort = sort) }
+        }
     }
 
     fun toggleLayout() {
-        layoutFlow.value = if (layoutFlow.value == LibraryLayout.LIST) LibraryLayout.GRID else LibraryLayout.LIST
+        val next = if (layoutFlow.value == LibraryLayout.LIST) LibraryLayout.GRID else LibraryLayout.LIST
+        layoutFlow.value = next
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(libraryLayout = next) }
+        }
     }
 
     fun setDensity(density: ViewDensity) {
         densityFlow.value = density
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(libraryDensity = density) }
+        }
     }
 
     fun cycleDensity() {
-        densityFlow.value = when (densityFlow.value) {
+        val next = when (densityFlow.value) {
             ViewDensity.SMALL -> ViewDensity.MEDIUM
             ViewDensity.MEDIUM -> ViewDensity.LARGE
             ViewDensity.LARGE -> ViewDensity.SMALL
         }
+        setDensity(next)
     }
 
     fun toggleFolderTreeMode() {
-        isFolderTreeModeFlow.value = !isFolderTreeModeFlow.value
+        val next = !isFolderTreeModeFlow.value
+        isFolderTreeModeFlow.value = next
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(libraryFolderTreeMode = next) }
+        }
     }
 
     fun navigateToFolder(path: String) {
