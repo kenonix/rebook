@@ -13,9 +13,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -145,6 +148,7 @@ fun PdfReaderContent(
     val invertNight = settings.pdfInvertNight
     val zoomLocked = settings.pdfZoomLocked
     val autoCropMargins = settings.pdfAutoCropMargins
+    val doubleTapZoom = settings.pdfDoubleTapZoom
 
     var manualTwoPageOverride by remember { mutableStateOf<Boolean?>(null) }
     val isTwoPageSpread = manualTwoPageOverride ?: (isLandscape && pdfTwoPageInLandscape)
@@ -153,6 +157,7 @@ fun PdfReaderContent(
         mutableFloatStateOf(if (settings.pdfZoomLocked) settings.pdfLockedZoomScale.coerceIn(1f, 3.5f) else 1f)
     }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var swipeDragOffsetX by remember { mutableFloatStateOf(0f) }
     var underlinePenMode by remember { mutableStateOf(false) }
     var dragStartNorm by remember { mutableStateOf<Offset?>(null) }
     var dragEndNorm by remember { mutableStateOf<Offset?>(null) }
@@ -339,34 +344,90 @@ fun PdfReaderContent(
                                     )
                                 }
                             } else {
+                                val swipeThresholdPx = with(density) { 56.dp.toPx() }
+                                val touchSlopPx = with(density) { 10.dp.toPx() }
                                 Modifier
-                                    .pointerInput(widthPx, heightPx, zoomLocked) {
-                                        detectTransformGestures { _, pan, zoom, _ ->
-                                            val newScale = if (zoomLocked) zoomScale else (zoomScale * zoom).coerceIn(1f, 3.5f)
-                                            zoomScale = newScale
-                                            if (newScale > 1.02f) {
-                                                val maxPanX = (widthPx * (newScale - 1f)) / 2f
-                                                val maxPanY = (heightPx * (newScale - 1f)) / 2f
-                                                panOffset = Offset(
-                                                    x = (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
-                                                    y = (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY)
-                                                )
-                                            } else {
-                                                panOffset = Offset.Zero
+                                    .pointerInput(widthPx, heightPx, zoomLocked, pageCount, pageStep, currentPage, isRtl) {
+                                        awaitEachGesture {
+                                            awaitFirstDown(requireUnconsumed = false)
+                                            var accumX = 0f
+                                            var accumY = 0f
+                                            var isHorizontalSwipe = false
+                                            var didMultiTouch = false
+                                            do {
+                                                val event = awaitPointerEvent()
+                                                val pressedCount = event.changes.count { it.pressed }
+                                                if (pressedCount >= 2) {
+                                                    didMultiTouch = true
+                                                    isHorizontalSwipe = false
+                                                    swipeDragOffsetX = 0f
+                                                    val zoomChange = event.calculateZoom()
+                                                    val panChange = event.calculatePan()
+                                                    val newScale = if (zoomLocked) zoomScale else (zoomScale * zoomChange).coerceIn(1f, 3.5f)
+                                                    zoomScale = newScale
+                                                    if (newScale > 1.02f) {
+                                                        val maxPanX = (widthPx * (newScale - 1f)) / 2f
+                                                        val maxPanY = (heightPx * (newScale - 1f)) / 2f
+                                                        panOffset = Offset(
+                                                            x = (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                                            y = (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                                        )
+                                                    } else {
+                                                        panOffset = Offset.Zero
+                                                    }
+                                                    event.changes.forEach { it.consume() }
+                                                } else if (pressedCount == 1 && !didMultiTouch) {
+                                                    val change = event.changes.first()
+                                                    val delta = change.position - change.previousPosition
+                                                    if (zoomScale > 1.02f) {
+                                                        if (kotlin.math.abs(delta.x) > 0.5f || kotlin.math.abs(delta.y) > 0.5f) {
+                                                            val maxPanX = (widthPx * (zoomScale - 1f)) / 2f
+                                                            val maxPanY = (heightPx * (zoomScale - 1f)) / 2f
+                                                            panOffset = Offset(
+                                                                x = (panOffset.x + delta.x).coerceIn(-maxPanX, maxPanX),
+                                                                y = (panOffset.y + delta.y).coerceIn(-maxPanY, maxPanY)
+                                                            )
+                                                            change.consume()
+                                                        }
+                                                    } else {
+                                                        accumX += delta.x
+                                                        accumY += delta.y
+                                                        if (!isHorizontalSwipe && kotlin.math.abs(accumX) > touchSlopPx && kotlin.math.abs(accumX) > kotlin.math.abs(accumY) * 1.15f) {
+                                                            isHorizontalSwipe = true
+                                                        }
+                                                        if (isHorizontalSwipe) {
+                                                            swipeDragOffsetX = (accumX * 0.35f).coerceIn(-swipeThresholdPx * 1.2f, swipeThresholdPx * 1.2f)
+                                                            change.consume()
+                                                        }
+                                                    }
+                                                }
+                                            } while (event.changes.any { it.pressed })
+
+                                            if (isHorizontalSwipe && kotlin.math.abs(accumX) >= swipeThresholdPx) {
+                                                // Pull right side inward (accumX < 0) = next page (LTR); pull left side inward (accumX > 0) = prev page (LTR)
+                                                if (accumX < 0f) {
+                                                    if (isRtl) goPrev() else goNext()
+                                                } else {
+                                                    if (isRtl) goNext() else goPrev()
+                                                }
                                             }
+                                            swipeDragOffsetX = 0f
                                         }
                                     }
-                                    .pointerInput(widthPx, heightPx, pageCount, pageStep, currentPage, isRtl, pageUnderlines, zoomLocked) {
+                                    .pointerInput(widthPx, heightPx, pageCount, pageStep, currentPage, isRtl, pageUnderlines, zoomLocked, doubleTapZoom) {
                                         detectTapGestures(
-                                            onDoubleTap = {
-                                                if (zoomLocked) return@detectTapGestures
-                                                if (zoomScale > 1.05f) {
-                                                    zoomScale = 1f
-                                                    panOffset = Offset.Zero
-                                                } else {
-                                                    zoomScale = 2f
+                                            onDoubleTap = if (doubleTapZoom) {
+                                                {
+                                                    if (!zoomLocked) {
+                                                        if (zoomScale > 1.05f) {
+                                                            zoomScale = 1f
+                                                            panOffset = Offset.Zero
+                                                        } else {
+                                                            zoomScale = 2f
+                                                        }
+                                                    }
                                                 }
-                                            },
+                                            } else null,
                                             onTap = { offset ->
                                                 val now = SystemClock.elapsedRealtime()
                                                 if (now - lastTapAt < 45L) return@detectTapGestures
@@ -405,7 +466,7 @@ fun PdfReaderContent(
                         .graphicsLayer(
                             scaleX = zoomScale,
                             scaleY = zoomScale,
-                            translationX = panOffset.x,
+                            translationX = panOffset.x + swipeDragOffsetX,
                             translationY = panOffset.y
                         )
                         .padding(horizontal = if (isTwoPageSpread) 0.dp else 4.dp, vertical = 4.dp),
@@ -829,6 +890,13 @@ fun PdfReaderContent(
                             ) {
                                 Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = appColors.foreground, modifier = Modifier.size(18.dp))
                             }
+                            RebookChip(
+                                label = tr("더블탭 확대", "2× Zoom"),
+                                selected = doubleTapZoom,
+                                onClick = {
+                                    onUpdateSettings { it.copy(pdfDoubleTapZoom = !it.pdfDoubleTapZoom) }
+                                }
+                            )
                         }
                         RebookChip(
                             label = tr("${currentPage + 1} / $pageCount · 페이지 이동", "${currentPage + 1} / $pageCount · Go"),

@@ -77,6 +77,7 @@ data class ReaderSettings(
     val pdfZoomLocked: Boolean = false,
     val pdfLockedZoomScale: Float = 1f,
     val pdfAutoCropMargins: Boolean = false,
+    val pdfDoubleTapZoom: Boolean = true,
     val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
     val textBold: Boolean = false,
     val textItalic: Boolean = false,

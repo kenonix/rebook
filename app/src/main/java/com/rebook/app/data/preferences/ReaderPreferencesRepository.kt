@@ -66,6 +66,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PDF_ZOOM_LOCKED = booleanPreferencesKey("pdf_zoom_locked")
         val PDF_LOCKED_ZOOM_SCALE = floatPreferencesKey("pdf_locked_zoom_scale")
         val PDF_AUTO_CROP_MARGINS = booleanPreferencesKey("pdf_auto_crop_margins")
+        val PDF_DOUBLE_TAP_ZOOM = booleanPreferencesKey("pdf_double_tap_zoom")
         val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
         val TEXT_BOLD = booleanPreferencesKey("text_bold")
         val TEXT_ITALIC = booleanPreferencesKey("text_italic")
@@ -186,6 +187,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
             pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
             pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
+            pdfDoubleTapZoom = prefs[Keys.PDF_DOUBLE_TAP_ZOOM] ?: true,
             textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                 ?: TextAlignMode.LEFT,
             textBold = prefs[Keys.TEXT_BOLD] ?: false,
@@ -257,6 +259,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
                 pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
                 pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
+                pdfDoubleTapZoom = prefs[Keys.PDF_DOUBLE_TAP_ZOOM] ?: true,
                 textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                     ?: TextAlignMode.LEFT,
                 textBold = prefs[Keys.TEXT_BOLD] ?: false,
@@ -323,6 +326,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PDF_ZOOM_LOCKED] = updated.pdfZoomLocked
             prefs[Keys.PDF_LOCKED_ZOOM_SCALE] = updated.pdfLockedZoomScale
             prefs[Keys.PDF_AUTO_CROP_MARGINS] = updated.pdfAutoCropMargins
+            prefs[Keys.PDF_DOUBLE_TAP_ZOOM] = updated.pdfDoubleTapZoom
             prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
             prefs[Keys.TEXT_BOLD] = updated.textBold
             prefs[Keys.TEXT_ITALIC] = updated.textItalic

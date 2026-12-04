@@ -25,6 +25,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -87,6 +88,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,6 +108,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -693,9 +696,35 @@ fun ReaderScreen(
                         }
                     }
 
+                    val vSwipeThresholdPx = with(density) { 56.dp.toPx() }
+                    var vSwipeOffsetX by remember { mutableFloatStateOf(0f) }
+
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .pointerInput(safeVIdx, verticalPages.size, vSwipeThresholdPx) {
+                                var accumX = 0f
+                                detectHorizontalDragGestures(
+                                    onDragStart = { accumX = 0f },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        accumX += dragAmount
+                                        vSwipeOffsetX = (accumX * 0.35f).coerceIn(-vSwipeThresholdPx * 1.2f, vSwipeThresholdPx * 1.2f)
+                                    },
+                                    onDragEnd = {
+                                        if (kotlin.math.abs(accumX) >= vSwipeThresholdPx) {
+                                            // Traditional vertical reading flows right-to-left: pull left edge inward (accumX > 0) = next page
+                                            if (accumX > 0f) goNextVerticalPage() else goPrevVerticalPage()
+                                        }
+                                        accumX = 0f
+                                        vSwipeOffsetX = 0f
+                                    },
+                                    onDragCancel = {
+                                        accumX = 0f
+                                        vSwipeOffsetX = 0f
+                                    }
+                                )
+                            }
                             .pointerInput(safeVIdx, verticalPages.size, screenWidthPx) {
                                 detectTapGestures(
                                     onTap = { offset ->
@@ -712,6 +741,7 @@ fun ReaderScreen(
                                     }
                                 )
                             }
+                            .graphicsLayer { translationX = vSwipeOffsetX }
                             .padding(
                                 start = effLeftDp,
                                 end = effRightDp,
@@ -1137,14 +1167,45 @@ fun ReaderScreen(
                         }
                     }
 
+                    val pagedSwipeThresholdPx = with(density) { 56.dp.toPx() }
+                    var pagedSwipeOffsetX by remember { mutableFloatStateOf(0f) }
+
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .pointerInput(spreadStart, effectiveColumns, measuredPages.size, isRtl, pagedSwipeThresholdPx) {
+                                var accumX = 0f
+                                detectHorizontalDragGestures(
+                                    onDragStart = { accumX = 0f },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        accumX += dragAmount
+                                        pagedSwipeOffsetX = (accumX * 0.35f).coerceIn(-pagedSwipeThresholdPx * 1.2f, pagedSwipeThresholdPx * 1.2f)
+                                    },
+                                    onDragEnd = {
+                                        if (kotlin.math.abs(accumX) >= pagedSwipeThresholdPx) {
+                                            // Pull right edge inward (accumX < 0) = next page (LTR); pull left edge inward (accumX > 0) = prev page (LTR)
+                                            if (accumX < 0f) {
+                                                if (isRtl) goPrevPage() else goNextPage()
+                                            } else {
+                                                if (isRtl) goNextPage() else goPrevPage()
+                                            }
+                                        }
+                                        accumX = 0f
+                                        pagedSwipeOffsetX = 0f
+                                    },
+                                    onDragCancel = {
+                                        accumX = 0f
+                                        pagedSwipeOffsetX = 0f
+                                    }
+                                )
+                            }
                             .pointerInput(spreadStart, effectiveColumns, measuredPages.size, screenWidthPx, isRtl) {
                                 detectTapGestures(
                                     onTap = { offset -> handleZoneTap(offset.x) }
                                 )
                             }
+                            .graphicsLayer { translationX = pagedSwipeOffsetX }
                     ) {
                         Row(
                             modifier = Modifier

@@ -948,6 +948,11 @@ fun TypographySettingsSheet(
                         onCheckedChange = { v -> onUpdateSettings { it.copy(volumeKeyNavigation = v) } }
                     )
                     ToggleRow(
+                        label = tr("PDF 두 번 터치로 확대", "PDF Double-Tap to Zoom"),
+                        checked = settings.pdfDoubleTapZoom,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfDoubleTapZoom = v) } }
+                    )
+                    ToggleRow(
                         label = tr("읽는 중 화면 꺼짐 방지", "Keep Screen On"),
                         checked = settings.keepScreenOn,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(keepScreenOn = v) } }
