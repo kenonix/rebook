@@ -96,6 +96,7 @@ import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.ReaderSurfaceColors
 import com.rebook.app.ui.theme.RebookTokens
+import kotlinx.coroutines.delay
 
 private val INVERT_COLOR_MATRIX = ColorMatrix(
     floatArrayOf(
@@ -187,7 +188,7 @@ fun PdfReaderContent(
             return@LaunchedEffect
         }
         errorMessage = null
-        val engine = PdfPageCacheEngine(context, Uri.parse(uriStr), workerCount = 6)
+        val engine = PdfPageCacheEngine(context, Uri.parse(uriStr))
         engine.open()
             .onSuccess { count ->
                 pageCount = count
@@ -368,7 +369,7 @@ fun PdfReaderContent(
                                             },
                                             onTap = { offset ->
                                                 val now = SystemClock.elapsedRealtime()
-                                                if (now - lastTapAt < 180L) return@detectTapGestures
+                                                if (now - lastTapAt < 45L) return@detectTapGestures
                                                 lastTapAt = now
 
                                                 // Hit-test existing PDF underline/highlight blocks first
@@ -433,7 +434,7 @@ fun PdfReaderContent(
                                         pageIndex = leftPageIndex,
                                         invertNight = invertNight,
                                         autoCropMargins = autoCropMargins,
-                                        targetWidthPx = 960,
+                                        targetWidthPx = 840,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterEnd,
                                         roundedCorners = false
@@ -452,7 +453,7 @@ fun PdfReaderContent(
                                         pageIndex = rightPageIndex,
                                         invertNight = invertNight,
                                         autoCropMargins = autoCropMargins,
-                                        targetWidthPx = 960,
+                                        targetWidthPx = 840,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterStart,
                                         roundedCorners = false
@@ -466,7 +467,7 @@ fun PdfReaderContent(
                             pageIndex = currentPage,
                             invertNight = invertNight,
                             autoCropMargins = autoCropMargins,
-                            targetWidthPx = 1440,
+                            targetWidthPx = 1152,
                             surfaceColors = surfaceColors,
                             imageAlignment = Alignment.Center,
                             roundedCorners = true
@@ -940,6 +941,8 @@ private fun FastPdfPageView(
                 renderedBitmap = fastBmp
             }
         }
+        // Short settle delay prevents wasted full-res renders while rapidly flipping past pages
+        delay(110L)
         engine.renderFull(pageIndex, targetWidthPx = targetWidthPx, autoCropMargins = autoCropMargins)?.let { (fullBmp, _) ->
             renderedBitmap = fullBmp
         }

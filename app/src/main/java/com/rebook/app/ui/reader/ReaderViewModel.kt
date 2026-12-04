@@ -80,6 +80,8 @@ class ReaderViewModel(
     private var sessionStartedAt = System.currentTimeMillis()
     private var pagesTurnedCount = 0
     private var sleepTimerJob: Job? = null
+    private var progressSaveJob: Job? = null
+    private var pendingProgressSave: Triple<Int, Int, Float>? = null
 
     init {
         retryHydration()
@@ -228,9 +230,7 @@ class ReaderViewModel(
             pagesTurnedCount++
         }
         val progress = ((pageIndex + 1).toFloat() / totalPages.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-        viewModelScope.launch {
-            repository.updateReadingProgress(bookId, pageIndex, 0, progress)
-        }
+        scheduleDebouncedProgressSave(pageIndex, 0, progress)
     }
 
     fun nextChapter(): Boolean {
@@ -491,12 +491,27 @@ class ReaderViewModel(
         if (chapters.isEmpty()) return
         val pCount = chapters.getOrNull(chapterIndex)?.paragraphs?.size?.coerceAtLeast(1) ?: 1
         val progress = ((chapterIndex + (paragraphIndex + 1f) / pCount) / chapters.size.toFloat()).coerceIn(0f, 1f)
-        viewModelScope.launch {
+        scheduleDebouncedProgressSave(chapterIndex, paragraphIndex, progress)
+    }
+
+    private fun scheduleDebouncedProgressSave(chapterIndex: Int, paragraphIndex: Int, progress: Float) {
+        pendingProgressSave = Triple(chapterIndex, paragraphIndex, progress)
+        progressSaveJob?.cancel()
+        progressSaveJob = viewModelScope.launch {
+            delay(400L)
+            pendingProgressSave = null
             repository.updateReadingProgress(bookId, chapterIndex, paragraphIndex, progress)
         }
     }
 
     fun flushReadingSession() {
+        pendingProgressSave?.let { (ch, p, prog) ->
+            pendingProgressSave = null
+            progressSaveJob?.cancel()
+            viewModelScope.launch {
+                repository.updateReadingProgress(bookId, ch, p, prog)
+            }
+        }
         val book = uiState.value.book ?: return
         val elapsedSec = ((System.currentTimeMillis() - sessionStartedAt) / 1000L).toInt()
         if (elapsedSec >= 5) {

@@ -1,6 +1,7 @@
 package com.rebook.app.reader
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Constraints
@@ -27,6 +28,8 @@ data class MeasuredPage(
  */
 object PagePaginator {
 
+    private val pageCache = LruCache<String, List<MeasuredPage>>(32)
+
     fun paginate(
         chapterTitle: String,
         paragraphs: List<String>,
@@ -50,6 +53,9 @@ object PagePaginator {
                 )
             )
         }
+
+        val cacheKey = "${chapterTitle.hashCode()}|${paragraphs.size}|${paragraphs.firstOrNull().hashCode()}|${paragraphs.lastOrNull().hashCode()}|$viewportWidthPx|$viewportHeightPx|$paragraphSpacingPx|$splitParagraphAcrossPages|$breakByCharacter|${bodyStyle.hashCode()}"
+        pageCache.get(cacheKey)?.let { return it }
 
         val constraints = Constraints(maxWidth = viewportWidthPx)
         val pages = mutableListOf<MeasuredPage>()
@@ -174,6 +180,7 @@ object PagePaginator {
             )
         }
 
+        pageCache.put(cacheKey, pages)
         return pages
     }
 

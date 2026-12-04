@@ -700,7 +700,7 @@ fun ReaderScreen(
                                 detectTapGestures(
                                     onTap = { offset ->
                                         val now = SystemClock.elapsedRealtime()
-                                        if (now - lastVTapAt < 180L) return@detectTapGestures
+                                        if (now - lastVTapAt < 45L) return@detectTapGestures
                                         lastVTapAt = now
                                         val ratio = if (screenWidthPx > 0f) offset.x / screenWidthPx else 0.5f
                                         // Traditional vertical book flows right-to-left: left tap = next, right tap = prev
@@ -1126,7 +1126,7 @@ fun ReaderScreen(
 
                     fun handleZoneTap(tapRootX: Float) {
                         val now = SystemClock.elapsedRealtime()
-                        if (now - lastZoneTapAt < 180L) return
+                        if (now - lastZoneTapAt < 45L) return
                         lastZoneTapAt = now
 
                         val ratio = if (screenWidthPx > 0f) tapRootX / screenWidthPx else 0.5f
