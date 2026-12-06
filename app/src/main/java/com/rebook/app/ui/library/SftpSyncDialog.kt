@@ -191,8 +191,8 @@ fun SftpSyncDialog(
                     )
                     Text(
                         text = tr(
-                            "안전 고속 모드: 병렬 전송 + 포맷 무결성 검사 + 비파괴 병합으로 손상/유실을 원천 차단합니다.",
-                            "Safe high-speed mode: parallel transfers, integrity verification & non-destructive merge."
+                            "안전 고속 모드: 병렬 전송 + 무결성 검사 + 서버 손상본 백업 후 로컬 정상본 자동 복구(비파괴 병합).",
+                            "Safe high-speed mode: parallel transfers, integrity check & auto-repair corrupted server files from healthy local copies."
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.foregroundMuted

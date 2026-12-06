@@ -60,18 +60,26 @@ data class SftpSyncStatus(
 data class SftpSyncSummary(
     val downloadedBooks: Int = 0,
     val uploadedBooks: Int = 0,
+    val repairedRemoteBooks: Int = 0,
     val updatedProgressCount: Int = 0,
     val mergedAnnotationsCount: Int = 0,
     val skippedExisting: Int = 0,
     val corruptedFiles: List<CorruptedBookEntry> = emptyList()
 ) {
     fun toKoreanSummary(): String {
-        val base = "다운로드 ${downloadedBooks}권 · 업로드 ${uploadedBooks}권 · 진행도 ${updatedProgressCount}건 · 노트 ${mergedAnnotationsCount}건"
-        return if (corruptedFiles.isNotEmpty()) {
-            "$base · 손상 ${corruptedFiles.size}건 감지"
-        } else {
-            base
+        val parts = mutableListOf(
+            "다운로드 ${downloadedBooks}권",
+            "업로드 ${uploadedBooks}권"
+        )
+        if (repairedRemoteBooks > 0) {
+            parts.add("서버 복구 ${repairedRemoteBooks}권")
         }
+        parts.add("진행도 ${updatedProgressCount}건")
+        parts.add("노트 ${mergedAnnotationsCount}건")
+        if (corruptedFiles.isNotEmpty()) {
+            parts.add("손상 ${corruptedFiles.size}건 감지")
+        }
+        return parts.joinToString(" · ")
     }
 }
 
@@ -94,6 +102,7 @@ class SftpSyncManager(
     companion object {
         private val SUPPORTED_EXTS = setOf("epub", "pdf", "txt", "md")
         private const val META_DIR = ".rebook_sync"
+        private const val CORRUPTED_BACKUP_DIR = ".rebook_corrupted_backup"
         private const val STATE_FILE = "state_v1.json"
         private const val CONNECT_TIMEOUT_MS = 12_000
         private const val IO_BUFFER_BYTES = 256 * 1024
@@ -490,8 +499,11 @@ class SftpSyncManager(
 
             val downloadedCount = AtomicInteger(0)
             val uploadedCount = AtomicInteger(0)
+            val repairedRemoteCount = AtomicInteger(0)
             var skippedCount = 0
             val corruptedList = Collections.synchronizedList(mutableListOf<CorruptedBookEntry>())
+            val corruptedRemoteByRel = ConcurrentHashMap<String, RemoteFileEntry>()
+            val corruptedRemoteByName = ConcurrentHashMap<String, RemoteFileEntry>()
             val workers = config.parallelWorkers.coerceIn(1, 6)
 
             // Phase 2: Parallel Multi-Worker Download + Integrity Check + Parallel Rust Indexing
@@ -550,6 +562,8 @@ class SftpSyncManager(
                                             } else null
 
                                             if (corruptReason != null) {
+                                                corruptedRemoteByRel[remote.relPath.lowercase(Locale.US)] = remote
+                                                corruptedRemoteByName[remote.fileName.lowercase(Locale.US)] = remote
                                                 corruptedList.add(
                                                     CorruptedBookEntry(
                                                         relPath = remote.relPath,
@@ -646,37 +660,71 @@ class SftpSyncManager(
             // Refresh local books snapshot after parallel downloads
             localBooks = libraryRepository.getAllBooksSnapshot()
 
-            // Phase 3: Parallel Multi-Worker Safe Atomic Upload (Local -> Server, non-destructive)
+            // Phase 3: Parallel Multi-Worker Safe Atomic Upload & Corrupted Remote Auto-Repair
             if (config.syncUpload) {
                 val remoteByRel = remoteBooks.associateBy { it.relPath.lowercase(Locale.US) }
                 val remoteByNameSize = remoteBooks.map { it.fileName.lowercase(Locale.US) to it.size }.toHashSet()
 
-                val uploadCandidates = localBooks.filter { book ->
+                data class UploadTask(
+                    val book: BookEntity,
+                    val fileName: String,
+                    val targetFolder: String,
+                    val targetRemotePath: String,
+                    val repairTarget: RemoteFileEntry?
+                )
+
+                val uploadTasks = localBooks.mapNotNull { book ->
                     val src = book.sourceUri
-                    if (src.isNullOrBlank()) return@filter false
+                    if (src.isNullOrBlank()) return@mapNotNull null
                     val fname = resolveBookDisplayFileName(book)
                     val ext = fname.substringAfterLast('.', "").lowercase(Locale.US)
-                    if (ext !in SUPPORTED_EXTS) return@filter false
+                    if (ext !in SUPPORTED_EXTS) return@mapNotNull null
 
                     val folder = book.folderPath.trim('/').let {
                         if (it.equals("Inbox", ignoreCase = true) || it.equals("Library", ignoreCase = true)) "" else it
                     }
                     val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
-                    val existsExact = relPath.lowercase(Locale.US) in remoteByRel
-                    val existsSame = book.fileSizeBytes > 0L && (fname.lowercase(Locale.US) to book.fileSizeBytes) in remoteByNameSize
-                    !existsExact && !existsSame
+                    val corruptedTarget = corruptedRemoteByRel[relPath.lowercase(Locale.US)]
+                        ?: corruptedRemoteByName[fname.lowercase(Locale.US)]
+
+                    if (corruptedTarget != null) {
+                        // Server copy is corrupted -> repair with healthy local copy after backing up corrupted remote file
+                        UploadTask(
+                            book = book,
+                            fileName = corruptedTarget.fileName,
+                            targetFolder = corruptedTarget.folderPath,
+                            targetRemotePath = corruptedTarget.fullPath,
+                            repairTarget = corruptedTarget
+                        )
+                    } else {
+                        val existsExact = relPath.lowercase(Locale.US) in remoteByRel
+                        val existsSame = book.fileSizeBytes > 0L && (fname.lowercase(Locale.US) to book.fileSizeBytes) in remoteByNameSize
+                        if (!existsExact && !existsSame) {
+                            val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
+                            UploadTask(
+                                book = book,
+                                fileName = fname,
+                                targetFolder = folder,
+                                targetRemotePath = joinRemote(remoteDir, fname),
+                                repairTarget = null
+                            )
+                        } else null
+                    }
                 }
 
-                if (uploadCandidates.isNotEmpty()) {
-                    // Pre-create remote directories once on main channel to avoid worker mkdir races
-                    uploadCandidates.map { book ->
-                        val folder = book.folderPath.trim('/').let {
-                            if (it.equals("Inbox", ignoreCase = true) || it.equals("Library", ignoreCase = true)) "" else it
-                        }
-                        if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
+                if (uploadTasks.isNotEmpty()) {
+                    // Pre-create remote directories (and corrupted backup dir if needed) once on main channel
+                    uploadTasks.map { task ->
+                        if (task.targetFolder.isEmpty()) remoteRoot else joinRemote(remoteRoot, task.targetFolder)
                     }.distinct().forEach { dir -> ensureRemoteDir(mainSftp, dir) }
 
-                    val totalUp = uploadCandidates.size
+                    val hasRepairTasks = uploadTasks.any { it.repairTarget != null }
+                    val backupRoot = joinRemote(remoteRoot, CORRUPTED_BACKUP_DIR)
+                    if (hasRepairTasks) {
+                        ensureRemoteDir(mainSftp, backupRoot)
+                    }
+
+                    val totalUp = uploadTasks.size
                     val nextUp = AtomicInteger(0)
                     val doneUp = AtomicInteger(0)
                     val effUpWorkers = minOf(workers, totalUp)
@@ -694,18 +742,14 @@ class SftpSyncManager(
                                     while (true) {
                                         val i = nextUp.getAndIncrement()
                                         if (i >= totalUp) break
-                                        val book = uploadCandidates[i]
-                                        val fname = resolveBookDisplayFileName(book)
-                                        val folder = book.folderPath.trim('/').let {
-                                            if (it.equals("Inbox", ignoreCase = true) || it.equals("Library", ignoreCase = true)) "" else it
-                                        }
-                                        val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
-                                        val finalRemotePath = joinRemote(remoteDir, fname)
+                                        val task = uploadTasks[i]
+                                        val fname = task.fileName
+                                        val finalRemotePath = task.targetRemotePath
                                         val partRemotePath = "$finalRemotePath.part"
 
                                         val tmpUpload = File.createTempFile("rebook_up_${workerId}_", ".tmp", context.cacheDir)
                                         try {
-                                            val ins = openLocalBookInputStream(book.sourceUri.orEmpty())
+                                            val ins = openLocalBookInputStream(task.book.sourceUri.orEmpty())
                                             if (ins != null) {
                                                 ins.use { input ->
                                                     BufferedOutputStream(FileOutputStream(tmpUpload), IO_BUFFER_BYTES).use { bos ->
@@ -714,11 +758,13 @@ class SftpSyncManager(
                                                 }
                                                 val expectedSize = tmpUpload.length()
                                                 if (expectedSize > 0L) {
-                                                    val corruptReason = if (config.verifyIntegrity) {
+                                                    // Always verify local copy integrity before uploading/repairing
+                                                    val mustVerify = config.verifyIntegrity || task.repairTarget != null
+                                                    val corruptReason = if (mustVerify) {
                                                         verifyBookFileIntegrity(tmpUpload, fname, expectedSize)
                                                     } else null
                                                     if (corruptReason != null) {
-                                                        val rel = if (folder.isEmpty()) fname else "$folder/$fname"
+                                                        val rel = if (task.targetFolder.isEmpty()) fname else "${task.targetFolder}/$fname"
                                                         corruptedList.add(
                                                             CorruptedBookEntry(
                                                                 relPath = rel,
@@ -734,12 +780,28 @@ class SftpSyncManager(
                                                         }
                                                         val remoteStatSize = runCatching { wSftp.stat(partRemotePath).size }.getOrDefault(-1L)
                                                         if (remoteStatSize == expectedSize) {
-                                                            val alreadyExists = runCatching { wSftp.stat(finalRemotePath) }.isSuccess
-                                                            if (!alreadyExists) {
+                                                            val repair = task.repairTarget
+                                                            if (repair != null) {
+                                                                // Back up corrupted remote file to .rebook_corrupted_backup/ before replacing
+                                                                val backupName = "${System.currentTimeMillis()}_${repair.relPath.replace('/', '_')}"
+                                                                val backupPath = joinRemote(backupRoot, backupName)
+                                                                val backedUp = runCatching { wSftp.rename(finalRemotePath, backupPath) }.isSuccess
+                                                                if (!backedUp) {
+                                                                    runCatching { wSftp.rm(finalRemotePath) }
+                                                                }
                                                                 wSftp.rename(partRemotePath, finalRemotePath)
-                                                                uploadedCount.incrementAndGet()
+                                                                repairedRemoteCount.incrementAndGet()
+                                                                synchronized(corruptedList) {
+                                                                    corruptedList.removeAll { it.relPath.equals(repair.relPath, ignoreCase = true) }
+                                                                }
                                                             } else {
-                                                                runCatching { wSftp.rm(partRemotePath) }
+                                                                val alreadyExists = runCatching { wSftp.stat(finalRemotePath) }.isSuccess
+                                                                if (!alreadyExists) {
+                                                                    wSftp.rename(partRemotePath, finalRemotePath)
+                                                                    uploadedCount.incrementAndGet()
+                                                                } else {
+                                                                    runCatching { wSftp.rm(partRemotePath) }
+                                                                }
                                                             }
                                                         } else {
                                                             runCatching { wSftp.rm(partRemotePath) }
@@ -752,9 +814,10 @@ class SftpSyncManager(
                                         } finally {
                                             runCatching { tmpUpload.delete() }
                                             val done = doneUp.incrementAndGet()
+                                            val actionLabel = if (task.repairTarget != null) "서버 손상본 복구" else "병렬 업로드"
                                             _status.value = SftpSyncStatus(
                                                 isRunning = true,
-                                                phaseMessage = "병렬 업로드 (${done}/${totalUp}, ${effUpWorkers}워커): $fname",
+                                                phaseMessage = "$actionLabel (${done}/${totalUp}, ${effUpWorkers}워커): $fname",
                                                 progressFraction = done.toFloat() / totalUp.coerceAtLeast(1),
                                                 corruptedFiles = corruptedList.toList()
                                             )
@@ -957,6 +1020,7 @@ class SftpSyncManager(
             val summary = SftpSyncSummary(
                 downloadedBooks = downloadedCount.get(),
                 uploadedBooks = uploadedCount.get(),
+                repairedRemoteBooks = repairedRemoteCount.get(),
                 updatedProgressCount = updatedProgress,
                 mergedAnnotationsCount = mergedAnnotations,
                 skippedExisting = skippedCount,
