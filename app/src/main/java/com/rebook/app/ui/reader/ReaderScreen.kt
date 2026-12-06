@@ -640,14 +640,40 @@ fun ReaderScreen(
                         totalPagesInChapter = totalPages
                     },
                     onNextChapter = {
+                        clearInlineSelection()
                         landOnLastPageNextChapter = false
                         viewModel.nextChapter()
                     },
                     onPrevChapter = {
+                        clearInlineSelection()
                         landOnLastPageNextChapter = true
                         viewModel.previousChapter()
                     },
                     onToggleHud = { showHud = !showHud },
+                    chapterAnnotations = chapterAnnotations,
+                    hasActiveSelection = selectionSliceKey != null,
+                    onTextSelected = { selectedText ->
+                        val cleaned = selectedText.trim()
+                        if (cleaned.isNotEmpty()) {
+                            val matchedParaIdx = paragraphs.indexOfFirst { it.contains(cleaned) }.coerceAtLeast(0)
+                            selectionSliceKey = "original_css_selection"
+                            selectionParagraphIndex = matchedParaIdx
+                            selectionRawText = cleaned
+                            selectionTfv = TextFieldValue(
+                                text = cleaned,
+                                selection = TextRange(0, cleaned.length)
+                            )
+                            selectionSegments = emptyList()
+                            selectionScrollRange = null
+                            showHud = false
+                        }
+                    },
+                    onAnnotationClicked = { annId ->
+                        chapterAnnotations.find { it.id == annId }?.let { hit ->
+                            editingBlockAnnotation = hit
+                        }
+                    },
+                    onClearSelection = { clearInlineSelection() },
                     modifier = Modifier.fillMaxSize()
                 )
             } else if (state.settings.verticalTextMode) {

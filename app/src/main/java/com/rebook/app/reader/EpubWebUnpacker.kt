@@ -20,7 +20,7 @@ data class UnpackedEpubData(
  */
 object EpubWebUnpacker {
 
-    private const val SPINE_MANIFEST = ".rebook_spine_v1.txt"
+    private const val SPINE_MANIFEST = ".rebook_spine_v2.txt"
 
     suspend fun ensureUnpacked(
         context: Context,
@@ -32,12 +32,15 @@ object EpubWebUnpacker {
         val outDir = File(context.cacheDir, "epub_web_cache/book_$bookId")
         val manifestFile = File(outDir, SPINE_MANIFEST)
         if (manifestFile.exists()) {
-            val cachedPaths = runCatching {
-                manifestFile.readLines().filter { it.isNotBlank() && File(it).exists() }
+            val rawLines = runCatching {
+                manifestFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
             }.getOrDefault(emptyList())
-            if (cachedPaths.isNotEmpty()) {
-                return@withContext UnpackedEpubData(outDir.absolutePath, cachedPaths)
+            val allExist = rawLines.isNotEmpty() && rawLines.all { File(it).exists() }
+            if (allExist) {
+                return@withContext UnpackedEpubData(outDir.absolutePath, rawLines)
             }
+            // Cache was partially evicted by OS or corrupted -> clean and re-unpack
+            runCatching { manifestFile.delete() }
         }
 
         var tempEpub: File? = null
@@ -93,8 +96,12 @@ object EpubWebUnpacker {
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 if (entry.isDirectory) continue
-                val clean = entry.name.replace('\\', '/').trimStart('/')
-                if (clean.isEmpty() || clean.startsWith("__MACOSX/") || clean.contains("..")) continue
+                val clean = entry.name
+                    .replace('\\', '/')
+                    .split('/')
+                    .filter { it.isNotEmpty() && it != "." }
+                    .joinToString("/")
+                if (clean.isEmpty() || clean.startsWith("__MACOSX/") || clean.split('/').any { it == ".." }) continue
                 val dest = File(outDir, clean)
                 if (!dest.canonicalPath.startsWith(canonicalRoot)) continue
                 dest.parentFile?.mkdirs()

@@ -1,14 +1,18 @@
 package com.rebook.app.ui.reader
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.ActionMode
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -27,6 +31,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,7 +40,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.Book
+import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.ReadingMode
@@ -43,14 +50,95 @@ import com.rebook.app.reader.EpubWebUnpacker
 import com.rebook.app.reader.UnpackedEpubData
 import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.ReaderSurfaceColors
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.util.Locale
 import kotlin.math.abs
+
+private const val REBOOK_VIRTUAL_HOST = "rebook.local"
+private const val REBOOK_VIRTUAL_ORIGIN = "https://$REBOOK_VIRTUAL_HOST"
+
+/**
+ * Custom WebView that suppresses Android's native text-selection ActionMode popup
+ * (copy/share/web-search bar) so Rebook's own reader toolbar (highlight/underline/post-it/copy)
+ * handles selections cleanly without fighting system popups.
+ */
+private class RebookOriginalWebView(context: Context) : WebView(context) {
+    override fun startActionMode(callback: ActionMode.Callback?): ActionMode? = null
+    override fun startActionMode(callback: ActionMode.Callback?, type: Int): ActionMode? = null
+}
+
+private fun mimeTypeForPath(path: String): Pair<String, String?> {
+    return when (path.substringAfterLast('.', "").lowercase(Locale.US)) {
+        // Serve XHTML as text/html so malformed publisher XML never triggers Chromium XML error pages
+        "xhtml", "html", "htm" -> "text/html" to "UTF-8"
+        "css" -> "text/css" to "UTF-8"
+        "js" -> "application/javascript" to "UTF-8"
+        "svg" -> "image/svg+xml" to "UTF-8"
+        "xml", "ncx", "opf" -> "application/xml" to "UTF-8"
+        "png" -> "image/png" to null
+        "jpg", "jpeg" -> "image/jpeg" to null
+        "gif" -> "image/gif" to null
+        "webp" -> "image/webp" to null
+        "bmp" -> "image/bmp" to null
+        "woff" -> "font/woff" to null
+        "woff2" -> "font/woff2" to null
+        "ttf" -> "font/ttf" to null
+        "otf" -> "font/otf" to null
+        "eot" -> "application/vnd.ms-fontobject" to null
+        else -> "application/octet-stream" to null
+    }
+}
+
+private fun buildVirtualChapterUrl(rootDir: File, chapterFile: File): String {
+    val rootCanonical = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
+    val fileCanonical = runCatching { chapterFile.canonicalPath }.getOrDefault(chapterFile.absolutePath)
+    val rel = if (fileCanonical.startsWith(rootCanonical)) {
+        fileCanonical.removePrefix(rootCanonical).trimStart(File.separatorChar)
+    } else {
+        chapterFile.name
+    }
+    val encodedPath = rel
+        .replace(File.separatorChar, '/')
+        .split('/')
+        .filter { it.isNotEmpty() }
+        .joinToString("/") { Uri.encode(it) }
+    return "$REBOOK_VIRTUAL_ORIGIN/$encodedPath"
+}
+
+private fun buildLowercaseFileIndex(rootDir: File): Map<String, File> {
+    val rootCanonical = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
+    val map = HashMap<String, File>()
+    rootDir.walkTopDown().forEach { f ->
+        if (f.isFile) {
+            val c = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+            if (c.startsWith(rootCanonical)) {
+                val rel = c.removePrefix(rootCanonical).trimStart(File.separatorChar)
+                    .replace(File.separatorChar, '/')
+                map[rel.lowercase(Locale.US)] = f
+            }
+        }
+    }
+    return map
+}
+
+private fun argbLongToCssRgba(argb: Long): String {
+    val a = ((argb ushr 24) and 0xFF) / 255.0
+    val r = (argb ushr 16) and 0xFF
+    val g = (argb ushr 8) and 0xFF
+    val b = argb and 0xFF
+    return String.format(Locale.US, "rgba(%d,%d,%d,%.3f)", r, g, b, a)
+}
 
 /**
  * Full EPUB 2/3 Original CSS Reader powered by:
  * 1) Rust + Rayon parallel ZIP extraction ([EpubWebUnpacker]) for instant local disk caching
- * 2) Hardware-accelerated Chromium WebView rendering 100% of publisher CSS (`@font-face`,
- *    tables, ruby annotations, blockquotes, indents, SVGs, vertical writing, multi-column pagination)
+ * 2) Virtual HTTPS local asset serving (`https://rebook.local/`) with case-insensitive fallback
+ *    to eliminate `file://` `net::ERR_FILE_NOT_FOUND` errors
+ * 3) GPU `translate3d` multi-column pagination + Rebook native reader selection/annotation bridge
  */
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
@@ -66,6 +154,11 @@ fun EpubOriginalCssReader(
     onNextChapter: () -> Unit,
     onPrevChapter: () -> Unit,
     onToggleHud: () -> Unit,
+    chapterAnnotations: List<BookAnnotation> = emptyList(),
+    hasActiveSelection: Boolean = false,
+    onTextSelected: (selectedText: String) -> Unit = {},
+    onAnnotationClicked: (annotationId: Long) -> Unit = {},
+    onClearSelection: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -94,9 +187,19 @@ fun EpubOriginalCssReader(
         return
     }
 
+    val rootDir = remember(data.rootDir) { File(data.rootDir) }
+    val canonicalRoot = remember(data.rootDir) {
+        runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
+    }
+    val lowerFileIndex = remember(data.rootDir, data.chapterPaths.size) {
+        buildLowercaseFileIndex(rootDir)
+    }
+
     val safeChapterIdx = currentChapterIndex.coerceIn(0, (data.chapterPaths.size - 1).coerceAtLeast(0))
     val chapterPath = data.chapterPaths[safeChapterIdx]
-    val chapterUrl = remember(chapterPath) { Uri.fromFile(File(chapterPath)).toString() }
+    val chapterUrl = remember(data.rootDir, chapterPath) {
+        buildVirtualChapterUrl(rootDir, File(chapterPath))
+    }
 
     val isPaged = settings.readingMode == ReadingMode.PAGED
     val isVertical = settings.verticalTextMode
@@ -107,6 +210,46 @@ fun EpubOriginalCssReader(
     var pageLoaded by remember(chapterPath) { mutableStateOf(false) }
 
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
+
+    // Keep latest Compose states/callbacks accessible from WebView listeners without stale closures
+    val latestIsPaged by rememberUpdatedState(isPaged)
+    val latestIsVertical by rememberUpdatedState(isVertical)
+    val latestIsRtl by rememberUpdatedState(isRtl)
+    val latestLandOnLastPage by rememberUpdatedState(landOnLastPage)
+    val latestOnConsumedLandOnLastPage by rememberUpdatedState(onConsumedLandOnLastPage)
+    val latestOnPageStateChanged by rememberUpdatedState(onPageStateChanged)
+    val latestOnNextChapter by rememberUpdatedState(onNextChapter)
+    val latestOnPrevChapter by rememberUpdatedState(onPrevChapter)
+    val latestOnToggleHud by rememberUpdatedState(onToggleHud)
+    val latestHasActiveSelection by rememberUpdatedState(hasActiveSelection)
+    val latestOnTextSelected by rememberUpdatedState(onTextSelected)
+    val latestOnAnnotationClicked by rememberUpdatedState(onAnnotationClicked)
+    val latestOnClearSelection by rememberUpdatedState(onClearSelection)
+    val latestAnnotations by rememberUpdatedState(chapterAnnotations)
+    val latestIsDark by rememberUpdatedState(surfaceColors.isDark)
+
+    fun buildAnnotationsJson(anns: List<BookAnnotation>, isDark: Boolean): String {
+        val arr = JSONArray()
+        for (ann in anns) {
+            if (ann.type == AnnotationType.BOOKMARK || ann.type == AnnotationType.POST_IT) continue
+            val ex = ann.excerpt.trim()
+            if (ex.isEmpty()) continue
+            val obj = JSONObject()
+            obj.put("id", ann.id)
+            obj.put("excerpt", ex)
+            obj.put("isUnderline", ann.type == AnnotationType.UNDERLINE || ann.type == AnnotationType.PDF_UNDERLINE)
+            obj.put("bg", argbLongToCssRgba(if (isDark) ann.tone.hexDark else ann.tone.hexLight))
+            obj.put("ul", argbLongToCssRgba(if (isDark) ann.tone.underlineDark else ann.tone.underlineLight))
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    fun applyAnnotationsToWebView(wv: WebView) {
+        val jsonStr = buildAnnotationsJson(latestAnnotations, latestIsDark)
+        val escaped = JSONObject.quote(jsonStr)
+        wv.evaluateJavascript("window.__rebookApplyAnnotations && window.__rebookApplyAnnotations($escaped);", null)
+    }
 
     fun applyCssAndLayout(wv: WebView, jumpToLast: Boolean = false) {
         val bgHex = String.format("#%06X", surfaceColors.background.toArgb() and 0xFFFFFF)
@@ -148,58 +291,266 @@ fun EpubOriginalCssReader(
                 var vh = window.innerHeight || document.documentElement.clientHeight || 640;
                 var reqCols = $cols;
                 var effCols = reqCols === 0 ? (vw > vh ? 2 : 1) : reqCols;
-                var gap = effCols > 1 ? 28 : 0;
-                var colW = Math.max(80, Math.floor((vw - $padL - $padR - gap * (effCols - 1)) / effCols));
+                var gap = effCols > 1 ? 28 : ($padL + $padR);
+                var colW = Math.max(80, Math.floor((vw - $padL - $padR - (effCols > 1 ? gap * (effCols - 1) : 0)) / effCols));
 
-                var css = 'html, body { background-color: $bgHex !important; margin: 0 !important; box-sizing: border-box !important; $writingRule $boldRule $italicRule $underlineRule } '
+                var css = 'html, body { background-color: $bgHex !important; margin: 0 !important; box-sizing: border-box !important; '
+                    + '-webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; '
+                    + '-webkit-tap-highlight-color: transparent !important; $writingRule $boldRule $italicRule $underlineRule } '
+                    + '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; } '
                     + '$darkOverride '
                     + 'img, svg { max-width: 100% !important; max-height: ' + Math.max(120, vh - $padT - $padB - 8) + 'px !important; height: auto !important; object-fit: contain; break-inside: avoid; } '
-                    + 'table { max-width: 100% !important; border-collapse: collapse; } ';
+                    + 'table { max-width: 100% !important; border-collapse: collapse; } '
+                    + '.__rebook_temp_sel { background-color: rgba(59, 130, 246, 0.30) !important; border-radius: 3px; } '
+                    + 'mark.__rebook_ann { color: inherit !important; border-radius: 2px; padding: 0 1px; } ';
 
                 if (isPaged && !isVertical) {
-                    css += 'html { height: ' + vh + 'px !important; overflow: hidden !important; } '
-                        + 'body { height: ' + vh + 'px !important; padding: ${padT}px ${padR}px ${padB}px ${padL}px !important; '
+                    css += 'html { width: ' + vw + 'px !important; height: ' + vh + 'px !important; overflow: hidden !important; position: relative !important; } '
+                        + 'body { width: ' + vw + 'px !important; height: ' + vh + 'px !important; '
+                        + 'padding: ${padT}px ${padR}px ${padB}px ${padL}px !important; '
                         + 'column-width: ' + colW + 'px !important; -webkit-column-width: ' + colW + 'px !important; '
-                        + 'column-gap: ' + (effCols > 1 ? gap : ($padL + $padR)) + 'px !important; '
-                        + '-webkit-column-gap: ' + (effCols > 1 ? gap : ($padL + $padR)) + 'px !important; '
-                        + 'column-fill: auto !important; overflow: hidden !important; } ';
+                        + 'column-gap: ' + gap + 'px !important; -webkit-column-gap: ' + gap + 'px !important; '
+                        + 'column-fill: auto !important; overflow: visible !important; will-change: transform; } ';
                 } else {
-                    css += 'html { height: auto !important; overflow-y: auto !important; overflow-x: hidden !important; } '
-                        + 'body { height: auto !important; padding: ${padT}px ${padR}px ${padB}px ${padL}px !important; } ';
+                    css += 'html { width: auto !important; height: auto !important; overflow-y: auto !important; overflow-x: hidden !important; } '
+                        + 'body { width: auto !important; height: auto !important; transform: none !important; padding: ${padT}px ${padR}px ${padB}px ${padL}px !important; overflow: visible !important; } ';
                 }
                 existing.textContent = css;
 
                 window.__rebookPageW = vw;
+                window.__rebookApplyPageTransform = function(pageIdx) {
+                    if (!isPaged || isVertical) {
+                        document.body.style.transform = 'none';
+                        return;
+                    }
+                    document.body.style.transform = 'translate3d(' + (-pageIdx * vw) + 'px, 0, 0)';
+                };
+
                 window.__rebookComputePages = function() {
                     if (!isPaged || isVertical) {
                         window.__rebookTotal = 1;
+                        window.__rebookCur = 0;
+                        document.body.style.transform = 'none';
                         if (window.RebookBridge) window.RebookBridge.onPages(0, 1);
                         return;
                     }
-                    var sw = Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, vw);
+                    document.body.style.transform = 'none';
+                    var sw = Math.max(document.body.scrollWidth, document.documentElement.scrollWidth, vw);
                     var total = Math.max(1, Math.ceil((sw - 2) / vw));
                     window.__rebookTotal = total;
                     var cur = ${if (jumpToLast) "total - 1" else "Math.min(window.__rebookCur || 0, total - 1)"};
+                    if (cur < 0) cur = 0;
                     window.__rebookCur = cur;
-                    window.scrollTo(cur * vw, 0);
+                    window.__rebookApplyPageTransform(cur);
                     if (window.RebookBridge) window.RebookBridge.onPages(cur, total);
                 };
+
                 window.__rebookGoTo = function(idx) {
                     var total = window.__rebookTotal || 1;
                     var clamped = Math.max(0, Math.min(idx, total - 1));
                     window.__rebookCur = clamped;
-                    window.scrollTo(clamped * (window.__rebookPageW || vw), 0);
+                    window.__rebookApplyPageTransform(clamped);
                     if (window.RebookBridge) window.RebookBridge.onPages(clamped, total);
                 };
-                setTimeout(window.__rebookComputePages, 35);
+
+                // Clear any native selection and custom Rebook temporary selection highlight
+                window.__rebookClearSelection = function() {
+                    try {
+                        var sel = window.getSelection();
+                        if (sel) sel.removeAllRanges();
+                    } catch (e) {}
+                    window.__rebookSelAnchor = null;
+                    var spans = document.querySelectorAll('span.__rebook_temp_sel');
+                    for (var i = 0; i < spans.length; i++) {
+                        var s = spans[i];
+                        var p = s.parentNode;
+                        if (p) {
+                            while (s.firstChild) p.insertBefore(s.firstChild, s);
+                            p.removeChild(s);
+                            p.normalize();
+                        }
+                    }
+                };
+
+                function wrapRangeWithTempSel(range) {
+                    if (!range || range.collapsed) return '';
+                    var txt = range.toString().trim();
+                    if (!txt) return '';
+                    try {
+                        var walker = document.createTreeWalker(
+                            range.commonAncestorContainer.nodeType === 3 ? range.commonAncestorContainer.parentNode : range.commonAncestorContainer,
+                            NodeFilter.SHOW_TEXT,
+                            null
+                        );
+                        var nodes = [];
+                        var n;
+                        while ((n = walker.nextNode())) {
+                            if (!n.nodeValue || !n.nodeValue.trim()) continue;
+                            if (range.intersectsNode(n)) nodes.push(n);
+                        }
+                        for (var i = 0; i < nodes.length; i++) {
+                            var tn = nodes[i];
+                            var start = (tn === range.startContainer) ? range.startOffset : 0;
+                            var end = (tn === range.endContainer) ? range.endOffset : tn.nodeValue.length;
+                            if (end <= start) continue;
+                            var sub = document.createRange();
+                            sub.setStart(tn, start);
+                            sub.setEnd(tn, end);
+                            var sp = document.createElement('span');
+                            sp.className = '__rebook_temp_sel';
+                            sub.surroundContents(sp);
+                        }
+                    } catch (e) {}
+                    return txt;
+                }
+
+                function expandToWordRange(node, offset) {
+                    var r = document.createRange();
+                    if (!node || node.nodeType !== 3) return null;
+                    var text = node.nodeValue || '';
+                    if (!text.length) return null;
+                    var pos = Math.max(0, Math.min(offset, text.length - 1));
+                    var s = pos;
+                    var e = pos + 1;
+                    var sep = /[\s\u00A0,.!?;:()\[\]{}"'“”‘’<>]/;
+                    while (s > 0 && !sep.test(text.charAt(s - 1))) s--;
+                    while (e < text.length && !sep.test(text.charAt(e))) e++;
+                    r.setStart(node, s);
+                    r.setEnd(node, e);
+                    return r;
+                }
+
+                window.__rebookSelectAt = function(cx, cy) {
+                    window.__rebookClearSelection();
+                    var r = document.caretRangeFromPoint ? document.caretRangeFromPoint(cx, cy) : null;
+                    if (!r || !r.startContainer) return;
+                    var node = r.startContainer;
+                    var off = r.startOffset;
+                    if (node.nodeType !== 3) {
+                        var tw = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, null);
+                        node = tw.nextNode();
+                        off = 0;
+                    }
+                    if (!node) return;
+                    var wr = expandToWordRange(node, off);
+                    if (!wr) return;
+                    window.__rebookSelAnchor = { node: wr.startContainer, start: wr.startOffset, end: wr.endOffset };
+                    var txt = wrapRangeWithTempSel(wr);
+                    if (txt && window.RebookBridge) {
+                        window.RebookBridge.onTextSelected(txt);
+                    }
+                };
+
+                window.__rebookExtendSelectTo = function(cx, cy) {
+                    var anchor = window.__rebookSelAnchor;
+                    if (!anchor || !anchor.node || !anchor.node.isConnected) return;
+                    var r = document.caretRangeFromPoint ? document.caretRangeFromPoint(cx, cy) : null;
+                    if (!r || !r.startContainer || r.startContainer.nodeType !== 3) return;
+                    var targetNode = r.startContainer;
+                    var targetOff = r.startOffset;
+
+                    // Unwrap previous temporary highlight without losing anchor reference
+                    var spans = document.querySelectorAll('span.__rebook_temp_sel');
+                    for (var i = 0; i < spans.length; i++) {
+                        var s = spans[i];
+                        var p = s.parentNode;
+                        if (p) {
+                            while (s.firstChild) p.insertBefore(s.firstChild, s);
+                            p.removeChild(s);
+                        }
+                    }
+
+                    try {
+                        var cmpRangeA = document.createRange();
+                        cmpRangeA.setStart(anchor.node, Math.min(anchor.start, anchor.node.nodeValue.length));
+                        var cmpRangeB = document.createRange();
+                        cmpRangeB.setStart(targetNode, Math.min(targetOff, targetNode.nodeValue.length));
+                        var order = cmpRangeA.compareBoundaryPoints(Range.START_TO_START, cmpRangeB);
+
+                        var finalRange = document.createRange();
+                        if (order <= 0) {
+                            finalRange.setStart(anchor.node, Math.min(anchor.start, anchor.node.nodeValue.length));
+                            finalRange.setEnd(targetNode, Math.min(targetOff, targetNode.nodeValue.length));
+                        } else {
+                            finalRange.setStart(targetNode, Math.min(targetOff, targetNode.nodeValue.length));
+                            finalRange.setEnd(anchor.node, Math.min(anchor.end, anchor.node.nodeValue.length));
+                        }
+                        var txt = wrapRangeWithTempSel(finalRange);
+                        if (txt && window.RebookBridge) {
+                            window.RebookBridge.onTextSelected(txt);
+                        }
+                    } catch (e) {}
+                };
+
+                window.__rebookHitAnnotationAt = function(cx, cy) {
+                    var el = document.elementFromPoint(cx, cy);
+                    while (el && el !== document.body) {
+                        if (el.tagName && el.tagName.toLowerCase() === 'mark' && el.dataset && el.dataset.annId) {
+                            return el.dataset.annId;
+                        }
+                        el = el.parentElement;
+                    }
+                    return '';
+                };
+
+                window.__rebookApplyAnnotations = function(jsonStr) {
+                    // Remove previous annotation marks first
+                    var oldMarks = document.querySelectorAll('mark.__rebook_ann');
+                    for (var i = 0; i < oldMarks.length; i++) {
+                        var m = oldMarks[i];
+                        var p = m.parentNode;
+                        if (p) {
+                            while (m.firstChild) p.insertBefore(m.firstChild, m);
+                            p.removeChild(m);
+                            p.normalize();
+                        }
+                    }
+                    var list = [];
+                    try { list = JSON.parse(jsonStr); } catch (e) { return; }
+                    if (!list || !list.length) return;
+
+                    for (var k = 0; k < list.length; k++) {
+                        var ann = list[k];
+                        var needle = ann.excerpt;
+                        if (!needle) continue;
+                        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+                        var tn;
+                        while ((tn = walker.nextNode())) {
+                            var val = tn.nodeValue;
+                            if (!val) continue;
+                            var idx = val.indexOf(needle);
+                            if (idx >= 0) {
+                                try {
+                                    var r = document.createRange();
+                                    r.setStart(tn, idx);
+                                    r.setEnd(tn, idx + needle.length);
+                                    var mk = document.createElement('mark');
+                                    mk.className = '__rebook_ann';
+                                    mk.dataset.annId = String(ann.id);
+                                    if (ann.isUnderline) {
+                                        mk.style.backgroundColor = 'transparent';
+                                        mk.style.borderBottom = '2px solid ' + ann.ul;
+                                    } else {
+                                        mk.style.backgroundColor = ann.bg;
+                                    }
+                                    r.surroundContents(mk);
+                                    break;
+                                } catch (e) {}
+                            }
+                        }
+                    }
+                };
+
+                setTimeout(window.__rebookComputePages, 40);
             })();
         """.trimIndent()
         wv.evaluateJavascript(js, null)
+        applyAnnotationsToWebView(wv)
     }
 
     fun goNext() {
-        if (!isPaged || isVertical) {
-            onNextChapter()
+        if (!latestIsPaged || latestIsVertical) {
+            latestOnNextChapter()
             return
         }
         if (currentPageInChapter + 1 < totalPagesInChapter) {
@@ -207,13 +558,13 @@ fun EpubOriginalCssReader(
             currentPageInChapter = next
             webViewRef.value?.evaluateJavascript("window.__rebookGoTo && window.__rebookGoTo($next);", null)
         } else {
-            onNextChapter()
+            latestOnNextChapter()
         }
     }
 
     fun goPrev() {
-        if (!isPaged || isVertical) {
-            onPrevChapter()
+        if (!latestIsPaged || latestIsVertical) {
+            latestOnPrevChapter()
             return
         }
         if (currentPageInChapter > 0) {
@@ -221,7 +572,7 @@ fun EpubOriginalCssReader(
             currentPageInChapter = prev
             webViewRef.value?.evaluateJavascript("window.__rebookGoTo && window.__rebookGoTo($prev);", null)
         } else {
-            onPrevChapter()
+            latestOnPrevChapter()
         }
     }
 
@@ -249,6 +600,21 @@ fun EpubOriginalCssReader(
         }
     }
 
+    // Re-apply annotations whenever highlights/underlines change
+    LaunchedEffect(pageLoaded, chapterAnnotations, surfaceColors.isDark) {
+        val wv = webViewRef.value ?: return@LaunchedEffect
+        if (pageLoaded) {
+            applyAnnotationsToWebView(wv)
+        }
+    }
+
+    // Clear WebView temporary highlight when ReaderScreen dismisses its toolbar
+    LaunchedEffect(hasActiveSelection) {
+        if (!hasActiveSelection) {
+            webViewRef.value?.evaluateJavascript("window.__rebookClearSelection && window.__rebookClearSelection();", null)
+        }
+    }
+
     // Load new chapter URL when chapter changes
     LaunchedEffect(chapterUrl) {
         val wv = webViewRef.value ?: return@LaunchedEffect
@@ -269,13 +635,14 @@ fun EpubOriginalCssReader(
         }
     }
 
-    val tapSlopPx = with(density) { 16.dp.toPx() }
-    val swipeThresholdPx = with(density) { 48.dp.toPx() }
+    val tapSlopPx = with(density) { 18.dp.toPx() }
+    val swipeThresholdPx = with(density) { 42.dp.toPx() }
 
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { ctx ->
-            WebView(ctx).apply {
+            val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat().coerceAtLeast(tapSlopPx)
+            RebookOriginalWebView(ctx).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -284,6 +651,9 @@ fun EpubOriginalCssReader(
                 setBackgroundColor(surfaceColors.background.toArgb())
                 isHorizontalScrollBarEnabled = false
                 isVerticalScrollBarEnabled = !isPaged
+                isLongClickable = false
+                isHapticFeedbackEnabled = false
+                setOnLongClickListener { true }
 
                 this.settings.apply {
                     javaScriptEnabled = true
@@ -307,7 +677,17 @@ fun EpubOriginalCssReader(
                             mainHandler.post {
                                 currentPageInChapter = cur.coerceAtLeast(0)
                                 totalPagesInChapter = total.coerceAtLeast(1)
-                                onPageStateChanged(currentPageInChapter, totalPagesInChapter)
+                                latestOnPageStateChanged(currentPageInChapter, totalPagesInChapter)
+                            }
+                        }
+
+                        @JavascriptInterface
+                        fun onTextSelected(text: String) {
+                            mainHandler.post {
+                                val cleaned = text.trim()
+                                if (cleaned.isNotEmpty()) {
+                                    latestOnTextSelected(cleaned)
+                                }
                             }
                         }
                     },
@@ -316,17 +696,63 @@ fun EpubOriginalCssReader(
 
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        val url = request?.url?.toString().orEmpty()
-                        // Allow internal chapter anchors/files; block external web navigation
-                        return !url.startsWith("file://")
+                        val url = request?.url ?: return true
+                        // Allow navigation within our virtual EPUB host; block external internet navigation
+                        return url.host != REBOOK_VIRTUAL_HOST
+                    }
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                        if (uri.host != REBOOK_VIRTUAL_HOST) {
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        val rawPath = Uri.decode(uri.encodedPath.orEmpty()).trimStart('/')
+                        val normalizedRel = rawPath
+                            .replace('\\', '/')
+                            .split('/')
+                            .filter { it.isNotEmpty() && it != "." }
+                            .joinToString("/")
+
+                        var target: File? = null
+                        if (normalizedRel.isNotEmpty()) {
+                            val direct = File(rootDir, normalizedRel)
+                            val directCanonical = runCatching { direct.canonicalPath }.getOrNull()
+                            if (directCanonical != null && directCanonical.startsWith(canonicalRoot) && direct.isFile) {
+                                target = direct
+                            } else {
+                                // Case-insensitive fallback (common in Windows-authored EPUBs)
+                                target = lowerFileIndex[normalizedRel.lowercase(Locale.US)]
+                                    ?: lowerFileIndex[normalizedRel.substringAfterLast('/').lowercase(Locale.US)]
+                            }
+                        }
+
+                        if (target != null && target.isFile) {
+                            val (mime, charset) = mimeTypeForPath(target.name)
+                            return runCatching {
+                                WebResourceResponse(mime, charset, FileInputStream(target))
+                            }.getOrNull()
+                        }
+
+                        // Graceful fallback instead of raw Chromium net::ERR_FILE_NOT_FOUND error page
+                        val lower = normalizedRel.lowercase(Locale.US)
+                        return if (lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")) {
+                            val fallbackHtml = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
+                            WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(fallbackHtml.toByteArray()))
+                        } else {
+                            WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                        }
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         if (view != null) {
                             pageLoaded = true
-                            val jumpLast = landOnLastPage
-                            if (jumpLast) onConsumedLandOnLastPage()
+                            val jumpLast = latestLandOnLastPage
+                            if (jumpLast) latestOnConsumedLandOnLastPage()
                             applyCssAndLayout(view, jumpToLast = jumpLast)
                         }
                     }
@@ -335,44 +761,113 @@ fun EpubOriginalCssReader(
                 var downX = 0f
                 var downY = 0f
                 var downTime = 0L
+                var isLongPressSelecting = false
+                var longPressRunnable: Runnable? = null
+
+                fun cancelPendingLongPress() {
+                    longPressRunnable?.let { mainHandler.removeCallbacks(it) }
+                    longPressRunnable = null
+                }
+
                 setOnTouchListener { v, ev ->
+                    val wv = v as WebView
+                    val dpr = density.density.coerceAtLeast(1f)
+                    val pagedNow = latestIsPaged && !latestIsVertical
+                    val rtlNow = latestIsRtl
+
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
                             downX = ev.x
                             downY = ev.y
                             downTime = ev.eventTime
-                            false
+                            isLongPressSelecting = false
+                            cancelPendingLongPress()
+
+                            val cx = ev.x / dpr
+                            val cy = ev.y / dpr
+                            val r = Runnable {
+                                isLongPressSelecting = true
+                                wv.evaluateJavascript("window.__rebookSelectAt && window.__rebookSelectAt($cx, $cy);", null)
+                            }
+                            longPressRunnable = r
+                            mainHandler.postDelayed(r, 420L)
+                            // In paged mode consume ACTION_DOWN so Chromium never starts native scroll/selection
+                            pagedNow
                         }
+
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = ev.x - downX
+                            val dy = ev.y - downY
+                            if (isLongPressSelecting) {
+                                val cx = ev.x / dpr
+                                val cy = ev.y / dpr
+                                wv.evaluateJavascript("window.__rebookExtendSelectTo && window.__rebookExtendSelectTo($cx, $cy);", null)
+                                true
+                            } else {
+                                if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                                    cancelPendingLongPress()
+                                }
+                                pagedNow
+                            }
+                        }
+
                         MotionEvent.ACTION_UP -> {
+                            cancelPendingLongPress()
+                            if (isLongPressSelecting) {
+                                isLongPressSelecting = false
+                                return@setOnTouchListener true
+                            }
+
                             val dx = ev.x - downX
                             val dy = ev.y - downY
                             val dt = ev.eventTime - downTime
                             val width = v.width.coerceAtLeast(1).toFloat()
 
-                            if (abs(dx) < tapSlopPx && abs(dy) < tapSlopPx && dt < 350L) {
-                                if (!isPaged) {
-                                    onToggleHud()
-                                } else {
-                                    val ratio = ev.x / width
-                                    when {
-                                        ratio < 0.28f -> if (isRtl) goNext() else goPrev()
-                                        ratio > 0.72f -> if (isRtl) goPrev() else goNext()
-                                        else -> onToggleHud()
+                            if (abs(dx) < touchSlop && abs(dy) < touchSlop && dt < 380L) {
+                                if (latestHasActiveSelection) {
+                                    latestOnClearSelection()
+                                    wv.evaluateJavascript("window.__rebookClearSelection && window.__rebookClearSelection();", null)
+                                    return@setOnTouchListener true
+                                }
+                                val cx = ev.x / dpr
+                                val cy = ev.y / dpr
+                                val ratio = ev.x / width
+                                // Check if user tapped an existing highlight/underline first
+                                wv.evaluateJavascript("window.__rebookHitAnnotationAt ? window.__rebookHitAnnotationAt($cx, $cy) : '';") { raw ->
+                                    val idStr = raw?.trim()?.trim('"').orEmpty()
+                                    val annId = idStr.toLongOrNull()
+                                    if (annId != null) {
+                                        latestOnAnnotationClicked(annId)
+                                    } else if (!pagedNow) {
+                                        latestOnToggleHud()
+                                    } else {
+                                        when {
+                                            ratio < 0.28f -> if (rtlNow) goNext() else goPrev()
+                                            ratio > 0.72f -> if (rtlNow) goPrev() else goNext()
+                                            else -> latestOnToggleHud()
+                                        }
                                     }
                                 }
                                 true
-                            } else if (isPaged && abs(dx) >= swipeThresholdPx && abs(dx) > abs(dy) * 1.15f) {
+                            } else if (pagedNow && abs(dx) >= swipeThresholdPx && abs(dx) > abs(dy) * 1.15f) {
                                 if (dx < 0f) {
-                                    if (isRtl) goPrev() else goNext()
+                                    if (rtlNow) goPrev() else goNext()
                                 } else {
-                                    if (isRtl) goNext() else goPrev()
+                                    if (rtlNow) goNext() else goPrev()
                                 }
                                 true
                             } else {
-                                false
+                                pagedNow
                             }
                         }
-                        else -> isPaged && !isVertical && ev.actionMasked == MotionEvent.ACTION_MOVE
+
+                        MotionEvent.ACTION_CANCEL -> {
+                            cancelPendingLongPress()
+                            isLongPressSelecting = false
+                            pagedNow
+                        }
+
+                        else -> pagedNow
                     }
                 }
 

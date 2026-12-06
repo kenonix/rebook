@@ -1865,10 +1865,14 @@ pub fn unpack_epub_parallel(epub_path: String, output_dir: String) -> Option<Unp
             continue;
         }
         let raw_name = entry.name().replace('\\', "/");
-        let clean = raw_name.trim_start_matches('/').to_string();
+        let clean = raw_name
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect::<Vec<_>>()
+            .join("/");
         if clean.is_empty()
             || clean.starts_with("__MACOSX/")
-            || clean.split('/').any(|seg| seg == ".." || seg.is_empty())
+            || clean.split('/').any(|seg| seg == "..")
             || entry.size() > 32 * 1024 * 1024
         {
             continue;
