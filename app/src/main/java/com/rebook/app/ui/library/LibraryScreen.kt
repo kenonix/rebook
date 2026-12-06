@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Folder
@@ -114,11 +115,16 @@ fun LibraryScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val sftpConfig by viewModel.sftpConfigFlow.collectAsStateWithLifecycle()
+    val sftpSyncStatus by viewModel.sftpSyncStatus.collectAsStateWithLifecycle()
+    val sftpTestMessage by viewModel.sftpTestMessage.collectAsStateWithLifecycle()
+    val isTestingSftp by viewModel.isTestingSftp.collectAsStateWithLifecycle()
     val colors = RebookTokens.colors
     val context = LocalContext.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var densityMenuExpanded by remember { mutableStateOf(false) }
     var scanMenuExpanded by remember { mutableStateOf(false) }
+    var showSftpDialog by remember { mutableStateOf(false) }
     var editingCollectionBook by remember { mutableStateOf<Book?>(null) }
     var selectedBookIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val isSelectionMode = selectedBookIds.isNotEmpty()
@@ -282,6 +288,20 @@ fun LibraryScreen(
                         expanded = scanMenuExpanded,
                         onDismissRequest = { scanMenuExpanded = false }
                     ) {
+                        DropdownMenuItem(
+                            text = { Text(tr("SFTP 서버 동기화", "SFTP Server Sync")) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.CloudSync,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                scanMenuExpanded = false
+                                showSftpDialog = true
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text(tr("기존 폴더 다시 스캔", "Rescan Loaded Folders")) },
                             leadingIcon = {
@@ -769,6 +789,19 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    if (showSftpDialog) {
+        SftpSyncDialog(
+            initialConfig = sftpConfig,
+            syncStatus = sftpSyncStatus,
+            testMessage = sftpTestMessage,
+            isTesting = isTestingSftp,
+            onDismiss = { showSftpDialog = false },
+            onSaveConfig = viewModel::saveSftpConfig,
+            onTestConnection = viewModel::testSftpConnection,
+            onSyncNow = viewModel::syncSftpNow
+        )
     }
 
     if (showMoveToLibraryDialog && selectedBookIds.isNotEmpty()) {

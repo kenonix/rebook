@@ -12,8 +12,14 @@ interface AnnotationDao {
     @Query("SELECT * FROM annotations ORDER BY createdAt DESC")
     fun observeAllAnnotations(): Flow<List<AnnotationEntity>>
 
+    @Query("SELECT * FROM annotations ORDER BY createdAt DESC")
+    suspend fun getAllAnnotations(): List<AnnotationEntity>
+
     @Query("SELECT * FROM annotations WHERE bookId = :bookId ORDER BY chapterIndex ASC, paragraphIndex ASC, createdAt DESC")
     fun observeAnnotationsForBook(bookId: Long): Flow<List<AnnotationEntity>>
+
+    @Query("SELECT * FROM annotations WHERE bookId = :bookId ORDER BY chapterIndex ASC, paragraphIndex ASC, createdAt DESC")
+    suspend fun getAnnotationsForBook(bookId: Long): List<AnnotationEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAnnotation(annotation: AnnotationEntity): Long

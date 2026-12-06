@@ -7,6 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.FolderImportProgress
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.data.sync.SftpConfig
+import com.rebook.app.data.sync.SftpConfigRepository
+import com.rebook.app.data.sync.SftpSyncManager
+import com.rebook.app.data.sync.SftpSyncStatus
 import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.Book
@@ -45,8 +49,21 @@ data class LibraryUiState(
 
 class LibraryViewModel(
     private val repository: LibraryRepository,
-    private val preferences: ReaderPreferencesRepository
+    private val preferences: ReaderPreferencesRepository,
+    private val sftpConfigRepository: SftpConfigRepository,
+    private val sftpSyncManager: SftpSyncManager
 ) : ViewModel() {
+
+    val sftpConfigFlow: StateFlow<SftpConfig> = sftpConfigRepository.configFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = SftpConfig()
+    )
+    val sftpSyncStatus: StateFlow<SftpSyncStatus> = sftpSyncManager.status
+    private val _sftpTestMessage = MutableStateFlow<String?>(null)
+    val sftpTestMessage: StateFlow<String?> = _sftpTestMessage
+    private val _isTestingSftp = MutableStateFlow(false)
+    val isTestingSftp: StateFlow<Boolean> = _isTestingSftp
 
     private val filterFlow = MutableStateFlow(LibraryFilter.ALL)
     private val sortFlow = MutableStateFlow(LibrarySort.RECENT)
@@ -62,6 +79,12 @@ class LibraryViewModel(
     init {
         viewModelScope.launch {
             repository.ensureSeeded()
+            val sftpCfg = sftpConfigRepository.getConfig()
+            if (sftpCfg.autoSyncOnStart && sftpCfg.isConfigured) {
+                sftpSyncManager.syncNow(sftpCfg).onSuccess { summary ->
+                    statusMessageFlow.value = "SFTP 자동 동기화: ${summary.toKoreanSummary()}"
+                }
+            }
         }
         viewModelScope.launch {
             preferences.settingsFlow.collect { s ->
@@ -424,14 +447,48 @@ class LibraryViewModel(
         }
     }
 
+    fun saveSftpConfig(config: SftpConfig) {
+        viewModelScope.launch {
+            sftpConfigRepository.saveConfig(config)
+        }
+    }
+
+    fun testSftpConnection(config: SftpConfig) {
+        viewModelScope.launch {
+            _isTestingSftp.value = true
+            _sftpTestMessage.value = null
+            val res = sftpSyncManager.testConnection(config)
+            _sftpTestMessage.value = res.fold(
+                onSuccess = { it },
+                onFailure = { it.message ?: "연결 실패" }
+            )
+            _isTestingSftp.value = false
+        }
+    }
+
+    fun syncSftpNow(config: SftpConfig) {
+        viewModelScope.launch {
+            sftpConfigRepository.saveConfig(config)
+            _sftpTestMessage.value = null
+            val res = sftpSyncManager.syncNow(config)
+            res.onSuccess { summary ->
+                statusMessageFlow.value = "SFTP 동기화 완료: ${summary.toKoreanSummary()}"
+            }.onFailure { err ->
+                statusMessageFlow.value = err.message ?: "SFTP 동기화 실패"
+            }
+        }
+    }
+
     companion object {
         fun factory(
             repository: LibraryRepository,
-            preferences: ReaderPreferencesRepository
+            preferences: ReaderPreferencesRepository,
+            sftpConfigRepository: SftpConfigRepository,
+            sftpSyncManager: SftpSyncManager
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return LibraryViewModel(repository, preferences) as T
+                return LibraryViewModel(repository, preferences, sftpConfigRepository, sftpSyncManager) as T
             }
         }
     }

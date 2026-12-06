@@ -4,6 +4,8 @@ import android.content.Context
 import com.rebook.app.data.local.RebookDatabase
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.data.sync.SftpConfigRepository
+import com.rebook.app.data.sync.SftpSyncManager
 import com.rebook.app.reader.TtsController
 
 class AppContainer(context: Context) {
@@ -16,6 +18,12 @@ class AppContainer(context: Context) {
         bookDao = database.bookDao(),
         annotationDao = database.annotationDao(),
         sessionDao = database.readingSessionDao()
+    )
+    val sftpConfigRepository: SftpConfigRepository = SftpConfigRepository(appContext)
+    val sftpSyncManager: SftpSyncManager = SftpSyncManager(
+        context = appContext,
+        libraryRepository = libraryRepository,
+        configRepository = sftpConfigRepository
     )
     val ttsController: TtsController by lazy { TtsController(appContext) }
 }

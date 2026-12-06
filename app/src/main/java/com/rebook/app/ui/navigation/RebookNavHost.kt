@@ -78,7 +78,12 @@ fun RebookNavHost(
 ) {
     val navController = rememberNavController()
     val libraryViewModel: LibraryViewModel = viewModel(
-        factory = LibraryViewModel.factory(container.libraryRepository, container.preferencesRepository)
+        factory = LibraryViewModel.factory(
+            container.libraryRepository,
+            container.preferencesRepository,
+            container.sftpConfigRepository,
+            container.sftpSyncManager
+        )
     )
     val notesViewModel: NotesViewModel = viewModel(
         factory = NotesViewModel.factory(container.libraryRepository)

@@ -6,6 +6,7 @@ import android.net.Uri
 import com.rebook.app.data.local.dao.AnnotationDao
 import com.rebook.app.data.local.dao.BookDao
 import com.rebook.app.data.local.dao.ReadingSessionDao
+import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
 import com.rebook.app.data.local.entity.ChapterEntity
 import com.rebook.app.data.local.entity.FolderSettingsEntity
@@ -776,6 +777,114 @@ class LibraryRepository(
                     pagesTurned = pagesTurned
                 )
             )
+        }
+    }
+
+    // =========================================================================
+    // SFTP Sync helpers (non-destructive, fingerprint-matched upsert)
+    // =========================================================================
+
+    suspend fun getAllBooksSnapshot(): List<BookEntity> = withContext(Dispatchers.IO) {
+        bookDao.getAllBooks()
+    }
+
+    suspend fun getAllAnnotationsSnapshot(): List<AnnotationEntity> = withContext(Dispatchers.IO) {
+        annotationDao.getAllAnnotations()
+    }
+
+    suspend fun applySyncedProgress(
+        bookId: Long,
+        chapterIndex: Int,
+        paragraphIndex: Int,
+        progress: Float,
+        isCompleted: Boolean,
+        lastReadAt: Long
+    ) = withContext(Dispatchers.IO) {
+        bookDao.updateProgress(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            paragraphIndex = paragraphIndex,
+            progress = progress,
+            isCompleted = isCompleted,
+            lastReadAt = lastReadAt
+        )
+    }
+
+    suspend fun insertSyncedAnnotation(entity: AnnotationEntity): Long = withContext(Dispatchers.IO) {
+        annotationDao.insertAnnotation(entity)
+    }
+
+    /**
+     * Imports a verified local book file downloaded from SFTP into Room DB without creating duplicates.
+     * Returns newly inserted bookId, or null if an identical book already existed.
+     */
+    suspend fun importSyncedLocalFile(file: java.io.File, folderPath: String): Long? = withContext(Dispatchers.IO) {
+        if (!file.isFile || file.length() <= 0L) return@withContext null
+        val uri = Uri.fromFile(file)
+        val uriStr = uri.toString()
+        val existingBooks = bookDao.getAllBooks()
+
+        if (existingBooks.any { it.sourceUri == uriStr }) {
+            return@withContext null
+        }
+
+        val parsed = runCatching { BookImportDispatcher.parseFromUri(context, uri) }.getOrNull()
+            ?: return@withContext null
+
+        val incomingName = file.name.lowercase()
+        val sameExisting = existingBooks.firstOrNull { b ->
+            b.format.equals(parsed.format.name, ignoreCase = true) &&
+                b.fileSizeBytes == file.length() &&
+                (
+                    b.title.trim().equals(parsed.title.trim(), ignoreCase = true) ||
+                        (b.sourceUri != null && extractDisplayFileName(Uri.parse(b.sourceUri)).equals(incomingName, ignoreCase = true))
+                    )
+        }
+        if (sameExisting != null) {
+            return@withContext null
+        }
+
+        val cleanFolder = folderPath.trim('/')
+        val collectionName = if (cleanFolder.isEmpty()) "Library" else cleanFolder.substringBefore('/')
+        val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
+        val chosenAccent = accents[parsed.title.hashCode().and(0x7fffffff) % accents.size]
+
+        val bookEntity = BookEntity(
+            title = parsed.title,
+            author = parsed.author,
+            format = parsed.format.name,
+            collection = collectionName,
+            folderPath = cleanFolder,
+            coverPath = parsed.coverPath,
+            accentHex = chosenAccent,
+            totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
+            totalWords = parsed.totalWords,
+            fileSizeBytes = file.length(),
+            currentChapterIndex = 0,
+            currentParagraphIndex = 0,
+            progress = 0f,
+            isFavorite = false,
+            isCompleted = false,
+            isContentParsed = parsed.chapters.isNotEmpty(),
+            addedAt = System.currentTimeMillis(),
+            lastReadAt = 0L,
+            sourceUri = uriStr
+        )
+
+        if (parsed.chapters.isEmpty()) {
+            bookDao.insertBook(bookEntity)
+        } else {
+            val chapterEntities = parsed.chapters.map { ch ->
+                ChapterEntity(
+                    bookId = 0,
+                    chapterIndex = ch.index,
+                    title = ch.title,
+                    content = ch.content,
+                    wordCount = ch.wordCount,
+                    depth = ch.depth
+                )
+            }
+            bookDao.insertBookWithChapters(bookEntity, chapterEntities)
         }
     }
 }
