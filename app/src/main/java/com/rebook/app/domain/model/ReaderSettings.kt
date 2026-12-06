@@ -25,6 +25,7 @@ enum class ReaderTheme(val label: String) {
 }
 
 enum class ReaderFontFamily(val label: String) {
+    BOOK_ORIGINAL("책 내장 원본"),
     SANS("고딕"),
     SERIF("명조"),
     MONO("고정폭"),

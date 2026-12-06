@@ -109,6 +109,7 @@ import kotlin.math.roundToInt
 fun TypographySettingsSheet(
     settings: ReaderSettings,
     customFonts: List<CustomFontItem>,
+    embeddedBookFontPath: String? = null,
     customReaderThemes: List<CustomThemePreset> = emptyList(),
     isAutoScrolling: Boolean,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
@@ -566,6 +567,15 @@ fun TypographySettingsSheet(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             RebookChip(
+                                label = tr("책 내장 원본", "Original"),
+                                selected = settings.customFontPath == null && settings.fontFamily == ReaderFontFamily.BOOK_ORIGINAL,
+                                onClick = {
+                                    onUpdateSettings {
+                                        it.copy(fontFamily = ReaderFontFamily.BOOK_ORIGINAL, customFontPath = null)
+                                    }
+                                }
+                            )
+                            RebookChip(
                                 label = "폰트 선택",
                                 selected = true,
                                 onClick = { showFontPicker = true }
@@ -603,6 +613,7 @@ fun TypographySettingsSheet(
                 FontPickerDialog(
                     settings = settings,
                     customFonts = customFonts,
+                    embeddedBookFontPath = embeddedBookFontPath,
                     onSelectBuiltIn = { family ->
                         onUpdateSettings { it.copy(fontFamily = family, customFontPath = null) }
                     },

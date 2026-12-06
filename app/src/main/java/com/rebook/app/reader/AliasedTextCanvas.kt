@@ -32,7 +32,8 @@ fun AliasedParagraphText(
     settings: ReaderSettings,
     inkColor: Color,
     isDarkSurface: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    effectiveCustomFontPath: String? = settings.customFontPath
 ) {
     val density = LocalDensity.current
     val fontSizePx = with(density) { settings.fontSizeSp.sp.toPx() }
@@ -42,10 +43,10 @@ fun AliasedParagraphText(
     val inkArgb = inkColor.toArgb()
     val shadowArgb = inkColor.copy(alpha = if (isDarkSurface) 0.45f else 0.26f).toArgb()
 
-    val typeface = remember(settings.fontFamily, settings.customFontPath, settings.textBold, settings.textItalic) {
+    val typeface = remember(settings.fontFamily, effectiveCustomFontPath, settings.textBold, settings.textItalic) {
         CustomFontManager.resolveAndroidTypeface(
             builtIn = settings.fontFamily,
-            customFontPath = settings.customFontPath,
+            customFontPath = effectiveCustomFontPath,
             bold = settings.textBold,
             italic = settings.textItalic
         )

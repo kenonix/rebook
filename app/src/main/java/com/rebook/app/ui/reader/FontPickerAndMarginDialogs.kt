@@ -98,6 +98,7 @@ private data class FontChoiceEntry(
 fun FontPickerDialog(
     settings: ReaderSettings,
     customFonts: List<CustomFontItem>,
+    embeddedBookFontPath: String? = null,
     onSelectBuiltIn: (ReaderFontFamily) -> Unit,
     onSelectCustom: (String) -> Unit,
     onImportFontFolder: () -> Unit,
@@ -107,13 +108,17 @@ fun FontPickerDialog(
     var query by remember { mutableStateOf("") }
     var isGrid by remember { mutableStateOf(false) }
 
-    val allEntries = remember(customFonts) {
+    val allEntries = remember(customFonts, embeddedBookFontPath) {
         val builtIns = ReaderFontFamily.entries.map {
+            val badgeText = if (it == ReaderFontFamily.BOOK_ORIGINAL) {
+                if (!embeddedBookFontPath.isNullOrBlank()) "EPUB 내장" else "EPUB · 기본"
+            } else "기본"
             FontChoiceEntry(
                 id = "builtin_${it.name}",
                 displayName = it.label,
-                badge = "기본",
-                builtIn = it
+                badge = badgeText,
+                builtIn = it,
+                customPath = if (it == ReaderFontFamily.BOOK_ORIGINAL) embeddedBookFontPath else null
             )
         }
         val customs = customFonts.map {
@@ -241,17 +246,17 @@ fun FontPickerDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(filtered, key = { it.id }) { entry ->
-                        val selected = if (entry.customPath != null) {
-                            settings.customFontPath == entry.customPath
-                        } else {
+                        val selected = if (entry.builtIn != null) {
                             settings.customFontPath == null && settings.fontFamily == entry.builtIn
+                        } else {
+                            settings.customFontPath == entry.customPath
                         }
                         FontEntryGridCard(
                             entry = entry,
                             selected = selected,
                             onClick = {
-                                if (entry.customPath != null) onSelectCustom(entry.customPath)
-                                else if (entry.builtIn != null) onSelectBuiltIn(entry.builtIn)
+                                if (entry.builtIn != null) onSelectBuiltIn(entry.builtIn)
+                                else if (entry.customPath != null) onSelectCustom(entry.customPath)
                                 onDismiss()
                             }
                         )
@@ -264,17 +269,17 @@ fun FontPickerDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(filtered, key = { it.id }) { entry ->
-                        val selected = if (entry.customPath != null) {
-                            settings.customFontPath == entry.customPath
-                        } else {
+                        val selected = if (entry.builtIn != null) {
                             settings.customFontPath == null && settings.fontFamily == entry.builtIn
+                        } else {
+                            settings.customFontPath == entry.customPath
                         }
                         FontEntryListRow(
                             entry = entry,
                             selected = selected,
                             onClick = {
-                                if (entry.customPath != null) onSelectCustom(entry.customPath)
-                                else if (entry.builtIn != null) onSelectBuiltIn(entry.builtIn)
+                                if (entry.builtIn != null) onSelectBuiltIn(entry.builtIn)
+                                else if (entry.customPath != null) onSelectCustom(entry.customPath)
                                 onDismiss()
                             }
                         )
@@ -292,6 +297,7 @@ private fun rememberEntryFontFamily(entry: FontChoiceEntry): FontFamily {
             withContext(Dispatchers.IO) { CustomFontManager.loadFontFamily(entry.customPath) }
         } else {
             when (entry.builtIn) {
+                ReaderFontFamily.BOOK_ORIGINAL -> FontFamily.Serif
                 ReaderFontFamily.SANS -> FontFamily.SansSerif
                 ReaderFontFamily.SERIF -> FontFamily.Serif
                 ReaderFontFamily.MONO -> FontFamily.Monospace

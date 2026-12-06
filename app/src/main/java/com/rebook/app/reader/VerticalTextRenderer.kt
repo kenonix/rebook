@@ -200,20 +200,21 @@ fun VerticalTextPageCanvas(
     isDarkSurface: Boolean,
     fontSizePx: Float,
     letterSpacingPx: Float,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    effectiveCustomFontPath: String? = settings.customFontPath
 ) {
-    val typeface = remember(settings.fontFamily, settings.customFontPath, settings.textBold, settings.textItalic) {
+    val typeface = remember(settings.fontFamily, effectiveCustomFontPath, settings.textBold, settings.textItalic) {
         CustomFontManager.resolveAndroidTypeface(
             builtIn = settings.fontFamily,
-            customFontPath = settings.customFontPath,
+            customFontPath = effectiveCustomFontPath,
             bold = settings.textBold,
             italic = settings.textItalic
         )
     }
-    val titleTypeface = remember(settings.fontFamily, settings.customFontPath, settings.textItalic) {
+    val titleTypeface = remember(settings.fontFamily, effectiveCustomFontPath, settings.textItalic) {
         CustomFontManager.resolveAndroidTypeface(
             builtIn = settings.fontFamily,
-            customFontPath = settings.customFontPath,
+            customFontPath = effectiveCustomFontPath,
             bold = true,
             italic = settings.textItalic
         )

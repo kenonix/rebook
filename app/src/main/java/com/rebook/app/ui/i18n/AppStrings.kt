@@ -88,6 +88,7 @@ fun TextAlignMode.localizedLabel(): String = when (this) {
 
 @Composable
 fun ReaderFontFamily.localizedLabel(): String = when (this) {
+    ReaderFontFamily.BOOK_ORIGINAL -> tr("책 내장 원본", "Book Original")
     ReaderFontFamily.SANS -> tr("고딕", "Sans")
     ReaderFontFamily.SERIF -> tr("명조", "Serif")
     ReaderFontFamily.MONO -> tr("고정폭", "Mono")

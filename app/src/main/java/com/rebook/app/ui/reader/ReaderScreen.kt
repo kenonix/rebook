@@ -483,15 +483,31 @@ fun ReaderScreen(
         }
     }
 
+    val embeddedBookFontPath by produceState<String?>(
+        initialValue = null,
+        state.book?.id,
+        state.book?.sourceUri,
+        state.book?.format
+    ) {
+        val currentBook = state.book
+        value = if (currentBook != null && currentBook.format == BookFormat.EPUB) {
+            CustomFontManager.extractBookEmbeddedFont(context, currentBook.id, currentBook.sourceUri)
+        } else null
+    }
+    val effectiveCustomFontPath = if (state.settings.customFontPath == null && state.settings.fontFamily == ReaderFontFamily.BOOK_ORIGINAL) {
+        embeddedBookFontPath
+    } else {
+        state.settings.customFontPath
+    }
     val fontFamily = remember(
         state.settings.fontFamily,
-        state.settings.customFontPath,
+        effectiveCustomFontPath,
         state.settings.textBold,
         state.settings.textItalic
     ) {
         CustomFontManager.resolveComposeFontFamily(
             builtIn = state.settings.fontFamily,
-            customFontPath = state.settings.customFontPath,
+            customFontPath = effectiveCustomFontPath,
             bold = state.settings.textBold,
             italic = state.settings.textItalic
         )
@@ -763,7 +779,8 @@ fun ReaderScreen(
                                 isDarkSurface = surfaceColors.isDark,
                                 fontSizePx = fontSizePx,
                                 letterSpacingPx = letterSpacingPx,
-                                modifier = Modifier.fillMaxSize()
+                                modifier = Modifier.fillMaxSize(),
+                                effectiveCustomFontPath = effectiveCustomFontPath
                             )
                         }
                     }
@@ -890,6 +907,7 @@ fun ReaderScreen(
                                     settings = state.settings,
                                     inkColor = surfaceColors.ink,
                                     isDarkSurface = surfaceColors.isDark,
+                                    effectiveCustomFontPath = effectiveCustomFontPath,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .pointerInput(paragraph) {
@@ -1310,6 +1328,7 @@ fun ReaderScreen(
                                                     settings = state.settings,
                                                     inkColor = surfaceColors.ink,
                                                     isDarkSurface = surfaceColors.isDark,
+                                                    effectiveCustomFontPath = effectiveCustomFontPath,
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
@@ -1878,6 +1897,7 @@ fun ReaderScreen(
         TypographySettingsSheet(
             settings = state.settings,
             customFonts = customFonts,
+            embeddedBookFontPath = embeddedBookFontPath,
             customReaderThemes = customReaderThemes,
             isAutoScrolling = state.isAutoScrolling,
             onUpdateSettings = viewModel::updateSettings,
