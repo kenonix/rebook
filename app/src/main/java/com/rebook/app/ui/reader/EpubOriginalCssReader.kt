@@ -93,6 +93,24 @@ private fun mimeTypeForPath(path: String): Pair<String, String?> {
     }
 }
 
+private fun injectViewportMeta(htmlBytes: ByteArray): ByteArray {
+    val html = String(htmlBytes, Charsets.UTF_8)
+    val viewportTag = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no\"/>"
+    val replaced = Regex("<meta[^>]+name\\s*=\\s*[\"']viewport[\"'][^>]*>", RegexOption.IGNORE_CASE)
+        .replace(html, viewportTag)
+    val finalHtml = if (replaced != html) {
+        replaced
+    } else {
+        val headRegex = Regex("<head([^>]*)>", RegexOption.IGNORE_CASE)
+        if (headRegex.containsMatchIn(html)) {
+            headRegex.replaceFirst(html) { m -> "${m.value}\n$viewportTag" }
+        } else {
+            "$viewportTag\n$html"
+        }
+    }
+    return finalHtml.toByteArray(Charsets.UTF_8)
+}
+
 private fun buildVirtualChapterUrl(rootDir: File, chapterFile: File): String {
     val rootCanonical = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
     val fileCanonical = runCatching { chapterFile.canonicalPath }.getOrDefault(chapterFile.absolutePath)
@@ -258,7 +276,10 @@ fun EpubOriginalCssReader(
         val padR = settings.marginRightDp.toInt().coerceIn(0, 120)
         val padT = (settings.marginTopDp + 12f).toInt().coerceIn(8, 120)
         val padB = (settings.marginBottomDp + 20f).toInt().coerceIn(12, 120)
-        val zoomPct = ((settings.fontSizeSp / 17f) * 100f).toInt().coerceIn(70, 220)
+        val fontSp = settings.fontSizeSp.coerceIn(12f, 40f)
+        val zoomPct = ((fontSp / 16f) * 100f).toInt().coerceIn(85, 260)
+        wv.settings.defaultFontSize = 16
+        wv.settings.minimumFontSize = (fontSp * 0.72f).toInt().coerceIn(12, 26)
         wv.settings.textZoom = zoomPct
         wv.setBackgroundColor(surfaceColors.background.toArgb())
 
@@ -276,54 +297,90 @@ fun EpubOriginalCssReader(
             "html, body { color: $inkHex; }"
         }
 
+        val dpr = density.density.coerceAtLeast(1f)
+        val viewWDp = (wv.width / dpr).toInt()
+        val viewHDp = (wv.height / dpr).toInt()
+
         val js = """
             (function() {
+                // Ensure 1 CSS px == 1 Android dp so left/right margin ratios match exact dp settings
+                var head = document.head || document.documentElement;
+                var vp = document.querySelector('meta[name="viewport"]');
+                if (!vp) {
+                    vp = document.createElement('meta');
+                    vp.name = 'viewport';
+                    head.appendChild(vp);
+                }
+                vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+
                 var styleId = '__rebook_css_bridge';
                 var existing = document.getElementById(styleId);
                 if (!existing) {
                     existing = document.createElement('style');
                     existing.id = styleId;
-                    (document.head || document.documentElement).appendChild(existing);
+                    head.appendChild(existing);
                 }
                 var isPaged = ${if (isPaged) "true" else "false"};
                 var isVertical = ${if (isVertical) "true" else "false"};
-                var vw = window.innerWidth || document.documentElement.clientWidth || 360;
-                var vh = window.innerHeight || document.documentElement.clientHeight || 640;
+                var vw = ($viewWDp > 0) ? $viewWDp : (window.innerWidth || document.documentElement.clientWidth || 360);
+                var vh = ($viewHDp > 0) ? $viewHDp : (window.innerHeight || document.documentElement.clientHeight || 640);
+                var padL = $padL;
+                var padR = $padR;
+                var padT = $padT;
+                var padB = $padB;
+                // Keep margins proportional and prevent negative content width on narrow screens
+                var maxTotalH = Math.max(0, vw - 120);
+                if (padL + padR > maxTotalH && (padL + padR) > 0) {
+                    var hs = maxTotalH / (padL + padR);
+                    padL = Math.floor(padL * hs);
+                    padR = Math.floor(padR * hs);
+                }
+                var innerW = Math.max(120, vw - padL - padR);
+                var innerH = Math.max(120, vh - padT - padB);
+
                 var reqCols = $cols;
                 var effCols = reqCols === 0 ? (vw > vh ? 2 : 1) : reqCols;
-                var gap = effCols > 1 ? 28 : ($padL + $padR);
-                var colW = Math.max(80, Math.floor((vw - $padL - $padR - (effCols > 1 ? gap * (effCols - 1) : 0)) / effCols));
+                var colGap = effCols > 1 ? 28 : 32;
+                var colW = Math.max(80, Math.floor((innerW - (effCols > 1 ? colGap * (effCols - 1) : 0)) / effCols));
+                var effInnerW = colW * effCols + (effCols > 1 ? colGap * (effCols - 1) : 0);
+                var stepW = effInnerW + colGap;
 
-                var css = 'html, body { background-color: $bgHex !important; margin: 0 !important; box-sizing: border-box !important; '
+                var css = 'html, body { background-color: $bgHex !important; box-sizing: border-box !important; '
                     + '-webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; '
                     + '-webkit-tap-highlight-color: transparent !important; $writingRule $boldRule $italicRule $underlineRule } '
                     + '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; } '
                     + '$darkOverride '
-                    + 'img, svg { max-width: 100% !important; max-height: ' + Math.max(120, vh - $padT - $padB - 8) + 'px !important; height: auto !important; object-fit: contain; break-inside: avoid; } '
+                    + 'img, svg { max-width: 100% !important; max-height: ' + Math.max(120, innerH - 8) + 'px !important; height: auto !important; object-fit: contain; break-inside: avoid; } '
                     + 'table { max-width: 100% !important; border-collapse: collapse; } '
                     + '.__rebook_temp_sel { background-color: rgba(59, 130, 246, 0.30) !important; border-radius: 3px; } '
                     + 'mark.__rebook_ann { color: inherit !important; border-radius: 2px; padding: 0 1px; } ';
 
                 if (isPaged && !isVertical) {
-                    css += 'html { width: ' + vw + 'px !important; height: ' + vh + 'px !important; overflow: hidden !important; position: relative !important; } '
-                        + 'body { width: ' + vw + 'px !important; height: ' + vh + 'px !important; '
-                        + 'padding: ${padT}px ${padR}px ${padB}px ${padL}px !important; '
+                    css += 'html { width: ' + vw + 'px !important; height: ' + vh + 'px !important; '
+                        + 'margin: 0 !important; padding: ' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px !important; '
+                        + 'overflow: hidden !important; position: relative !important; '
+                        + 'clip-path: inset(' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px); } '
+                        + 'body { width: ' + effInnerW + 'px !important; min-width: ' + effInnerW + 'px !important; max-width: none !important; '
+                        + 'height: ' + innerH + 'px !important; margin: 0 !important; padding: 0 !important; '
                         + 'column-width: ' + colW + 'px !important; -webkit-column-width: ' + colW + 'px !important; '
-                        + 'column-gap: ' + gap + 'px !important; -webkit-column-gap: ' + gap + 'px !important; '
+                        + 'column-gap: ' + colGap + 'px !important; -webkit-column-gap: ' + colGap + 'px !important; '
                         + 'column-fill: auto !important; overflow: visible !important; will-change: transform; } ';
                 } else {
-                    css += 'html { width: auto !important; height: auto !important; overflow-y: auto !important; overflow-x: hidden !important; } '
-                        + 'body { width: auto !important; height: auto !important; transform: none !important; padding: ${padT}px ${padR}px ${padB}px ${padL}px !important; overflow: visible !important; } ';
+                    css += 'html { width: ' + vw + 'px !important; height: auto !important; margin: 0 !important; padding: 0 !important; '
+                        + 'overflow-y: auto !important; overflow-x: hidden !important; clip-path: none !important; } '
+                        + 'body { width: ' + vw + 'px !important; max-width: ' + vw + 'px !important; height: auto !important; '
+                        + 'margin: 0 !important; padding: ' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px !important; '
+                        + 'transform: none !important; overflow: visible !important; } ';
                 }
                 existing.textContent = css;
 
-                window.__rebookPageW = vw;
+                window.__rebookStepW = stepW;
                 window.__rebookApplyPageTransform = function(pageIdx) {
                     if (!isPaged || isVertical) {
                         document.body.style.transform = 'none';
                         return;
                     }
-                    document.body.style.transform = 'translate3d(' + (-pageIdx * vw) + 'px, 0, 0)';
+                    document.body.style.transform = 'translate3d(' + (-pageIdx * stepW) + 'px, 0, 0)';
                 };
 
                 window.__rebookComputePages = function() {
@@ -335,8 +392,8 @@ fun EpubOriginalCssReader(
                         return;
                     }
                     document.body.style.transform = 'none';
-                    var sw = Math.max(document.body.scrollWidth, document.documentElement.scrollWidth, vw);
-                    var total = Math.max(1, Math.ceil((sw - 2) / vw));
+                    var sw = Math.max(document.body.scrollWidth, effInnerW);
+                    var total = Math.max(1, Math.ceil((sw + colGap - 2) / stepW));
                     window.__rebookTotal = total;
                     var cur = ${if (jumpToLast) "total - 1" else "Math.min(window.__rebookCur || 0, total - 1)"};
                     if (cur < 0) cur = 0;
@@ -648,6 +705,7 @@ fun EpubOriginalCssReader(
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
                 setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                setInitialScale(100)
                 setBackgroundColor(surfaceColors.background.toArgb())
                 isHorizontalScrollBarEnabled = false
                 isVerticalScrollBarEnabled = !isPaged
@@ -665,8 +723,8 @@ fun EpubOriginalCssReader(
                     domStorageEnabled = false
                     builtInZoomControls = false
                     displayZoomControls = false
-                    loadWithOverviewMode = true
-                    useWideViewPort = true
+                    loadWithOverviewMode = false
+                    useWideViewPort = false
                     cacheMode = WebSettings.LOAD_NO_CACHE
                 }
 
@@ -733,7 +791,12 @@ fun EpubOriginalCssReader(
                         if (target != null && target.isFile) {
                             val (mime, charset) = mimeTypeForPath(target.name)
                             return runCatching {
-                                WebResourceResponse(mime, charset, FileInputStream(target))
+                                if (mime == "text/html") {
+                                    val patched = injectViewportMeta(target.readBytes())
+                                    WebResourceResponse(mime, charset, ByteArrayInputStream(patched))
+                                } else {
+                                    WebResourceResponse(mime, charset, FileInputStream(target))
+                                }
                             }.getOrNull()
                         }
 
