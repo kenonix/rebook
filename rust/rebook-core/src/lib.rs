@@ -1834,6 +1834,167 @@ fn count_words(text: &str) -> u32 {
     text.split_whitespace().count() as u32
 }
 
+#[derive(uniffi::Record, Debug, Clone)]
+pub struct UnpackedEpubSpine {
+    pub root_dir: String,
+    pub chapter_paths: Vec<String>,
+}
+
+/// Parallel multi-threaded EPUB unpacker using Rayon.
+/// Extracts all XHTML, CSS, fonts, images, and SVGs to [output_dir] across all CPU cores
+/// and returns the exact OPF spine chapter paths on disk for instant WebView Original CSS rendering.
+#[uniffi::export]
+pub fn unpack_epub_parallel(epub_path: String, output_dir: String) -> Option<UnpackedEpubSpine> {
+    let out_root = Path::new(&output_dir);
+    fs::create_dir_all(out_root).ok()?;
+
+    let file = File::open(&epub_path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let total = archive.len();
+
+    let mut safe_entries: Vec<(usize, String)> = Vec::with_capacity(total);
+    let mut lower_name_map: HashMap<String, String> = HashMap::with_capacity(total);
+    let mut container_bytes: Option<Vec<u8>> = None;
+    let mut opf_candidates: Vec<String> = Vec::new();
+
+    for idx in 0..total {
+        let Ok(mut entry) = archive.by_index(idx) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        let clean = raw_name.trim_start_matches('/').to_string();
+        if clean.is_empty()
+            || clean.starts_with("__MACOSX/")
+            || clean.split('/').any(|seg| seg == ".." || seg.is_empty())
+            || entry.size() > 32 * 1024 * 1024
+        {
+            continue;
+        }
+
+        let lower = clean.to_lowercase();
+        if lower == "meta-inf/container.xml" {
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry.read_to_end(&mut buf).is_ok() {
+                container_bytes = Some(buf);
+            }
+        } else if lower.ends_with(".opf") {
+            opf_candidates.push(clean.clone());
+        }
+
+        lower_name_map.insert(lower, clean.clone());
+        safe_entries.push((idx, clean));
+    }
+
+    // Resolve OPF path & parse spine order before parallel extraction
+    let opf_rel = container_bytes
+        .as_deref()
+        .and_then(parse_root_file_path)
+        .map(|p| p.trim_start_matches('/').to_string())
+        .or_else(|| opf_candidates.into_iter().next());
+
+    let opf_base_dir = opf_rel
+        .as_deref()
+        .and_then(|p| p.rfind('/').map(|i| format!("{}/", &p[..i])))
+        .unwrap_or_default();
+
+    let opf_meta = opf_rel.as_deref().and_then(|rel| {
+        let matched_name = lower_name_map.get(&rel.to_lowercase())?;
+        let mut entry = archive.by_name(matched_name).ok()?;
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut buf).ok()?;
+        Some(parse_opf(&buf))
+    });
+
+    // Pre-create all parent directories once so worker threads never race on create_dir_all
+    let mut parent_dirs: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    for (_, rel) in &safe_entries {
+        if let Some(parent) = out_root.join(rel).parent() {
+            parent_dirs.insert(parent.to_path_buf());
+        }
+    }
+    for dir in parent_dirs {
+        let _ = fs::create_dir_all(&dir);
+    }
+
+    // Drop the initial archive handle before Rayon workers open independent file descriptors
+    drop(archive);
+
+    // Parallel extraction across all CPU cores (1 ZipArchive handle per Rayon worker thread)
+    safe_entries.into_par_iter().for_each_init(
+        || File::open(&epub_path).ok().and_then(|f| zip::ZipArchive::new(f).ok()),
+        |worker_zip, (idx, rel)| {
+            let Some(zip) = worker_zip.as_mut() else {
+                return;
+            };
+            let Ok(mut entry) = zip.by_index(idx) else {
+                return;
+            };
+            let dest = out_root.join(&rel);
+            if let Ok(mut out_file) = File::create(&dest) {
+                let _ = std::io::copy(&mut entry, &mut out_file);
+            }
+        },
+    );
+
+    // Build ordered list of unpacked chapter paths matching exact OPF spine order
+    let mut chapter_paths: Vec<String> = Vec::new();
+    if let Some(meta) = opf_meta.as_ref() {
+        for idref in &meta.spine_ids {
+            if let Some(href) = meta.manifest_map.get(idref) {
+                let clean_href = href
+                    .split('#')
+                    .next()
+                    .unwrap_or(href)
+                    .split('?')
+                    .next()
+                    .unwrap_or(href)
+                    .trim();
+                let resolved = resolve_zip_path(&opf_base_dir, clean_href);
+                let decoded = resolve_zip_path(&opf_base_dir, &url_decode(clean_href));
+                let matched = lower_name_map
+                    .get(&resolved.to_lowercase())
+                    .or_else(|| lower_name_map.get(&decoded.to_lowercase()))
+                    .or_else(|| lower_name_map.get(&clean_href.trim_start_matches('/').to_lowercase()));
+                if let Some(rel) = matched {
+                    let abs = out_root.join(rel);
+                    if abs.exists() {
+                        chapter_paths.push(abs.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback if spine was empty: sorted XHTML/HTML files
+    if chapter_paths.is_empty() {
+        let mut htmls: Vec<&String> = lower_name_map
+            .values()
+            .filter(|n| {
+                let l = n.to_lowercase();
+                (l.ends_with(".xhtml") || l.ends_with(".html") || l.ends_with(".htm"))
+                    && !l.contains("toc")
+                    && !l.contains("nav")
+            })
+            .collect();
+        htmls.sort();
+        for rel in htmls {
+            let abs = out_root.join(rel);
+            if abs.exists() {
+                chapter_paths.push(abs.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    Some(UnpackedEpubSpine {
+        root_dir: output_dir,
+        chapter_paths,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -73,6 +73,7 @@ data class ReaderSettings(
     val splitLongParagraphsInPaged: Boolean = true,
     val epubColumnsPerScreen: Int = 1, // 0 = Auto (2 in landscape, 1 in portrait), 1..3 = fixed columns
     val epubCenterEachColumn: Boolean = true, // Center each column within its 1/N slot instead of clumping together
+    val epubOriginalCssMode: Boolean = false, // Render EPUB with 100% publisher CSS via Rust parallel unpack + WebView
     val pdfTwoPageInLandscape: Boolean = true,
     val pdfInvertNight: Boolean = false,
     val pdfZoomLocked: Boolean = false,

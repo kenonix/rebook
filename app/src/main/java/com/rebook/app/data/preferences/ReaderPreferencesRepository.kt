@@ -61,6 +61,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val SPLIT_LONG_PARAGRAPHS = booleanPreferencesKey("split_long_paragraphs_in_paged")
         val EPUB_COLUMNS_PER_SCREEN = intPreferencesKey("epub_columns_per_screen")
         val EPUB_CENTER_EACH_COLUMN = booleanPreferencesKey("epub_center_each_column")
+        val EPUB_ORIGINAL_CSS_MODE = booleanPreferencesKey("epub_original_css_mode")
         val PDF_TWO_PAGE_LANDSCAPE = booleanPreferencesKey("pdf_two_page_landscape")
         val PDF_INVERT_NIGHT = booleanPreferencesKey("pdf_invert_night")
         val PDF_ZOOM_LOCKED = booleanPreferencesKey("pdf_zoom_locked")
@@ -182,6 +183,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
             epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
             epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
+            epubOriginalCssMode = prefs[Keys.EPUB_ORIGINAL_CSS_MODE] ?: false,
             pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
             pdfInvertNight = prefs[Keys.PDF_INVERT_NIGHT] ?: false,
             pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
@@ -254,6 +256,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 splitLongParagraphsInPaged = prefs[Keys.SPLIT_LONG_PARAGRAPHS] ?: true,
                 epubColumnsPerScreen = prefs[Keys.EPUB_COLUMNS_PER_SCREEN] ?: 1,
                 epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
+            epubOriginalCssMode = prefs[Keys.EPUB_ORIGINAL_CSS_MODE] ?: false,
                 pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
                 pdfInvertNight = prefs[Keys.PDF_INVERT_NIGHT] ?: false,
                 pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
@@ -321,6 +324,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.SPLIT_LONG_PARAGRAPHS] = updated.splitLongParagraphsInPaged
             prefs[Keys.EPUB_COLUMNS_PER_SCREEN] = updated.epubColumnsPerScreen
             prefs[Keys.EPUB_CENTER_EACH_COLUMN] = updated.epubCenterEachColumn
+            prefs[Keys.EPUB_ORIGINAL_CSS_MODE] = updated.epubOriginalCssMode
             prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] = updated.pdfTwoPageInLandscape
             prefs[Keys.PDF_INVERT_NIGHT] = updated.pdfInvertNight
             prefs[Keys.PDF_ZOOM_LOCKED] = updated.pdfZoomLocked

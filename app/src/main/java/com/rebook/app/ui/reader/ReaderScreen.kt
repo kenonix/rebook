@@ -625,7 +625,32 @@ fun ReaderScreen(
                 chapterAnnotations.filter { it.type == AnnotationType.POST_IT }
             }
 
-            if (state.settings.verticalTextMode) {
+            if (state.settings.epubOriginalCssMode && state.book?.format == BookFormat.EPUB) {
+                EpubOriginalCssReader(
+                    book = state.book!!,
+                    currentChapterIndex = state.currentChapterIndex,
+                    settings = state.settings,
+                    surfaceColors = surfaceColors,
+                    effectivePageTurnDirection = state.effectivePageTurnDirection,
+                    landOnLastPage = landOnLastPageNextChapter,
+                    onConsumedLandOnLastPage = { landOnLastPageNextChapter = false },
+                    onPageStateChanged = { curPage, totalPages ->
+                        currentPageStep = 1
+                        currentPageInChapter = curPage
+                        totalPagesInChapter = totalPages
+                    },
+                    onNextChapter = {
+                        landOnLastPageNextChapter = false
+                        viewModel.nextChapter()
+                    },
+                    onPrevChapter = {
+                        landOnLastPageNextChapter = true
+                        viewModel.previousChapter()
+                    },
+                    onToggleHud = { showHud = !showHud },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (state.settings.verticalTextMode) {
                 // Traditional East Asian Vertical Writing (세로쓰기 / Tategaki: top-to-bottom, right-to-left)
                 val density = LocalDensity.current
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {

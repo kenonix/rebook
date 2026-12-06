@@ -606,6 +606,14 @@ fun TypographySettingsSheet(
                             }
                         }
                     }
+
+                    RebookDivider()
+
+                    ToggleRow(
+                        label = tr("EPUB 원본 CSS 모드 (출판사 디자인)", "EPUB Original CSS Mode"),
+                        checked = settings.epubOriginalCssMode,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(epubOriginalCssMode = v) } }
+                    )
                 }
             }
 
