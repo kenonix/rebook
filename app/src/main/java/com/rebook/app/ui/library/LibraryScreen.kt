@@ -678,7 +678,9 @@ fun LibraryScreen(
 
         // Bottom Multi-Selection Action Bar (Move to Library / Delete from App Only)
         if (isSelectionMode) {
-            val allVisibleIds = booksToShow.map { it.id }.toSet()
+            val allVisibleIds = (if (state.isFolderTreeMode) state.booksInCurrentFolder else state.visibleBooks)
+                .map { it.id }
+                .toSet()
             val allSelected = allVisibleIds.isNotEmpty() && allVisibleIds.all { it in selectedBookIds }
             Column(
                 modifier = Modifier
@@ -745,7 +747,7 @@ fun LibraryScreen(
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .background(colors.surface)
-                            .border(1.dp, colors.statusDanger, RoundedCornerShape(10.dp))
+                            .border(1.dp, colors.statusError, RoundedCornerShape(10.dp))
                             .clickable { showDeleteSelectedDialog = true }
                             .padding(vertical = 10.dp),
                         horizontalArrangement = Arrangement.Center,
@@ -754,13 +756,13 @@ fun LibraryScreen(
                         Icon(
                             imageVector = Icons.Outlined.DeleteOutline,
                             contentDescription = null,
-                            tint = colors.statusDanger,
+                            tint = colors.statusError,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = tr("앱에서 삭제", "Remove from App"),
-                            color = colors.statusDanger,
+                            color = colors.statusError,
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
@@ -802,7 +804,7 @@ fun LibraryScreen(
                         showDeleteSelectedDialog = false
                     }
                 ) {
-                    Text(tr("앱에서 삭제", "Remove"), color = colors.statusDanger)
+                    Text(tr("앱에서 삭제", "Remove"), color = colors.statusError)
                 }
             },
             dismissButton = {
