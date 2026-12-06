@@ -13,8 +13,8 @@ android {
         applicationId = "com.rebook.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 39
-        versionName = "1.27.0"
+        versionCode = 40
+        versionName = "1.27.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -91,6 +91,7 @@ dependencies {
     implementation(libs.mlkit.digital.ink)
     implementation("net.java.dev.jna:jna:5.14.0@aar")
     implementation("com.github.mwiede:jsch:0.2.21")
+    implementation("androidx.documentfile:documentfile:1.0.1")
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

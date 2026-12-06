@@ -22,6 +22,10 @@ data class SftpConfig(
     val privateKeyPem: String = "",
     val privateKeyPassphrase: String = "",
     val remotePath: String = "/rebook",
+    val localTreeUri: String = "",
+    val localFolderLabel: String = "",
+    val parallelWorkers: Int = 4,
+    val verifyIntegrity: Boolean = true,
     val syncDownload: Boolean = true,
     val syncUpload: Boolean = true,
     val syncProgressAndNotes: Boolean = true,
@@ -46,6 +50,10 @@ class SftpConfigRepository(private val context: Context) {
         val PRIVATE_KEY_PEM = stringPreferencesKey("sftp_private_key_pem")
         val PRIVATE_KEY_PASSPHRASE = stringPreferencesKey("sftp_private_key_passphrase")
         val REMOTE_PATH = stringPreferencesKey("sftp_remote_path")
+        val LOCAL_TREE_URI = stringPreferencesKey("sftp_local_tree_uri")
+        val LOCAL_FOLDER_LABEL = stringPreferencesKey("sftp_local_folder_label")
+        val PARALLEL_WORKERS = intPreferencesKey("sftp_parallel_workers")
+        val VERIFY_INTEGRITY = booleanPreferencesKey("sftp_verify_integrity")
         val SYNC_DOWNLOAD = booleanPreferencesKey("sftp_sync_download")
         val SYNC_UPLOAD = booleanPreferencesKey("sftp_sync_upload")
         val SYNC_PROGRESS_NOTES = booleanPreferencesKey("sftp_sync_progress_notes")
@@ -64,6 +72,10 @@ class SftpConfigRepository(private val context: Context) {
             privateKeyPem = p[Keys.PRIVATE_KEY_PEM] ?: "",
             privateKeyPassphrase = p[Keys.PRIVATE_KEY_PASSPHRASE] ?: "",
             remotePath = (p[Keys.REMOTE_PATH] ?: "/rebook").ifBlank { "/rebook" },
+            localTreeUri = p[Keys.LOCAL_TREE_URI] ?: "",
+            localFolderLabel = p[Keys.LOCAL_FOLDER_LABEL] ?: "",
+            parallelWorkers = (p[Keys.PARALLEL_WORKERS] ?: 4).coerceIn(1, 6),
+            verifyIntegrity = p[Keys.VERIFY_INTEGRITY] ?: true,
             syncDownload = p[Keys.SYNC_DOWNLOAD] ?: true,
             syncUpload = p[Keys.SYNC_UPLOAD] ?: true,
             syncProgressAndNotes = p[Keys.SYNC_PROGRESS_NOTES] ?: true,
@@ -85,6 +97,10 @@ class SftpConfigRepository(private val context: Context) {
             p[Keys.PRIVATE_KEY_PEM] = config.privateKeyPem.trim()
             p[Keys.PRIVATE_KEY_PASSPHRASE] = config.privateKeyPassphrase
             p[Keys.REMOTE_PATH] = config.remotePath.trim().ifBlank { "/rebook" }
+            p[Keys.LOCAL_TREE_URI] = config.localTreeUri.trim()
+            p[Keys.LOCAL_FOLDER_LABEL] = config.localFolderLabel.trim()
+            p[Keys.PARALLEL_WORKERS] = config.parallelWorkers.coerceIn(1, 6)
+            p[Keys.VERIFY_INTEGRITY] = config.verifyIntegrity
             p[Keys.SYNC_DOWNLOAD] = config.syncDownload
             p[Keys.SYNC_UPLOAD] = config.syncUpload
             p[Keys.SYNC_PROGRESS_NOTES] = config.syncProgressAndNotes

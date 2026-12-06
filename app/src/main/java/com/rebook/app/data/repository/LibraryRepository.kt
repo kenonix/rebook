@@ -815,12 +815,17 @@ class LibraryRepository(
     }
 
     /**
-     * Imports a verified local book file downloaded from SFTP into Room DB without creating duplicates.
-     * Returns newly inserted bookId, or null if an identical book already existed.
+     * Imports a verified book URI (either internal `file://` or external SD card SAF `content://`)
+     * downloaded from SFTP into Room DB without creating duplicates.
+     * Uses Rust native parser for fast metadata & cover extraction.
      */
-    suspend fun importSyncedLocalFile(file: java.io.File, folderPath: String): Long? = withContext(Dispatchers.IO) {
-        if (!file.isFile || file.length() <= 0L) return@withContext null
-        val uri = Uri.fromFile(file)
+    suspend fun importSyncedBookUri(
+        uri: Uri,
+        fileName: String,
+        fileSizeBytes: Long,
+        folderPath: String
+    ): Long? = withContext(Dispatchers.IO) {
+        if (fileSizeBytes <= 0L) return@withContext null
         val uriStr = uri.toString()
         val existingBooks = bookDao.getAllBooks()
 
@@ -831,10 +836,10 @@ class LibraryRepository(
         val parsed = runCatching { BookImportDispatcher.parseFromUri(context, uri) }.getOrNull()
             ?: return@withContext null
 
-        val incomingName = file.name.lowercase()
+        val incomingName = fileName.lowercase()
         val sameExisting = existingBooks.firstOrNull { b ->
             b.format.equals(parsed.format.name, ignoreCase = true) &&
-                b.fileSizeBytes == file.length() &&
+                b.fileSizeBytes == fileSizeBytes &&
                 (
                     b.title.trim().equals(parsed.title.trim(), ignoreCase = true) ||
                         (b.sourceUri != null && extractDisplayFileName(Uri.parse(b.sourceUri)).equals(incomingName, ignoreCase = true))
@@ -859,7 +864,7 @@ class LibraryRepository(
             accentHex = chosenAccent,
             totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
             totalWords = parsed.totalWords,
-            fileSizeBytes = file.length(),
+            fileSizeBytes = fileSizeBytes,
             currentChapterIndex = 0,
             currentParagraphIndex = 0,
             progress = 0f,
@@ -886,5 +891,15 @@ class LibraryRepository(
             }
             bookDao.insertBookWithChapters(bookEntity, chapterEntities)
         }
+    }
+
+    suspend fun importSyncedLocalFile(file: java.io.File, folderPath: String): Long? {
+        if (!file.isFile || file.length() <= 0L) return null
+        return importSyncedBookUri(
+            uri = Uri.fromFile(file),
+            fileName = file.name,
+            fileSizeBytes = file.length(),
+            folderPath = folderPath
+        )
     }
 }

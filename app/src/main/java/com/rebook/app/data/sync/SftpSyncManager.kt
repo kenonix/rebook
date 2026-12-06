@@ -1,8 +1,11 @@
 package com.rebook.app.data.sync
 
 import android.content.Context
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
@@ -11,28 +14,47 @@ import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
 import com.rebook.app.data.repository.LibraryRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
 import java.util.Locale
 import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipFile
+
+data class CorruptedBookEntry(
+    val relPath: String,
+    val fileName: String,
+    val expectedSize: Long,
+    val actualSize: Long,
+    val reason: String
+)
 
 data class SftpSyncStatus(
     val isRunning: Boolean = false,
     val phaseMessage: String = "",
     val progressFraction: Float? = null,
     val lastError: String? = null,
-    val lastSummary: String? = null
+    val lastSummary: String? = null,
+    val corruptedFiles: List<CorruptedBookEntry> = emptyList()
 )
 
 data class SftpSyncSummary(
@@ -40,23 +62,29 @@ data class SftpSyncSummary(
     val uploadedBooks: Int = 0,
     val updatedProgressCount: Int = 0,
     val mergedAnnotationsCount: Int = 0,
-    val skippedExisting: Int = 0
+    val skippedExisting: Int = 0,
+    val corruptedFiles: List<CorruptedBookEntry> = emptyList()
 ) {
-    fun toKoreanSummary(): String =
-        "다운로드 ${downloadedBooks}권 · 업로드 ${uploadedBooks}권 · 진행도 ${updatedProgressCount}건 · 노트/하이라이트 ${mergedAnnotationsCount}건 병합"
+    fun toKoreanSummary(): String {
+        val base = "다운로드 ${downloadedBooks}권 · 업로드 ${uploadedBooks}권 · 진행도 ${updatedProgressCount}건 · 노트 ${mergedAnnotationsCount}건"
+        return if (corruptedFiles.isNotEmpty()) {
+            "$base · 손상 ${corruptedFiles.size}건 감지"
+        } else {
+            base
+        }
+    }
 }
 
 /**
- * Conflict-safe, non-destructive bidirectional SFTP sync engine.
+ * High-speed parallel, conflict-safe, non-destructive bidirectional SFTP sync engine.
  *
- * Five-layer data-loss prevention:
- * 1) Non-destructive by default: NEVER auto-deletes local or remote books on missing entries.
- * 2) Fail-closed remote scan: any network error during directory scan aborts before touching disk/DB.
- * 3) Atomic `.part` transfers: downloads and uploads write to `<name>.part`, verify exact byte size,
- *    and only then atomically rename into place.
- * 4) Fingerprint-based Room DB upsert matching (filename + size) preserves existing book IDs/notes.
- * 5) Timestamp-ordered progress merge + set-union annotation merge so notes from multiple devices
- *    never overwrite or erase each other.
+ * Features:
+ * - Multi-worker parallel SFTP transfers (up to 6 concurrent sessions/channels + 256KB buffers)
+ * - Parallel Rust native metadata/cover indexing via [LibraryRepository.importSyncedBookUri]
+ * - External SD card / SAF folder target support (`localTreeUri`) with safe atomic `.part` staging
+ * - Format-aware file integrity verification (EPUB ZIP structure, PDF PdfRenderer, TXT/MD check)
+ *   and exportable corrupted-file report list
+ * - Non-destructive & fail-closed design: never auto-deletes books on network failure
  */
 class SftpSyncManager(
     private val context: Context,
@@ -68,6 +96,23 @@ class SftpSyncManager(
         private const val META_DIR = ".rebook_sync"
         private const val STATE_FILE = "state_v1.json"
         private const val CONNECT_TIMEOUT_MS = 12_000
+        private const val IO_BUFFER_BYTES = 256 * 1024
+
+        fun buildCorruptedReportText(corrupted: List<CorruptedBookEntry>): String {
+            val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val sb = StringBuilder()
+            sb.appendLine("# Rebook SFTP 손상 파일 리포트")
+            sb.appendLine("# 생성 시각: ${sdf.format(Date())}")
+            sb.appendLine("# 손상 파일 수: ${corrupted.size}건")
+            sb.appendLine("------------------------------------------------------------")
+            corrupted.forEachIndexed { idx, item ->
+                sb.appendLine("${idx + 1}. ${item.relPath}")
+                sb.appendLine("   - 파일명: ${item.fileName}")
+                sb.appendLine("   - 크기: 실제 ${item.actualSize} bytes / 예상 ${item.expectedSize} bytes")
+                sb.appendLine("   - 손상 원인: ${item.reason}")
+            }
+            return sb.toString()
+        }
     }
 
     private val syncMutex = Mutex()
@@ -133,7 +178,6 @@ class SftpSyncManager(
                 try {
                     sftp.mkdir(cur)
                 } catch (_: SftpException) {
-                    // May already exist due to race or permission boundary
                 }
             }
         }
@@ -171,6 +215,116 @@ class SftpSyncManager(
                     )
                 }
             }
+        }
+    }
+
+    private fun mimeForExt(fileName: String): String =
+        when (fileName.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "epub" -> "application/epub+zip"
+            "pdf" -> "application/pdf"
+            "md" -> "text/markdown"
+            else -> "text/plain"
+        }
+
+    /**
+     * Format-aware file corruption / integrity checker.
+     * Returns null if healthy, or a human-readable error reason if corrupted.
+     */
+    private fun verifyBookFileIntegrity(file: File, fileName: String, expectedSize: Long): String? {
+        if (!file.isFile) return "파일이 생성되지 않았습니다"
+        val actual = file.length()
+        if (actual <= 0L) return "빈 파일(0 바이트)"
+        if (expectedSize > 0L && actual != expectedSize) {
+            return "전송 크기 불일치 (실제 ${actual}B != 서버 ${expectedSize}B)"
+        }
+
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return when (ext) {
+            "epub" -> verifyEpubIntegrity(file)
+            "pdf" -> verifyPdfIntegrity(file)
+            "txt", "md" -> verifyTextIntegrity(file)
+            else -> null
+        }
+    }
+
+    private fun verifyEpubIntegrity(file: File): String? {
+        return try {
+            val header = ByteArray(4)
+            FileInputStream(file).use { fis ->
+                if (fis.read(header) < 2 || header[0] != 0x50.toByte() || header[1] != 0x4B.toByte()) {
+                    return "EPUB ZIP 헤더 손상 (PK 시그니처 없음)"
+                }
+            }
+            ZipFile(file).use { zip ->
+                var hasContent = false
+                var entryCount = 0
+                var sampleVerified = false
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val e = entries.nextElement()
+                    entryCount++
+                    val lower = e.name.lowercase(Locale.US)
+                    if (lower == "meta-inf/container.xml" || lower.endsWith(".opf") ||
+                        lower.endsWith(".xhtml") || lower.endsWith(".html")
+                    ) {
+                        hasContent = true
+                        if (!sampleVerified && !e.isDirectory && e.size > 0L) {
+                            // Verify compressed stream decompresses cleanly (catches CRC/zlib corruption)
+                            zip.getInputStream(e).use { ins ->
+                                val buf = ByteArray(4096)
+                                while (ins.read(buf) > 0) { /* drain */ }
+                            }
+                            sampleVerified = true
+                        }
+                    }
+                }
+                if (entryCount == 0) return "EPUB 내부 엔트리가 비어 있음"
+                if (!hasContent) return "EPUB 필수 구조(container.xml/OPF/HTML) 누락"
+            }
+            null
+        } catch (t: Throwable) {
+            "EPUB ZIP 손상: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    private fun verifyPdfIntegrity(file: File): String? {
+        return try {
+            val header = ByteArray(5)
+            FileInputStream(file).use { fis ->
+                if (fis.read(header) < 5 || String(header, Charsets.US_ASCII) != "%PDF-") {
+                    return "PDF 헤더 손상 (%PDF- 시그니처 없음)"
+                }
+            }
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (renderer.pageCount <= 0) {
+                        return "PDF 페이지 수가 0임"
+                    }
+                }
+            }
+            null
+        } catch (t: Throwable) {
+            "PDF 손상: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    private fun verifyTextIntegrity(file: File): String? {
+        return try {
+            val sample = ByteArray(minOf(file.length(), 8192L).toInt())
+            FileInputStream(file).use { fis ->
+                val n = fis.read(sample)
+                if (n <= 0) return "텍스트 파일이 비어 있음"
+                var nulCount = 0
+                for (i in 0 until n) {
+                    if (sample[i] == 0.toByte()) nulCount++
+                }
+                if (nulCount > n / 4) {
+                    return "텍스트 파일 바이너리 손상 (NUL 바이트 과다)"
+                }
+            }
+            null
+        } catch (t: Throwable) {
+            "텍스트 읽기 오류: ${t.message ?: t.javaClass.simpleName}"
         }
     }
 
@@ -224,6 +378,36 @@ class SftpSyncManager(
         }.getOrNull()
     }
 
+    private fun ensureSafSubDir(
+        safRoot: DocumentFile,
+        folderPath: String,
+        cache: MutableMap<String, DocumentFile>,
+        lock: Any
+    ): DocumentFile {
+        val clean = folderPath.trim('/')
+        if (clean.isEmpty()) return safRoot
+        synchronized(lock) {
+            cache[clean]?.let { return it }
+            var current = safRoot
+            val acc = StringBuilder()
+            for (segment in clean.split('/').filter { it.isNotEmpty() }) {
+                if (acc.isNotEmpty()) acc.append('/')
+                acc.append(segment)
+                val key = acc.toString()
+                val cached = cache[key]
+                if (cached != null) {
+                    current = cached
+                } else {
+                    val existing = current.findFile(segment)?.takeIf { it.isDirectory }
+                    val next = existing ?: current.createDirectory(segment) ?: current
+                    cache[key] = next
+                    current = next
+                }
+            }
+            return current
+        }
+    }
+
     suspend fun testConnection(config: SftpConfig): Result<String> = withContext(Dispatchers.IO) {
         if (!config.isConfigured) {
             return@withContext Result.failure(IllegalArgumentException("호스트, 사용자명 및 비밀번호/개인키를 입력해 주세요."))
@@ -237,7 +421,13 @@ class SftpSyncManager(
             val root = normalizeRemoteRoot(config.remotePath)
             ensureRemoteDir(sftp, root)
             val entries = sftp.ls(root)
-            Result.success("연결 성공! 원격 폴더($root) 확인 완료 (${entries.size}개 항목)")
+            val localTargetDesc = if (config.localTreeUri.isNotBlank()) {
+                val doc = runCatching { DocumentFile.fromTreeUri(context, Uri.parse(config.localTreeUri)) }.getOrNull()
+                if (doc != null && doc.canWrite()) "SD/외부폴더 쓰기 가능" else "⚠️ 선택한 로컬 폴더 쓰기 권한 확인 필요"
+            } else {
+                "앱 내부 저장소"
+            }
+            Result.success("연결 성공! 원격($root, ${entries.size}개 항목) · 저장 위치: $localTargetDesc")
         } catch (t: Throwable) {
             Result.failure(Exception("SFTP 연결 실패: ${t.message ?: t.javaClass.simpleName}", t))
         } finally {
@@ -250,8 +440,8 @@ class SftpSyncManager(
         if (!syncMutex.tryLock()) {
             return@withContext Result.failure(IllegalStateException("이미 동기화가 진행 중입니다."))
         }
-        var session: Session? = null
-        var sftp: ChannelSftp? = null
+        var mainSession: Session? = null
+        var mainSftp: ChannelSftp? = null
         try {
             val config = configOverride ?: configRepository.getConfig()
             if (!config.isConfigured) {
@@ -260,94 +450,203 @@ class SftpSyncManager(
 
             _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "SFTP 서버 연결 중…")
             val opened = openSftpSession(config)
-            session = opened.first
-            sftp = opened.second
+            mainSession = opened.first
+            mainSftp = opened.second
 
             val remoteRoot = normalizeRemoteRoot(config.remotePath)
-            ensureRemoteDir(sftp, remoteRoot)
+            ensureRemoteDir(mainSftp, remoteRoot)
 
-            // Phase 1: Fail-Closed full remote scan (if anything fails here, abort before touching local disk/DB)
+            // Phase 1: Fail-Closed full remote scan
             _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "원격 서재 스캔 중…")
             val remoteBooks = mutableListOf<RemoteFileEntry>()
-            scanRemoteBooksStrict(sftp, remoteRoot, "", remoteBooks)
+            scanRemoteBooksStrict(mainSftp, remoteRoot, "", remoteBooks)
 
-            val localRootDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
+            // Resolve local storage target: External SD card (SAF) if configured, else internal filesDir
+            val safRoot: DocumentFile? = if (config.localTreeUri.isNotBlank()) {
+                runCatching {
+                    DocumentFile.fromTreeUri(context, Uri.parse(config.localTreeUri))
+                        ?.takeIf { it.exists() && it.canWrite() }
+                }.getOrNull()
+            } else null
+
+            if (config.localTreeUri.isNotBlank() && safRoot == null) {
+                return@withContext Result.failure(
+                    IllegalStateException("선택한 SD카드/로컬 폴더에 쓰기 권한이 없습니다. 폴더를 다시 선택해 주세요.")
+                )
+            }
+
+            val internalRootDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
+            val safDirCache = HashMap<String, DocumentFile>()
+            val safLock = Any()
+
             var localBooks = libraryRepository.getAllBooksSnapshot()
+            val localNameSizeSet = ConcurrentHashMap.newKeySet<Pair<String, Long>>().apply {
+                localBooks.forEach { b ->
+                    if (!b.sourceUri.isNullOrBlank()) {
+                        add(resolveBookDisplayFileName(b).lowercase(Locale.US) to b.fileSizeBytes)
+                    }
+                }
+            }
 
-            val localNameSizeSet = localBooks.mapNotNull { b ->
-                if (b.sourceUri.isNullOrBlank()) null
-                else resolveBookDisplayFileName(b).lowercase(Locale.US) to b.fileSizeBytes
-            }.toHashSet()
+            val downloadedCount = AtomicInteger(0)
+            val uploadedCount = AtomicInteger(0)
+            var skippedCount = 0
+            val corruptedList = Collections.synchronizedList(mutableListOf<CorruptedBookEntry>())
+            val workers = config.parallelWorkers.coerceIn(1, 6)
 
-            var downloaded = 0
-            var uploaded = 0
-            var skipped = 0
-
-            // Phase 2: Safe Atomic Download (Server -> Local, non-destructive)
+            // Phase 2: Parallel Multi-Worker Download + Integrity Check + Parallel Rust Indexing
             if (config.syncDownload && remoteBooks.isNotEmpty()) {
                 val toDownload = remoteBooks.filter { r ->
-                    val localFile = File(localRootDir, r.relPath)
-                    val alreadyOnDisk = localFile.isFile && localFile.length() == r.size
                     val alreadyInDb = (r.fileName.lowercase(Locale.US) to r.size) in localNameSizeSet
-                    if (alreadyOnDisk && alreadyInDb) {
-                        skipped++
+                    val alreadyOnInternal = safRoot == null &&
+                        File(internalRootDir, r.relPath).let { it.isFile && it.length() == r.size }
+                    if (alreadyInDb && (safRoot != null || alreadyOnInternal)) {
+                        skippedCount++
                         false
                     } else {
                         true
                     }
                 }
 
-                toDownload.forEachIndexed { idx, remote ->
+                if (toDownload.isNotEmpty()) {
+                    val totalDl = toDownload.size
+                    val nextIdx = AtomicInteger(0)
+                    val completedDl = AtomicInteger(0)
+                    val effWorkers = minOf(workers, totalDl)
+
                     _status.value = SftpSyncStatus(
                         isRunning = true,
-                        phaseMessage = "책 다운로드 중 (${idx + 1}/${toDownload.size}): ${remote.fileName}",
-                        progressFraction = (idx.toFloat() / toDownload.size.coerceAtLeast(1))
+                        phaseMessage = "병렬 고속 다운로드 시작 (${effWorkers}워커 · ${totalDl}권)…",
+                        progressFraction = 0f
                     )
-                    val destFile = File(localRootDir, remote.relPath)
-                    destFile.parentFile?.mkdirs()
 
-                    // Download atomically via .part file and verify exact byte size
-                    val needTransfer = !(destFile.isFile && destFile.length() == remote.size)
-                    var fileReady = !needTransfer
-                    if (needTransfer) {
-                        val partFile = File(destFile.parentFile, "${destFile.name}.part")
-                        runCatching { partFile.delete() }
-                        try {
-                            FileOutputStream(partFile).use { fos ->
-                                sftp.get(remote.fullPath, fos)
-                            }
-                            if (partFile.isFile && partFile.length() == remote.size && partFile.length() > 0L) {
-                                if (destFile.exists()) destFile.delete()
-                                if (partFile.renameTo(destFile)) {
-                                    fileReady = true
-                                } else {
-                                    partFile.delete()
+                    coroutineScope {
+                        (0 until effWorkers).map { workerId ->
+                            async(Dispatchers.IO) {
+                                var wSession: Session? = null
+                                var wSftp: ChannelSftp? = null
+                                try {
+                                    // Each worker opens its own independent SFTP session for maximum throughput
+                                    val pair = openSftpSession(config)
+                                    wSession = pair.first
+                                    wSftp = pair.second
+
+                                    while (true) {
+                                        val i = nextIdx.getAndIncrement()
+                                        if (i >= totalDl) break
+                                        val remote = toDownload[i]
+
+                                        val stageFile = File.createTempFile("rebook_dl_${workerId}_", ".part", context.cacheDir)
+                                        try {
+                                            BufferedOutputStream(FileOutputStream(stageFile), IO_BUFFER_BYTES).use { bos ->
+                                                wSftp.get(remote.fullPath, bos)
+                                            }
+
+                                            // Integrity & corruption verification before touching SD card or DB
+                                            val corruptReason = if (config.verifyIntegrity) {
+                                                verifyBookFileIntegrity(stageFile, remote.fileName, remote.size)
+                                            } else if (stageFile.length() != remote.size || stageFile.length() <= 0L) {
+                                                "전송 크기 불일치 (실제 ${stageFile.length()}B != 서버 ${remote.size}B)"
+                                            } else null
+
+                                            if (corruptReason != null) {
+                                                corruptedList.add(
+                                                    CorruptedBookEntry(
+                                                        relPath = remote.relPath,
+                                                        fileName = remote.fileName,
+                                                        expectedSize = remote.size,
+                                                        actualSize = stageFile.length(),
+                                                        reason = corruptReason
+                                                    )
+                                                )
+                                            } else {
+                                                // Commit verified file to SD card (SAF) or internal storage
+                                                val targetUri: Uri? = if (safRoot != null) {
+                                                    val targetDir = ensureSafSubDir(safRoot, remote.folderPath, safDirCache, safLock)
+                                                    val docFile = synchronized(safLock) {
+                                                        val existing = targetDir.findFile(remote.fileName)
+                                                        if (existing != null && existing.length() == remote.size) {
+                                                            existing
+                                                        } else {
+                                                            existing?.delete()
+                                                            targetDir.createFile(mimeForExt(remote.fileName), remote.fileName)
+                                                        }
+                                                    }
+                                                    if (docFile != null) {
+                                                        val needsWrite = docFile.length() != remote.size
+                                                        if (needsWrite) {
+                                                            context.contentResolver.openOutputStream(docFile.uri, "wt")?.use { os ->
+                                                                BufferedOutputStream(os, IO_BUFFER_BYTES).use { bos ->
+                                                                    BufferedInputStream(FileInputStream(stageFile), IO_BUFFER_BYTES).use { bis ->
+                                                                        bis.copyTo(bos, IO_BUFFER_BYTES)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        docFile.uri
+                                                    } else null
+                                                } else {
+                                                    val destFile = File(internalRootDir, remote.relPath)
+                                                    destFile.parentFile?.mkdirs()
+                                                    if (destFile.exists()) destFile.delete()
+                                                    if (!stageFile.renameTo(destFile)) {
+                                                        BufferedInputStream(FileInputStream(stageFile), IO_BUFFER_BYTES).use { bis ->
+                                                            BufferedOutputStream(FileOutputStream(destFile), IO_BUFFER_BYTES).use { bos ->
+                                                                bis.copyTo(bos, IO_BUFFER_BYTES)
+                                                            }
+                                                        }
+                                                    }
+                                                    Uri.fromFile(destFile)
+                                                }
+
+                                                if (targetUri != null) {
+                                                    val importedId = libraryRepository.importSyncedBookUri(
+                                                        uri = targetUri,
+                                                        fileName = remote.fileName,
+                                                        fileSizeBytes = remote.size,
+                                                        folderPath = remote.folderPath
+                                                    )
+                                                    if (importedId != null) {
+                                                        downloadedCount.incrementAndGet()
+                                                        localNameSizeSet.add(remote.fileName.lowercase(Locale.US) to remote.size)
+                                                    }
+                                                }
+                                            }
+                                        } catch (t: Throwable) {
+                                            corruptedList.add(
+                                                CorruptedBookEntry(
+                                                    relPath = remote.relPath,
+                                                    fileName = remote.fileName,
+                                                    expectedSize = remote.size,
+                                                    actualSize = stageFile.length(),
+                                                    reason = "다운로드 오류: ${t.message ?: t.javaClass.simpleName}"
+                                                )
+                                            )
+                                        } finally {
+                                            runCatching { stageFile.delete() }
+                                            val done = completedDl.incrementAndGet()
+                                            _status.value = SftpSyncStatus(
+                                                isRunning = true,
+                                                phaseMessage = "병렬 다운로드·검증 (${done}/${totalDl}, ${effWorkers}워커): ${remote.fileName}",
+                                                progressFraction = done.toFloat() / totalDl.coerceAtLeast(1),
+                                                corruptedFiles = corruptedList.toList()
+                                            )
+                                        }
+                                    }
+                                } finally {
+                                    runCatching { wSftp?.disconnect() }
+                                    runCatching { wSession?.disconnect() }
                                 }
-                            } else {
-                                partFile.delete()
                             }
-                        } catch (_: Throwable) {
-                            runCatching { partFile.delete() }
-                        }
-                    }
-
-                    if (fileReady && destFile.isFile) {
-                        val importedId = libraryRepository.importSyncedLocalFile(
-                            file = destFile,
-                            folderPath = remote.folderPath
-                        )
-                        if (importedId != null) {
-                            downloaded++
-                            localNameSizeSet.add(remote.fileName.lowercase(Locale.US) to remote.size)
-                        }
+                        }.awaitAll()
                     }
                 }
             }
 
-            // Refresh local books snapshot after downloads
+            // Refresh local books snapshot after parallel downloads
             localBooks = libraryRepository.getAllBooksSnapshot()
 
-            // Phase 3: Safe Atomic Upload (Local -> Server, non-destructive)
+            // Phase 3: Parallel Multi-Worker Safe Atomic Upload (Local -> Server, non-destructive)
             if (config.syncUpload) {
                 val remoteByRel = remoteBooks.associateBy { it.relPath.lowercase(Locale.US) }
                 val remoteByNameSize = remoteBooks.map { it.fileName.lowercase(Locale.US) to it.size }.toHashSet()
@@ -368,56 +667,105 @@ class SftpSyncManager(
                     !existsExact && !existsSame
                 }
 
-                uploadCandidates.forEachIndexed { idx, book ->
-                    val fname = resolveBookDisplayFileName(book)
-                    _status.value = SftpSyncStatus(
-                        isRunning = true,
-                        phaseMessage = "책 업로드 중 (${idx + 1}/${uploadCandidates.size}): $fname",
-                        progressFraction = (idx.toFloat() / uploadCandidates.size.coerceAtLeast(1))
-                    )
-                    val folder = book.folderPath.trim('/').let {
-                        if (it.equals("Inbox", ignoreCase = true) || it.equals("Library", ignoreCase = true)) "" else it
-                    }
-                    val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
-                    ensureRemoteDir(sftp, remoteDir)
-
-                    val finalRemotePath = joinRemote(remoteDir, fname)
-                    val partRemotePath = "$finalRemotePath.part"
-
-                    // Copy to local temp first to know exact byte count even for SAF content:// URIs
-                    val tmpUpload = File.createTempFile("rebook_up_", ".tmp", context.cacheDir)
-                    try {
-                        val ins = openLocalBookInputStream(book.sourceUri.orEmpty())
-                        if (ins != null) {
-                            ins.use { input ->
-                                FileOutputStream(tmpUpload).use { fos ->
-                                    input.copyTo(fos, bufferSize = 64 * 1024)
-                                }
-                            }
-                            val expectedSize = tmpUpload.length()
-                            if (expectedSize > 0L) {
-                                FileInputStream(tmpUpload).use { fis ->
-                                    sftp.put(fis, partRemotePath, ChannelSftp.OVERWRITE)
-                                }
-                                val remoteStatSize = runCatching { sftp.stat(partRemotePath).size }.getOrDefault(-1L)
-                                if (remoteStatSize == expectedSize) {
-                                    // Avoid overwriting if another device just uploaded the same file
-                                    val alreadyExists = runCatching { sftp.stat(finalRemotePath) }.isSuccess
-                                    if (!alreadyExists) {
-                                        sftp.rename(partRemotePath, finalRemotePath)
-                                        uploaded++
-                                    } else {
-                                        runCatching { sftp.rm(partRemotePath) }
-                                    }
-                                } else {
-                                    runCatching { sftp.rm(partRemotePath) }
-                                }
-                            }
+                if (uploadCandidates.isNotEmpty()) {
+                    // Pre-create remote directories once on main channel to avoid worker mkdir races
+                    uploadCandidates.map { book ->
+                        val folder = book.folderPath.trim('/').let {
+                            if (it.equals("Inbox", ignoreCase = true) || it.equals("Library", ignoreCase = true)) "" else it
                         }
-                    } catch (_: Throwable) {
-                        runCatching { sftp.rm(partRemotePath) }
-                    } finally {
-                        runCatching { tmpUpload.delete() }
+                        if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
+                    }.distinct().forEach { dir -> ensureRemoteDir(mainSftp, dir) }
+
+                    val totalUp = uploadCandidates.size
+                    val nextUp = AtomicInteger(0)
+                    val doneUp = AtomicInteger(0)
+                    val effUpWorkers = minOf(workers, totalUp)
+
+                    coroutineScope {
+                        (0 until effUpWorkers).map { workerId ->
+                            async(Dispatchers.IO) {
+                                var wSession: Session? = null
+                                var wSftp: ChannelSftp? = null
+                                try {
+                                    val pair = openSftpSession(config)
+                                    wSession = pair.first
+                                    wSftp = pair.second
+
+                                    while (true) {
+                                        val i = nextUp.getAndIncrement()
+                                        if (i >= totalUp) break
+                                        val book = uploadCandidates[i]
+                                        val fname = resolveBookDisplayFileName(book)
+                                        val folder = book.folderPath.trim('/').let {
+                                            if (it.equals("Inbox", ignoreCase = true) || it.equals("Library", ignoreCase = true)) "" else it
+                                        }
+                                        val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
+                                        val finalRemotePath = joinRemote(remoteDir, fname)
+                                        val partRemotePath = "$finalRemotePath.part"
+
+                                        val tmpUpload = File.createTempFile("rebook_up_${workerId}_", ".tmp", context.cacheDir)
+                                        try {
+                                            val ins = openLocalBookInputStream(book.sourceUri.orEmpty())
+                                            if (ins != null) {
+                                                ins.use { input ->
+                                                    BufferedOutputStream(FileOutputStream(tmpUpload), IO_BUFFER_BYTES).use { bos ->
+                                                        input.copyTo(bos, IO_BUFFER_BYTES)
+                                                    }
+                                                }
+                                                val expectedSize = tmpUpload.length()
+                                                if (expectedSize > 0L) {
+                                                    val corruptReason = if (config.verifyIntegrity) {
+                                                        verifyBookFileIntegrity(tmpUpload, fname, expectedSize)
+                                                    } else null
+                                                    if (corruptReason != null) {
+                                                        val rel = if (folder.isEmpty()) fname else "$folder/$fname"
+                                                        corruptedList.add(
+                                                            CorruptedBookEntry(
+                                                                relPath = rel,
+                                                                fileName = fname,
+                                                                expectedSize = expectedSize,
+                                                                actualSize = expectedSize,
+                                                                reason = "로컬 파일 손상(업로드 건너뜀): $corruptReason"
+                                                            )
+                                                        )
+                                                    } else {
+                                                        BufferedInputStream(FileInputStream(tmpUpload), IO_BUFFER_BYTES).use { bis ->
+                                                            wSftp.put(bis, partRemotePath, ChannelSftp.OVERWRITE)
+                                                        }
+                                                        val remoteStatSize = runCatching { wSftp.stat(partRemotePath).size }.getOrDefault(-1L)
+                                                        if (remoteStatSize == expectedSize) {
+                                                            val alreadyExists = runCatching { wSftp.stat(finalRemotePath) }.isSuccess
+                                                            if (!alreadyExists) {
+                                                                wSftp.rename(partRemotePath, finalRemotePath)
+                                                                uploadedCount.incrementAndGet()
+                                                            } else {
+                                                                runCatching { wSftp.rm(partRemotePath) }
+                                                            }
+                                                        } else {
+                                                            runCatching { wSftp.rm(partRemotePath) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } catch (_: Throwable) {
+                                            runCatching { wSftp.rm(partRemotePath) }
+                                        } finally {
+                                            runCatching { tmpUpload.delete() }
+                                            val done = doneUp.incrementAndGet()
+                                            _status.value = SftpSyncStatus(
+                                                isRunning = true,
+                                                phaseMessage = "병렬 업로드 (${done}/${totalUp}, ${effUpWorkers}워커): $fname",
+                                                progressFraction = done.toFloat() / totalUp.coerceAtLeast(1),
+                                                corruptedFiles = corruptedList.toList()
+                                            )
+                                        }
+                                    }
+                                } finally {
+                                    runCatching { wSftp?.disconnect() }
+                                    runCatching { wSession?.disconnect() }
+                                }
+                            }
+                        }.awaitAll()
                     }
                 }
             }
@@ -426,23 +774,25 @@ class SftpSyncManager(
             var updatedProgress = 0
             var mergedAnnotations = 0
             if (config.syncProgressAndNotes) {
-                _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "읽기 위치 및 하이라이트/포스트잇 병합 중…")
+                _status.value = SftpSyncStatus(
+                    isRunning = true,
+                    phaseMessage = "읽기 위치 및 하이라이트/포스트잇 병합 중…",
+                    corruptedFiles = corruptedList.toList()
+                )
                 val metaDirPath = joinRemote(remoteRoot, META_DIR)
-                ensureRemoteDir(sftp, metaDirPath)
+                ensureRemoteDir(mainSftp, metaDirPath)
                 val stateRemotePath = joinRemote(metaDirPath, STATE_FILE)
                 val statePartPath = "$stateRemotePath.part"
 
-                // Read existing remote state JSON if present
                 val remoteStateJson = runCatching {
                     val baos = ByteArrayOutputStream()
-                    sftp.get(stateRemotePath, baos)
+                    mainSftp.get(stateRemotePath, baos)
                     JSONObject(baos.toString("UTF-8"))
                 }.getOrElse { JSONObject() }
 
                 val remoteBooksObj = remoteStateJson.optJSONObject("books") ?: JSONObject()
                 val mergedBooksObj = JSONObject()
 
-                // Preserve any remote entries for books not currently on this device (never drop!)
                 val remoteKeysIter = remoteBooksObj.keys()
                 while (remoteKeysIter.hasNext()) {
                     val k = remoteKeysIter.next()
@@ -459,7 +809,6 @@ class SftpSyncManager(
                     val remoteEntry = remoteBooksObj.optJSONObject(key)
                     val localAnns = annsByBookId[book.id].orEmpty()
 
-                    // 1) Progress merge (latest lastReadAt wins)
                     var effChapter = book.currentChapterIndex
                     var effPara = book.currentParagraphIndex
                     var effProgress = book.progress
@@ -499,7 +848,6 @@ class SftpSyncManager(
                         }
                     }
 
-                    // 2) Annotation set-union merge (never overwrites or deletes notes from either side)
                     fun annKey(type: String, ch: Int, para: Int, excerpt: String, note: String): String =
                         "$type|$ch|$para|${excerpt.trim()}|${note.trim()}"
 
@@ -510,7 +858,6 @@ class SftpSyncManager(
                     val mergedAnnArray = JSONArray()
                     val emittedKeys = HashSet<String>()
 
-                    // Add all local annotations first
                     for (a in localAnns) {
                         val ak = annKey(a.type, a.chapterIndex, a.paragraphIndex, a.excerpt, a.note)
                         if (emittedKeys.add(ak)) {
@@ -529,7 +876,6 @@ class SftpSyncManager(
                         }
                     }
 
-                    // Pull remote annotations missing locally
                     val remoteAnns = remoteEntry?.optJSONArray("annotations")
                     if (remoteAnns != null) {
                         for (i in 0 until remoteAnns.length()) {
@@ -589,22 +935,32 @@ class SftpSyncManager(
                     put("books", mergedBooksObj)
                 }
                 val bytes = outRoot.toString(2).toByteArray(Charsets.UTF_8)
-                sftp.put(ByteArrayInputStream(bytes), statePartPath, ChannelSftp.OVERWRITE)
-                val verifiedSize = runCatching { sftp.stat(statePartPath).size }.getOrDefault(-1L)
+                mainSftp.put(ByteArrayInputStream(bytes), statePartPath, ChannelSftp.OVERWRITE)
+                val verifiedSize = runCatching { mainSftp.stat(statePartPath).size }.getOrDefault(-1L)
                 if (verifiedSize == bytes.size.toLong()) {
-                    runCatching { sftp.rm(stateRemotePath) }
-                    sftp.rename(statePartPath, stateRemotePath)
+                    runCatching { mainSftp.rm(stateRemotePath) }
+                    mainSftp.rename(statePartPath, stateRemotePath)
                 } else {
-                    runCatching { sftp.rm(statePartPath) }
+                    runCatching { mainSftp.rm(statePartPath) }
+                }
+            }
+
+            val finalCorrupted = corruptedList.toList()
+            // Also save a backup copy inside app filesDir whenever corrupted files are detected
+            if (finalCorrupted.isNotEmpty()) {
+                runCatching {
+                    File(context.filesDir, "sftp_corrupted_report.txt")
+                        .writeText(buildCorruptedReportText(finalCorrupted), Charsets.UTF_8)
                 }
             }
 
             val summary = SftpSyncSummary(
-                downloadedBooks = downloaded,
-                uploadedBooks = uploaded,
+                downloadedBooks = downloadedCount.get(),
+                uploadedBooks = uploadedCount.get(),
                 updatedProgressCount = updatedProgress,
                 mergedAnnotationsCount = mergedAnnotations,
-                skippedExisting = skipped
+                skippedExisting = skippedCount,
+                corruptedFiles = finalCorrupted
             )
             val summaryText = summary.toKoreanSummary()
             configRepository.recordSyncResult(System.currentTimeMillis(), summaryText)
@@ -613,12 +969,13 @@ class SftpSyncManager(
                 phaseMessage = "동기화 완료",
                 progressFraction = 1f,
                 lastError = null,
-                lastSummary = summaryText
+                lastSummary = summaryText,
+                corruptedFiles = finalCorrupted
             )
             Result.success(summary)
         } catch (t: Throwable) {
             val errMsg = t.message ?: t.javaClass.simpleName
-            _status.value = SftpSyncStatus(
+            _status.value = _status.value.copy(
                 isRunning = false,
                 phaseMessage = "",
                 progressFraction = null,
@@ -626,8 +983,8 @@ class SftpSyncManager(
             )
             Result.failure(Exception("동기화 오류: $errMsg", t))
         } finally {
-            runCatching { sftp?.disconnect() }
-            runCatching { session?.disconnect() }
+            runCatching { mainSftp?.disconnect() }
+            runCatching { mainSession?.disconnect() }
             syncMutex.unlock()
         }
     }
