@@ -4,9 +4,11 @@ import android.app.Activity
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,12 +30,17 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
@@ -42,6 +49,7 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Star
@@ -112,8 +120,20 @@ fun LibraryScreen(
     var densityMenuExpanded by remember { mutableStateOf(false) }
     var scanMenuExpanded by remember { mutableStateOf(false) }
     var editingCollectionBook by remember { mutableStateOf<Book?>(null) }
+    var selectedBookIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    val isSelectionMode = selectedBookIds.isNotEmpty()
+    var showMoveToLibraryDialog by remember { mutableStateOf(false) }
+    var showDeleteSelectedDialog by remember { mutableStateOf(false) }
     var lastBackPressedAt by remember { mutableLongStateOf(0L) }
     var lastTapAt by remember { mutableLongStateOf(0L) }
+
+    fun toggleBookSelection(bookId: Long) {
+        selectedBookIds = if (bookId in selectedBookIds) {
+            selectedBookIds - bookId
+        } else {
+            selectedBookIds + bookId
+        }
+    }
 
     fun debounced(action: () -> Unit) {
         val now = SystemClock.elapsedRealtime()
@@ -123,9 +143,11 @@ fun LibraryScreen(
         }
     }
 
-    // Traverse up folders all the way to Root; at Root require double-back within 2s to exit
+    // Cancel selection mode first, then traverse up folders to Root; at Root require double-back to exit
     BackHandler(enabled = true) {
-        if (state.isFolderTreeMode && state.currentFolderPath.isNotBlank()) {
+        if (isSelectionMode) {
+            selectedBookIds = emptySet()
+        } else if (state.isFolderTreeMode && state.currentFolderPath.isNotBlank()) {
             viewModel.navigateUpFolder()
         } else {
             val now = SystemClock.elapsedRealtime()
@@ -138,10 +160,13 @@ fun LibraryScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.canvas)
+    ) {
+    Column(
+        modifier = Modifier.fillMaxSize()
     ) {
         // Dense workspace header
         Row(
@@ -546,7 +571,16 @@ fun LibraryScreen(
                         BookListRow(
                             book = book,
                             density = state.density,
-                            onClick = { debounced { onOpenBook(book.id) } },
+                            isSelected = book.id in selectedBookIds,
+                            isSelectionMode = isSelectionMode,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    toggleBookSelection(book.id)
+                                } else {
+                                    debounced { onOpenBook(book.id) }
+                                }
+                            },
+                            onLongClick = { toggleBookSelection(book.id) },
                             onToggleFavorite = { viewModel.toggleFavorite(book) },
                             onEditCollection = { editingCollectionBook = book },
                             onDelete = { viewModel.deleteBook(book.id) }
@@ -624,13 +658,159 @@ fun LibraryScreen(
                         BookGridCard(
                             book = book,
                             density = state.density,
-                            onClick = { debounced { onOpenBook(book.id) } },
+                            isSelected = book.id in selectedBookIds,
+                            isSelectionMode = isSelectionMode,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    toggleBookSelection(book.id)
+                                } else {
+                                    debounced { onOpenBook(book.id) }
+                                }
+                            },
+                            onLongClick = { toggleBookSelection(book.id) },
                             onToggleFavorite = { viewModel.toggleFavorite(book) }
                         )
                     }
                 }
             }
         }
+    }
+
+        // Bottom Multi-Selection Action Bar (Move to Library / Delete from App Only)
+        if (isSelectionMode) {
+            val allVisibleIds = booksToShow.map { it.id }.toSet()
+            val allSelected = allVisibleIds.isNotEmpty() && allVisibleIds.all { it in selectedBookIds }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(colors.surfaceElevated)
+                    .border(1.dp, colors.borderStrong)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = tr("${selectedBookIds.size}권 선택됨", "${selectedBookIds.size} selected"),
+                        color = colors.foreground,
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        RebookChip(
+                            label = if (allSelected) tr("전체 해제", "Deselect All") else tr("전체 선택", "Select All"),
+                            onClick = {
+                                selectedBookIds = if (allSelected) emptySet() else allVisibleIds
+                            }
+                        )
+                        RebookChip(
+                            label = tr("취소", "Cancel"),
+                            leadingIcon = Icons.Outlined.Close,
+                            onClick = { selectedBookIds = emptySet() }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.accentPrimary)
+                            .clickable { showMoveToLibraryDialog = true }
+                            .padding(vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DriveFileMove,
+                            contentDescription = null,
+                            tint = colors.onAccentPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = tr("라이브러리로 이동", "Move to Library"),
+                            color = colors.onAccentPrimary,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surface)
+                            .border(1.dp, colors.statusDanger, RoundedCornerShape(10.dp))
+                            .clickable { showDeleteSelectedDialog = true }
+                            .padding(vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = null,
+                            tint = colors.statusDanger,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = tr("앱에서 삭제", "Remove from App"),
+                            color = colors.statusDanger,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showMoveToLibraryDialog && selectedBookIds.isNotEmpty()) {
+        MoveToLibraryDialog(
+            selectedCount = selectedBookIds.size,
+            availableFolders = state.availableLibraryFolders,
+            onMove = { targetPath ->
+                viewModel.moveBooksToFolder(selectedBookIds, targetPath)
+                selectedBookIds = emptySet()
+                showMoveToLibraryDialog = false
+            },
+            onDismiss = { showMoveToLibraryDialog = false }
+        )
+    }
+
+    if (showDeleteSelectedDialog && selectedBookIds.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showDeleteSelectedDialog = false },
+            title = { Text(tr("앱에서만 삭제", "Remove from App Only")) },
+            text = {
+                Text(
+                    tr(
+                        "선택한 ${selectedBookIds.size}권을 앱 목록에서 삭제합니다.\n기기에 저장된 원본 파일은 삭제되지 않고 그대로 유지됩니다.",
+                        "Remove ${selectedBookIds.size} selected item(s) from the app library?\nOriginal files on your device storage will NOT be deleted."
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteBooksFromAppOnly(selectedBookIds)
+                        selectedBookIds = emptySet()
+                        showDeleteSelectedDialog = false
+                    }
+                ) {
+                    Text(tr("앱에서 삭제", "Remove"), color = colors.statusDanger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteSelectedDialog = false }) {
+                    Text(tr("취소", "Cancel"))
+                }
+            }
+        )
     }
 
     editingCollectionBook?.let { book ->
@@ -968,11 +1148,15 @@ private fun ContinueReadingCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BookListRow(
     book: Book,
     density: ViewDensity,
+    isSelected: Boolean = false,
+    isSelectionMode: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onEditCollection: () -> Unit,
     onDelete: () -> Unit
@@ -996,13 +1180,28 @@ private fun BookListRow(
         ViewDensity.LARGE -> 84.dp
     }
 
-    RebookCard(onClick = onClick) {
+    RebookCard(
+        borderColor = if (isSelected) colors.accentPrimary else colors.borderSubtle,
+        modifier = Modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(pad),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (isSelectionMode) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                    contentDescription = null,
+                    tint = if (isSelected) colors.accentPrimary else colors.foregroundSubtle,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
             RebookBookCover(
                 title = book.title,
                 formatLabel = book.format.label,
@@ -1103,11 +1302,15 @@ private fun BookListRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BookGridCard(
     book: Book,
     density: ViewDensity,
+    isSelected: Boolean = false,
+    isSelectionMode: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onToggleFavorite: () -> Unit
 ) {
     val colors = RebookTokens.colors
@@ -1117,7 +1320,13 @@ private fun BookGridCard(
         ViewDensity.LARGE -> 12.dp
     }
 
-    RebookCard(onClick = onClick) {
+    RebookCard(
+        borderColor = if (isSelected) colors.accentPrimary else colors.borderSubtle,
+        modifier = Modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+    ) {
         Column(modifier = Modifier.padding(pad)) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 RebookBookCover(
@@ -1129,7 +1338,25 @@ private fun BookGridCard(
                         .fillMaxWidth()
                         .aspectRatio(0.72f)
                 )
-                if (density != ViewDensity.SMALL) {
+                if (isSelectionMode) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(colors.surfaceElevated.copy(alpha = 0.92f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isSelected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                            contentDescription = null,
+                            tint = if (isSelected) colors.accentPrimary else colors.foregroundMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                if (density != ViewDensity.SMALL && !isSelectionMode) {
                     IconButton(
                         onClick = onToggleFavorite,
                         modifier = Modifier
@@ -1252,5 +1479,116 @@ private fun CollectionEditDialog(
         },
         confirmButton = { TextButton(onClick = { onSave(value) }) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun MoveToLibraryDialog(
+    selectedCount: Int,
+    availableFolders: List<String>,
+    onMove: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    var customFolder by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(tr("라이브러리로 이동 (${selectedCount}권)", "Move to Library ($selectedCount)"))
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = tr("이동할 위치를 선택하거나 새 폴더 이름을 입력하세요.", "Choose a destination folder or enter a new folder name."),
+                    color = colors.foregroundMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                RebookCard(
+                    onClick = { onMove("") },
+                    borderColor = colors.accentPrimary
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FolderOpen,
+                            contentDescription = null,
+                            tint = colors.accentPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = tr("내 서재 (라이브러리 최상위)", "My Library (Root)"),
+                            color = colors.foreground,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    }
+                }
+                if (availableFolders.isNotEmpty()) {
+                    Text(
+                        text = tr("기존 라이브러리 폴더", "Existing Folders"),
+                        color = colors.foregroundSubtle,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    availableFolders.forEach { folder ->
+                        RebookCard(onClick = { onMove(folder) }) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Folder,
+                                    contentDescription = null,
+                                    tint = colors.foregroundMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = folder,
+                                    color = colors.foreground,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = customFolder,
+                    onValueChange = { customFolder = it },
+                    label = { Text(tr("새 폴더 이름 (선택)", "New folder name (optional)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            if (customFolder.isNotBlank()) {
+                TextButton(onClick = { onMove(customFolder.trim()) }) {
+                    Text(tr("새 폴더로 이동", "Move to New Folder"))
+                }
+            } else {
+                TextButton(onClick = { onMove("") }) {
+                    Text(tr("내 서재로 이동", "Move to Library"))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("취소", "Cancel"))
+            }
+        }
     )
 }

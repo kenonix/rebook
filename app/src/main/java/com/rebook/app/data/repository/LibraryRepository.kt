@@ -137,7 +137,39 @@ class LibraryRepository(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }
+            val uriStr = uri.toString()
+            val existingBooks = bookDao.getAllBooks()
+
+            // 1) Exact URI match -> open existing book without creating an Inbox duplicate
+            val exactUriMatch = existingBooks
+                .filter { it.sourceUri == uriStr }
+                .sortedBy { it.folderPath.equals("Inbox", ignoreCase = true) }
+                .firstOrNull()
+            if (exactUriMatch != null) {
+                return@runCatching exactUriMatch.id
+            }
+
             val parsed = BookImportDispatcher.parseFromUri(context, uri)
+            val incomingFileName = extractDisplayFileName(uri).lowercase()
+
+            // 2) Same file already in library (same format + same size + same title or filename) -> do NOT duplicate into Inbox
+            val sameFileMatch = existingBooks
+                .filter { b ->
+                    b.format.equals(parsed.format.name, ignoreCase = true) &&
+                        parsed.fileSizeBytes > 0L &&
+                        b.fileSizeBytes == parsed.fileSizeBytes &&
+                        (
+                            b.title.trim().equals(parsed.title.trim(), ignoreCase = true) ||
+                                (incomingFileName.isNotBlank() && b.sourceUri != null &&
+                                    extractDisplayFileName(Uri.parse(b.sourceUri)).equals(incomingFileName, ignoreCase = true))
+                            )
+                }
+                .sortedBy { it.folderPath.equals("Inbox", ignoreCase = true) }
+                .firstOrNull()
+            if (sameFileMatch != null) {
+                return@runCatching sameFileMatch.id
+            }
+
             val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
             val chosenAccent = accents[parsed.title.hashCode().and(0x7fffffff) % accents.size]
             val bookEntity = BookEntity(
@@ -641,6 +673,27 @@ class LibraryRepository(
 
     suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {
         bookDao.deleteBook(bookId)
+    }
+
+    /** Removes books ONLY from Rebook's database/cache; never deletes original files on device storage. */
+    suspend fun deleteBooksFromAppOnly(bookIds: Collection<Long>) = withContext(Dispatchers.IO) {
+        val ids = bookIds.toList()
+        if (ids.isEmpty()) return@withContext
+        bookDao.deleteBooks(ids)
+    }
+
+    /** Moves selected books (e.g. from Inbox) into the root Library ("") or a chosen library folder. */
+    suspend fun moveBooksToFolder(bookIds: Collection<Long>, targetFolderPath: String) = withContext(Dispatchers.IO) {
+        val ids = bookIds.toList()
+        if (ids.isEmpty()) return@withContext
+        val cleanPath = targetFolderPath.trim().trim('/')
+        val collectionLabel = if (cleanPath.isBlank()) "Library" else cleanPath.substringAfterLast('/')
+        bookDao.moveBooksToFolder(ids, cleanPath, collectionLabel)
+    }
+
+    private fun extractDisplayFileName(uri: Uri): String {
+        val decoded = runCatching { Uri.decode(uri.lastPathSegment.orEmpty()) }.getOrDefault(uri.lastPathSegment.orEmpty())
+        return decoded.substringAfterLast('/').substringAfterLast(':')
     }
 
     suspend fun addAnnotation(annotation: BookAnnotation) = withContext(Dispatchers.IO) {

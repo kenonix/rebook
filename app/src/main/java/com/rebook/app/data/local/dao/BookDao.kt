@@ -60,6 +60,12 @@ interface BookDao {
     @Query("DELETE FROM books WHERE id = :bookId")
     suspend fun deleteBook(bookId: Long)
 
+    @Query("DELETE FROM books WHERE id IN (:bookIds)")
+    suspend fun deleteBooks(bookIds: List<Long>)
+
+    @Query("UPDATE books SET folderPath = :folderPath, collection = :collection WHERE id IN (:bookIds)")
+    suspend fun moveBooksToFolder(bookIds: List<Long>, folderPath: String, collection: String)
+
     @Query(
         """
         UPDATE books

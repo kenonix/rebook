@@ -35,6 +35,7 @@ data class LibraryUiState(
     val currentFolderPath: String = "",
     val currentFolderDirection: PageTurnDirection? = null,
     val childFolders: List<FolderNode> = emptyList(),
+    val availableLibraryFolders: List<String> = emptyList(),
     val booksInCurrentFolder: List<Book> = emptyList(),
     val searchQuery: String = "",
     val isImporting: Boolean = false,
@@ -135,6 +136,16 @@ class LibraryViewModel(
         }
 
         val (childFolders, directBooks) = buildFolderLevel(sorted, extra.currentFolderPath)
+        val availableFolders = books
+            .map { b ->
+                b.folderPath.trim('/').ifBlank {
+                    val col = b.collection.trim('/')
+                    if (col.equals("Library", ignoreCase = true)) "" else col
+                }
+            }
+            .filter { it.isNotBlank() && !it.equals("Inbox", ignoreCase = true) }
+            .distinct()
+            .sortedBy { it.lowercase() }
 
         LibraryUiState(
             allBooks = books,
@@ -148,6 +159,7 @@ class LibraryViewModel(
             currentFolderPath = extra.currentFolderPath,
             currentFolderDirection = folderSettings[extra.currentFolderPath.trim('/')],
             childFolders = childFolders,
+            availableLibraryFolders = availableFolders,
             booksInCurrentFolder = directBooks,
             searchQuery = extra.query,
             isImporting = extra.isImporting,
@@ -233,7 +245,10 @@ class LibraryViewModel(
         val directBooks = mutableListOf<Book>()
 
         for (book in books) {
-            val bookPath = book.folderPath.trim('/').ifBlank { book.collection.trim('/') }
+            val bookPath = book.folderPath.trim('/').ifBlank {
+                val col = book.collection.trim('/')
+                if (col.equals("Library", ignoreCase = true)) "" else col
+            }
             if (bookPath == normalizedCurrent) {
                 directBooks.add(book)
             } else if (prefix.isEmpty() || bookPath.startsWith(prefix)) {
@@ -277,7 +292,24 @@ class LibraryViewModel(
     fun deleteBook(bookId: Long) {
         viewModelScope.launch {
             repository.deleteBook(bookId)
-            statusMessageFlow.value = "Removed from library"
+            statusMessageFlow.value = "앱 목록에서 삭제됨 (원본 파일 유지)"
+        }
+    }
+
+    fun deleteBooksFromAppOnly(bookIds: Set<Long>) {
+        if (bookIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.deleteBooksFromAppOnly(bookIds)
+            statusMessageFlow.value = "${bookIds.size}권을 앱에서 삭제했습니다 (원본 파일 유지)"
+        }
+    }
+
+    fun moveBooksToFolder(bookIds: Set<Long>, targetFolderPath: String) {
+        if (bookIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.moveBooksToFolder(bookIds, targetFolderPath)
+            val destLabel = targetFolderPath.trim().trim('/').ifBlank { "내 서재 (라이브러리)" }
+            statusMessageFlow.value = "${bookIds.size}권을 '$destLabel'(으)로 이동했습니다"
         }
     }
 
