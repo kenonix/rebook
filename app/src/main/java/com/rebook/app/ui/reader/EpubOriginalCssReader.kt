@@ -101,9 +101,10 @@ private fun injectViewportMeta(htmlBytes: ByteArray): ByteArray {
     val finalHtml = if (replaced != html) {
         replaced
     } else {
-        val headRegex = Regex("<head([^>]*)>", RegexOption.IGNORE_CASE)
-        if (headRegex.containsMatchIn(html)) {
-            headRegex.replaceFirst(html) { m -> "${m.value}\n$viewportTag" }
+        val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
+        if (headMatch != null) {
+            val idx = headMatch.range.last + 1
+            html.substring(0, idx) + "\n" + viewportTag + html.substring(idx)
         } else {
             "$viewportTag\n$html"
         }
