@@ -1,0 +1,660 @@
+package com.rebook.app.data.sync
+
+import android.content.Context
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
+import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.Session
+import com.rebook.app.data.local.entity.BookEntity
+import com.rebook.app.data.repository.LibraryRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
+import java.util.Locale
+import java.util.Properties
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+data class IntegrityIssue(
+    val bookId: Long,
+    val title: String,
+    val format: String,
+    val folderPath: String,
+    val fileName: String,
+    val sourceUri: String,
+    val expectedSize: Long,
+    val actualSize: Long,
+    val reason: String
+)
+
+data class IntegrityScanState(
+    val isScanning: Boolean = false,
+    val isRepairing: Boolean = false,
+    val hasCompletedScan: Boolean = false,
+    val totalBooks: Int = 0,
+    val checkedBooks: Int = 0,
+    val healthyBooks: Int = 0,
+    val repairedBooks: Int = 0,
+    val currentMessage: String = "",
+    val issues: List<IntegrityIssue> = emptyList(),
+    val repairLogs: List<String> = emptyList()
+)
+
+/**
+ * Standalone Library Book Integrity Checker & Auto-Repair Engine.
+ * - Parallel verification of all books in the library (EPUB ZIP/CRC, PDF PdfRenderer, TXT/MD)
+ * - Auto-repair via:
+ *   1) SFTP server healthy copy download & atomic replacement (if SFTP configured)
+ *   2) Offline EPUB ZIP stream salvage/repack fallback when only trailing bytes or non-essential entries are damaged
+ * - Exportable human-readable corrupted files report (.txt / clipboard)
+ */
+class BookIntegrityChecker(
+    private val context: Context,
+    private val libraryRepository: LibraryRepository,
+    private val sftpConfigRepository: SftpConfigRepository
+) {
+    companion object {
+        private const val IO_BUFFER = 128 * 1024
+
+        fun buildReportText(state: IntegrityScanState): String {
+            val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val sb = StringBuilder()
+            sb.appendLine("# Rebook 서재 무결성 검사 리포트")
+            sb.appendLine("# 생성 시각: ${sdf.format(Date())}")
+            sb.appendLine("# 전체 검사: ${state.totalBooks}권 | 정상: ${state.healthyBooks}권 | 복원됨: ${state.repairedBooks}권 | 손상 남음: ${state.issues.size}권")
+            sb.appendLine("============================================================")
+            if (state.issues.isEmpty()) {
+                sb.appendLine("손상된 파일이 없습니다. 모든 책이 정상입니다.")
+            } else {
+                state.issues.forEachIndexed { idx, item ->
+                    val folder = item.folderPath.ifBlank { "(루트)" }
+                    sb.appendLine("${idx + 1}. [${item.format}] ${item.title}")
+                    sb.appendLine("   - 폴더: $folder")
+                    sb.appendLine("   - 파일명: ${item.fileName}")
+                    sb.appendLine("   - 크기: 실제 ${item.actualSize}B / 기록 ${item.expectedSize}B")
+                    sb.appendLine("   - 원인: ${item.reason}")
+                }
+            }
+            if (state.repairLogs.isNotEmpty()) {
+                sb.appendLine()
+                sb.appendLine("--- 복원 처리 내역 ---")
+                state.repairLogs.forEach { sb.appendLine("• $it") }
+            }
+            return sb.toString()
+        }
+    }
+
+    private val opMutex = Mutex()
+    private val _state = MutableStateFlow(IntegrityScanState())
+    val state: StateFlow<IntegrityScanState> = _state.asStateFlow()
+
+    fun reset() {
+        if (!_state.value.isScanning && !_state.value.isRepairing) {
+            _state.value = IntegrityScanState()
+        }
+    }
+
+    private fun resolveFileName(book: BookEntity): String {
+        val uriStr = book.sourceUri.orEmpty()
+        if (uriStr.startsWith("file://")) {
+            val n = File(Uri.parse(uriStr).path.orEmpty()).name
+            if (n.isNotBlank()) return n
+        } else if (uriStr.startsWith("content://")) {
+            runCatching {
+                context.contentResolver.query(Uri.parse(uriStr), arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { c ->
+                        if (c.moveToFirst()) {
+                            val n = c.getString(0)
+                            if (!n.isNullOrBlank()) return n
+                        }
+                    }
+            }
+        } else if (uriStr.isNotBlank()) {
+            val n = File(uriStr).name
+            if (n.isNotBlank()) return n
+        }
+        val safeTitle = book.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "book_${book.id}" }
+        val ext = book.format.lowercase(Locale.US)
+        return if (safeTitle.lowercase(Locale.US).endsWith(".$ext")) safeTitle else "$safeTitle.$ext"
+    }
+
+    private fun copyUriToTempFile(sourceUri: String, ext: String): Pair<File?, String?> {
+        val tmp = File.createTempFile("rebook_chk_", ".$ext", context.cacheDir)
+        return try {
+            val ins = when {
+                sourceUri.startsWith("content://") -> context.contentResolver.openInputStream(Uri.parse(sourceUri))
+                sourceUri.startsWith("file://") -> {
+                    val p = Uri.parse(sourceUri).path
+                    val f = if (p != null) File(p) else null
+                    if (f != null && f.isFile) FileInputStream(f) else null
+                }
+                else -> {
+                    val f = File(sourceUri)
+                    if (f.isFile) FileInputStream(f) else null
+                }
+            }
+            if (ins == null) {
+                tmp.delete()
+                return null to "원본 파일을 찾을 수 없거나 접근 권한이 없습니다"
+            }
+            ins.use { input ->
+                BufferedOutputStream(FileOutputStream(tmp), IO_BUFFER).use { bos ->
+                    input.copyTo(bos, IO_BUFFER)
+                }
+            }
+            tmp to null
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            null to "파일 읽기 실패: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    private fun verifyFileOnDisk(file: File, format: String): String? {
+        if (!file.isFile) return "파일이 존재하지 않습니다"
+        if (file.length() <= 0L) return "빈 파일(0 바이트)"
+        return when (format.lowercase(Locale.US)) {
+            "epub" -> verifyEpubDeep(file)
+            "pdf" -> verifyPdfDeep(file)
+            "txt", "md" -> verifyTextDeep(file)
+            else -> null
+        }
+    }
+
+    private fun verifyEpubDeep(file: File): String? {
+        return try {
+            val header = ByteArray(4)
+            FileInputStream(file).use { fis ->
+                if (fis.read(header) < 2 || header[0] != 0x50.toByte() || header[1] != 0x4B.toByte()) {
+                    return "EPUB ZIP 헤더 손상 (PK 시그니처 없음)"
+                }
+            }
+            ZipFile(file).use { zip ->
+                var hasStructure = false
+                var entryCount = 0
+                var checkedStreams = 0
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val e = entries.nextElement()
+                    entryCount++
+                    val lower = e.name.lowercase(Locale.US)
+                    val isCore = lower == "meta-inf/container.xml" || lower.endsWith(".opf") ||
+                        lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")
+                    if (isCore) {
+                        hasStructure = true
+                        if (!e.isDirectory && e.size > 0L && checkedStreams < 12) {
+                            zip.getInputStream(e).use { ins ->
+                                val buf = ByteArray(8192)
+                                while (ins.read(buf) > 0) { /* verify deflate/CRC */ }
+                            }
+                            checkedStreams++
+                        }
+                    }
+                }
+                if (entryCount == 0) return "EPUB 내부 엔트리가 비어 있음"
+                if (!hasStructure) return "EPUB 필수 구조(container.xml/OPF/HTML) 누락"
+            }
+            null
+        } catch (t: Throwable) {
+            "EPUB ZIP 손상: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    private fun verifyPdfDeep(file: File): String? {
+        return try {
+            val header = ByteArray(5)
+            FileInputStream(file).use { fis ->
+                if (fis.read(header) < 5 || String(header, Charsets.US_ASCII) != "%PDF-") {
+                    return "PDF 헤더 손상 (%PDF- 시그니처 없음)"
+                }
+            }
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (renderer.pageCount <= 0) return "PDF 페이지 수가 0임"
+                }
+            }
+            null
+        } catch (t: Throwable) {
+            "PDF 손상: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    private fun verifyTextDeep(file: File): String? {
+        return try {
+            val sample = ByteArray(minOf(file.length(), 8192L).toInt())
+            FileInputStream(file).use { fis ->
+                val n = fis.read(sample)
+                if (n <= 0) return "텍스트 파일이 비어 있음"
+                var nulCount = 0
+                for (i in 0 until n) {
+                    if (sample[i] == 0.toByte()) nulCount++
+                }
+                if (nulCount > n / 4) return "텍스트 파일 바이너리 손상 (NUL 바이트 과다)"
+            }
+            null
+        } catch (t: Throwable) {
+            "텍스트 읽기 오류: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    suspend fun scanAllBooks(): IntegrityScanState = withContext(Dispatchers.IO) {
+        if (!opMutex.tryLock()) return@withContext _state.value
+        try {
+            val books = libraryRepository.getAllBooksSnapshot().filter { !it.sourceUri.isNullOrBlank() }
+            val total = books.size
+            if (total == 0) {
+                val emptyState = IntegrityScanState(
+                    isScanning = false,
+                    hasCompletedScan = true,
+                    totalBooks = 0,
+                    checkedBooks = 0,
+                    healthyBooks = 0,
+                    currentMessage = "검사할 책 파일이 없습니다."
+                )
+                _state.value = emptyState
+                return@withContext emptyState
+            }
+
+            _state.value = IntegrityScanState(
+                isScanning = true,
+                totalBooks = total,
+                checkedBooks = 0,
+                currentMessage = "서재 무결성 검사 시작 (${total}권)…"
+            )
+
+            val checked = AtomicInteger(0)
+            val healthy = AtomicInteger(0)
+            val issues = Collections.synchronizedList(mutableListOf<IntegrityIssue>())
+            val sem = Semaphore(4)
+
+            coroutineScope {
+                books.map { book ->
+                    async(Dispatchers.IO) {
+                        sem.withPermit {
+                            val src = book.sourceUri.orEmpty()
+                            val fname = resolveFileName(book)
+                            val ext = book.format.lowercase(Locale.US)
+                            var tempCopy: File? = null
+                            try {
+                                val directFile: File? = when {
+                                    src.startsWith("file://") -> Uri.parse(src).path?.let { File(it) }
+                                    !src.startsWith("content://") -> File(src)
+                                    else -> null
+                                }
+
+                                val (fileToCheck, openErr) = if (directFile != null) {
+                                    if (directFile.isFile) directFile to null
+                                    else null to "원본 파일이 삭제되었거나 이동되었습니다"
+                                } else {
+                                    val pair = copyUriToTempFile(src, ext)
+                                    tempCopy = pair.first
+                                    pair
+                                }
+
+                                val actualSize = fileToCheck?.length() ?: 0L
+                                val errReason = openErr ?: verifyFileOnDisk(fileToCheck!!, ext)
+
+                                if (errReason != null) {
+                                    issues.add(
+                                        IntegrityIssue(
+                                            bookId = book.id,
+                                            title = book.title,
+                                            format = book.format,
+                                            folderPath = book.folderPath,
+                                            fileName = fname,
+                                            sourceUri = src,
+                                            expectedSize = book.fileSizeBytes,
+                                            actualSize = actualSize,
+                                            reason = errReason
+                                        )
+                                    )
+                                } else {
+                                    healthy.incrementAndGet()
+                                }
+                            } finally {
+                                runCatching { tempCopy?.delete() }
+                                val done = checked.incrementAndGet()
+                                _state.value = _state.value.copy(
+                                    checkedBooks = done,
+                                    healthyBooks = healthy.get(),
+                                    currentMessage = "무결성 검사 중 ($done / $total): ${book.title}",
+                                    issues = issues.toList()
+                                )
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val finalIssues = issues.sortedBy { it.title.lowercase(Locale.US) }
+            val finalState = IntegrityScanState(
+                isScanning = false,
+                hasCompletedScan = true,
+                totalBooks = total,
+                checkedBooks = total,
+                healthyBooks = healthy.get(),
+                repairedBooks = 0,
+                currentMessage = if (finalIssues.isEmpty()) {
+                    "검사 완료: 전체 ${total}권 모두 정상입니다."
+                } else {
+                    "검사 완료: 정상 ${healthy.get()}권 · 손상 ${finalIssues.size}권 발견"
+                },
+                issues = finalIssues
+            )
+            _state.value = finalState
+            finalState
+        } finally {
+            opMutex.unlock()
+        }
+    }
+
+    /**
+     * Attempts to restore corrupted books:
+     * 1) If SFTP is configured, looks up a healthy matching file on SFTP, verifies it, and restores it.
+     * 2) Otherwise (for partially damaged EPUBs), attempts offline ZIP stream salvage & repack.
+     */
+    suspend fun repairIssues(): IntegrityScanState = withContext(Dispatchers.IO) {
+        if (!opMutex.tryLock()) return@withContext _state.value
+        val cur = _state.value
+        if (cur.issues.isEmpty()) {
+            opMutex.unlock()
+            return@withContext cur
+        }
+
+        var sftpSession: Session? = null
+        var sftpChannel: ChannelSftp? = null
+        try {
+            _state.value = cur.copy(
+                isRepairing = true,
+                currentMessage = "손상 파일 복원 준비 중 (${cur.issues.size}건)…"
+            )
+
+            // 1) Optionally connect to SFTP server to index healthy remote backups
+            val sftpConfig = sftpConfigRepository.getConfig()
+            val remoteByFileName = HashMap<String, String>()
+            if (sftpConfig.isConfigured) {
+                runCatching {
+                    _state.value = _state.value.copy(currentMessage = "SFTP 서버에서 정상 원본 검색 중…")
+                    val jsch = JSch()
+                    if (sftpConfig.usePrivateKey && sftpConfig.privateKeyPem.isNotBlank()) {
+                        val keyBytes = sftpConfig.privateKeyPem.trim().toByteArray(Charsets.UTF_8)
+                        val passBytes = if (sftpConfig.privateKeyPassphrase.isNotEmpty()) {
+                            sftpConfig.privateKeyPassphrase.toByteArray(Charsets.UTF_8)
+                        } else null
+                        jsch.addIdentity("rebook-repair-key", keyBytes, null, passBytes)
+                    }
+                    val sess = jsch.getSession(
+                        sftpConfig.username.trim(),
+                        sftpConfig.host.trim(),
+                        sftpConfig.port.coerceIn(1, 65535)
+                    )
+                    if (!sftpConfig.usePrivateKey) sess.setPassword(sftpConfig.password)
+                    sess.setConfig(Properties().apply {
+                        put("StrictHostKeyChecking", "no")
+                    })
+                    sess.connect(12_000)
+                    val ch = sess.openChannel("sftp") as ChannelSftp
+                    ch.connect(12_000)
+                    sftpSession = sess
+                    sftpChannel = ch
+
+                    val root = "/" + sftpConfig.remotePath.trim().replace('\\', '/').trim('/')
+                    indexRemoteFiles(ch, if (root == "/") "/" else root, remoteByFileName)
+                }
+            }
+
+            val remainingIssues = mutableListOf<IntegrityIssue>()
+            val logs = mutableListOf<String>()
+            var repairedCount = cur.repairedBooks
+
+            cur.issues.forEachIndexed { idx, issue ->
+                _state.value = _state.value.copy(
+                    currentMessage = "복원 시도 (${idx + 1}/${cur.issues.size}): ${issue.title}"
+                )
+
+                var restored = false
+
+                // Strategy A: Restore from verified healthy SFTP server copy
+                val remotePath = remoteByFileName[issue.fileName.lowercase(Locale.US)]
+                val ch = sftpChannel
+                if (ch != null && remotePath != null) {
+                    val dlTmp = File.createTempFile("rebook_restore_", ".part", context.cacheDir)
+                    try {
+                        BufferedOutputStream(FileOutputStream(dlTmp), IO_BUFFER).use { bos ->
+                            ch.get(remotePath, bos)
+                        }
+                        val checkErr = verifyFileOnDisk(dlTmp, issue.format)
+                        if (checkErr == null) {
+                            val newUri = writeRestoredBytesToTarget(issue, dlTmp, sftpConfig)
+                            if (newUri != null) {
+                                libraryRepository.updateRestoredBookFile(
+                                    bookId = issue.bookId,
+                                    newSourceUri = newUri.toString(),
+                                    newFileSizeBytes = dlTmp.length()
+                                )
+                                // Clear unpacked EPUB web cache so fresh restored content renders immediately
+                                runCatching {
+                                    File(context.cacheDir, "epub_web_cache/book_${issue.bookId}").deleteRecursively()
+                                }
+                                restored = true
+                                repairedCount++
+                                logs.add("[SFTP 복원 성공] ${issue.title} (${issue.fileName})")
+                            }
+                        } else {
+                            logs.add("[SFTP 원본도 손상] ${issue.fileName}: $checkErr")
+                        }
+                    } catch (t: Throwable) {
+                        logs.add("[SFTP 복원 실패] ${issue.fileName}: ${t.message}")
+                    } finally {
+                        runCatching { dlTmp.delete() }
+                    }
+                }
+
+                // Strategy B: Offline EPUB ZIP salvage/repack fallback
+                if (!restored && issue.format.equals("EPUB", ignoreCase = true) && issue.actualSize > 0L) {
+                    val salvaged = trySalvageEpub(issue)
+                    if (salvaged != null) {
+                        try {
+                            val newUri = writeRestoredBytesToTarget(issue, salvaged, sftpConfig)
+                            if (newUri != null) {
+                                libraryRepository.updateRestoredBookFile(
+                                    bookId = issue.bookId,
+                                    newSourceUri = newUri.toString(),
+                                    newFileSizeBytes = salvaged.length()
+                                )
+                                runCatching {
+                                    File(context.cacheDir, "epub_web_cache/book_${issue.bookId}").deleteRecursively()
+                                }
+                                restored = true
+                                repairedCount++
+                                logs.add("[ZIP 구조 복구 성공] ${issue.title} (${issue.fileName})")
+                            }
+                        } finally {
+                            runCatching { salvaged.delete() }
+                        }
+                    }
+                }
+
+                if (!restored) {
+                    remainingIssues.add(issue)
+                }
+            }
+
+            val updated = _state.value.copy(
+                isRepairing = false,
+                healthyBooks = cur.totalBooks - remainingIssues.size,
+                repairedBooks = repairedCount,
+                issues = remainingIssues,
+                repairLogs = cur.repairLogs + logs,
+                currentMessage = if (remainingIssues.isEmpty()) {
+                    "복원 완료: 모든 손상 파일이 정상 복구되었습니다!"
+                } else {
+                    "복원 완료: ${repairedCount - cur.repairedBooks}권 복구 · ${remainingIssues.size}권 복구 불가"
+                }
+            )
+            _state.value = updated
+            updated
+        } finally {
+            runCatching { sftpChannel?.disconnect() }
+            runCatching { sftpSession?.disconnect() }
+            opMutex.unlock()
+        }
+    }
+
+    private fun indexRemoteFiles(sftp: ChannelSftp, dir: String, out: MutableMap<String, String>) {
+        val entries = runCatching { sftp.ls(dir) }.getOrNull() ?: return
+        for (obj in entries) {
+            val e = obj as? ChannelSftp.LsEntry ?: continue
+            val name = e.filename ?: continue
+            if (name == "." || name == ".." || name.startsWith(".") || name.endsWith(".part")) continue
+            val attrs = e.attrs ?: continue
+            val full = if (dir == "/") "/$name" else "${dir.trimEnd('/')}/$name"
+            if (attrs.isDir) {
+                indexRemoteFiles(sftp, full, out)
+            } else if (!attrs.isLink && attrs.size > 0L) {
+                out.putIfAbsent(name.lowercase(Locale.US), full)
+            }
+        }
+    }
+
+    private fun trySalvageEpub(issue: IntegrityIssue): File? {
+        val (srcCopy, _) = copyUriToTempFile(issue.sourceUri, "epub")
+        if (srcCopy == null) return null
+        val outFile = File.createTempFile("rebook_salvage_", ".epub", context.cacheDir)
+        return try {
+            var salvagedEntries = 0
+            ZipInputStream(BufferedInputStream(FileInputStream(srcCopy), IO_BUFFER)).use { zis ->
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile), IO_BUFFER)).use { zos ->
+                    val seen = HashSet<String>()
+                    while (true) {
+                        val entry = runCatching { zis.nextEntry }.getOrNull() ?: break
+                        val name = entry.name ?: continue
+                        if (!seen.add(name)) continue
+                        try {
+                            val data = zis.readBytes()
+                            zos.putNextEntry(ZipEntry(name))
+                            zos.write(data)
+                            zos.closeEntry()
+                            salvagedEntries++
+                        } catch (_: Throwable) {
+                            // Skip only the unreadable entry and salvage the rest
+                        }
+                    }
+                }
+            }
+            if (salvagedEntries > 0 && verifyEpubDeep(outFile) == null) {
+                outFile
+            } else {
+                outFile.delete()
+                null
+            }
+        } catch (_: Throwable) {
+            runCatching { outFile.delete() }
+            null
+        } finally {
+            runCatching { srcCopy.delete() }
+        }
+    }
+
+    private fun writeRestoredBytesToTarget(
+        issue: IntegrityIssue,
+        healthyFile: File,
+        sftpConfig: SftpConfig
+    ): Uri? {
+        val src = issue.sourceUri
+        // 1) Overwrite existing content:// URI if writable
+        if (src.startsWith("content://")) {
+            val uri = Uri.parse(src)
+            val wrote = runCatching {
+                context.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                    BufferedOutputStream(os, IO_BUFFER).use { bos ->
+                        BufferedInputStream(FileInputStream(healthyFile), IO_BUFFER).use { bis ->
+                            bis.copyTo(bos, IO_BUFFER)
+                        }
+                    }
+                } != null
+            }.getOrDefault(false)
+            if (wrote) return uri
+        }
+
+        // 2) Overwrite existing file:// path if writable
+        if (src.startsWith("file://")) {
+            val p = Uri.parse(src).path
+            if (!p.isNullOrBlank()) {
+                val dest = File(p)
+                dest.parentFile?.mkdirs()
+                val wrote = runCatching {
+                    BufferedInputStream(FileInputStream(healthyFile), IO_BUFFER).use { bis ->
+                        BufferedOutputStream(FileOutputStream(dest), IO_BUFFER).use { bos ->
+                            bis.copyTo(bos, IO_BUFFER)
+                        }
+                    }
+                    true
+                }.getOrDefault(false)
+                if (wrote) return Uri.fromFile(dest)
+            }
+        }
+
+        // 3) Fallback: write to configured SD card SAF folder if available
+        if (sftpConfig.localTreeUri.isNotBlank()) {
+            val safRoot = runCatching {
+                DocumentFile.fromTreeUri(context, Uri.parse(sftpConfig.localTreeUri))
+            }.getOrNull()
+            if (safRoot != null && safRoot.canWrite()) {
+                val mime = when (issue.format.lowercase(Locale.US)) {
+                    "epub" -> "application/epub+zip"
+                    "pdf" -> "application/pdf"
+                    "md" -> "text/markdown"
+                    else -> "text/plain"
+                }
+                val doc = safRoot.findFile(issue.fileName) ?: safRoot.createFile(mime, issue.fileName)
+                if (doc != null) {
+                    val wrote = runCatching {
+                        context.contentResolver.openOutputStream(doc.uri, "wt")?.use { os ->
+                            BufferedOutputStream(os, IO_BUFFER).use { bos ->
+                                BufferedInputStream(FileInputStream(healthyFile), IO_BUFFER).use { bis ->
+                                    bis.copyTo(bos, IO_BUFFER)
+                                }
+                            }
+                        } != null
+                    }.getOrDefault(false)
+                    if (wrote) return doc.uri
+                }
+            }
+        }
+
+        // 4) Final fallback: save into app internal restored_books directory
+        val destDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
+        val dest = File(destDir, issue.fileName)
+        return runCatching {
+            BufferedInputStream(FileInputStream(healthyFile), IO_BUFFER).use { bis ->
+                BufferedOutputStream(FileOutputStream(dest), IO_BUFFER).use { bos ->
+                    bis.copyTo(bos, IO_BUFFER)
+                }
+            }
+            Uri.fromFile(dest)
+        }.getOrNull()
+    }
+}

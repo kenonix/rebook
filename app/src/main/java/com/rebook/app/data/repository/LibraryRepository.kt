@@ -902,4 +902,20 @@ class LibraryRepository(
             folderPath = folderPath
         )
     }
+
+    suspend fun updateRestoredBookFile(
+        bookId: Long,
+        newSourceUri: String,
+        newFileSizeBytes: Long
+    ) = withContext(Dispatchers.IO) {
+        val existing = bookDao.getBookById(bookId) ?: return@withContext
+        bookDao.deleteChaptersForBook(bookId)
+        bookDao.updateBook(
+            existing.copy(
+                sourceUri = newSourceUri,
+                fileSizeBytes = newFileSizeBytes,
+                isContentParsed = false
+            )
+        )
+    }
 }

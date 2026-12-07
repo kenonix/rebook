@@ -82,7 +82,8 @@ fun RebookNavHost(
             container.libraryRepository,
             container.preferencesRepository,
             container.sftpConfigRepository,
-            container.sftpSyncManager
+            container.sftpSyncManager,
+            container.bookIntegrityChecker
         )
     )
     val notesViewModel: NotesViewModel = viewModel(

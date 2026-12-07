@@ -4,6 +4,7 @@ import android.content.Context
 import com.rebook.app.data.local.RebookDatabase
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.data.sync.BookIntegrityChecker
 import com.rebook.app.data.sync.SftpConfigRepository
 import com.rebook.app.data.sync.SftpSyncManager
 import com.rebook.app.reader.TtsController
@@ -24,6 +25,11 @@ class AppContainer(context: Context) {
         context = appContext,
         libraryRepository = libraryRepository,
         configRepository = sftpConfigRepository
+    )
+    val bookIntegrityChecker: BookIntegrityChecker = BookIntegrityChecker(
+        context = appContext,
+        libraryRepository = libraryRepository,
+        sftpConfigRepository = sftpConfigRepository
     )
     val ttsController: TtsController by lazy { TtsController(appContext) }
 }

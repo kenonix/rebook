@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DriveFileMove
+import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
@@ -119,12 +120,14 @@ fun LibraryScreen(
     val sftpSyncStatus by viewModel.sftpSyncStatus.collectAsStateWithLifecycle()
     val sftpTestMessage by viewModel.sftpTestMessage.collectAsStateWithLifecycle()
     val isTestingSftp by viewModel.isTestingSftp.collectAsStateWithLifecycle()
+    val integrityScanState by viewModel.integrityScanState.collectAsStateWithLifecycle()
     val colors = RebookTokens.colors
     val context = LocalContext.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var densityMenuExpanded by remember { mutableStateOf(false) }
     var scanMenuExpanded by remember { mutableStateOf(false) }
     var showSftpDialog by remember { mutableStateOf(false) }
+    var showIntegrityDialog by remember { mutableStateOf(false) }
     var editingCollectionBook by remember { mutableStateOf<Book?>(null) }
     var selectedBookIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val isSelectionMode = selectedBookIds.isNotEmpty()
@@ -300,6 +303,20 @@ fun LibraryScreen(
                             onClick = {
                                 scanMenuExpanded = false
                                 showSftpDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("책 무결성 검사 / 복원", "Book Integrity Check / Repair")) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.FactCheck,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                scanMenuExpanded = false
+                                showIntegrityDialog = true
                             }
                         )
                         DropdownMenuItem(
@@ -801,6 +818,15 @@ fun LibraryScreen(
             onSaveConfig = viewModel::saveSftpConfig,
             onTestConnection = viewModel::testSftpConnection,
             onSyncNow = viewModel::syncSftpNow
+        )
+    }
+
+    if (showIntegrityDialog) {
+        BookIntegrityDialog(
+            state = integrityScanState,
+            onDismiss = { showIntegrityDialog = false },
+            onStartScan = viewModel::startIntegrityScan,
+            onRepairIssues = viewModel::repairIntegrityIssues
         )
     }
 

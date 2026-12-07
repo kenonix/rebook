@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.FolderImportProgress
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.data.sync.BookIntegrityChecker
+import com.rebook.app.data.sync.IntegrityScanState
 import com.rebook.app.data.sync.SftpConfig
 import com.rebook.app.data.sync.SftpConfigRepository
 import com.rebook.app.data.sync.SftpSyncManager
@@ -51,7 +53,8 @@ class LibraryViewModel(
     private val repository: LibraryRepository,
     private val preferences: ReaderPreferencesRepository,
     private val sftpConfigRepository: SftpConfigRepository,
-    private val sftpSyncManager: SftpSyncManager
+    private val sftpSyncManager: SftpSyncManager,
+    private val bookIntegrityChecker: BookIntegrityChecker
 ) : ViewModel() {
 
     val sftpConfigFlow: StateFlow<SftpConfig> = sftpConfigRepository.configFlow.stateIn(
@@ -60,6 +63,7 @@ class LibraryViewModel(
         initialValue = SftpConfig()
     )
     val sftpSyncStatus: StateFlow<SftpSyncStatus> = sftpSyncManager.status
+    val integrityScanState: StateFlow<IntegrityScanState> = bookIntegrityChecker.state
     private val _sftpTestMessage = MutableStateFlow<String?>(null)
     val sftpTestMessage: StateFlow<String?> = _sftpTestMessage
     private val _isTestingSftp = MutableStateFlow(false)
@@ -479,16 +483,37 @@ class LibraryViewModel(
         }
     }
 
+    fun startIntegrityScan() {
+        viewModelScope.launch {
+            val result = bookIntegrityChecker.scanAllBooks()
+            statusMessageFlow.value = result.currentMessage
+        }
+    }
+
+    fun repairIntegrityIssues() {
+        viewModelScope.launch {
+            val result = bookIntegrityChecker.repairIssues()
+            statusMessageFlow.value = result.currentMessage
+        }
+    }
+
     companion object {
         fun factory(
             repository: LibraryRepository,
             preferences: ReaderPreferencesRepository,
             sftpConfigRepository: SftpConfigRepository,
-            sftpSyncManager: SftpSyncManager
+            sftpSyncManager: SftpSyncManager,
+            bookIntegrityChecker: BookIntegrityChecker
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return LibraryViewModel(repository, preferences, sftpConfigRepository, sftpSyncManager) as T
+                return LibraryViewModel(
+                    repository,
+                    preferences,
+                    sftpConfigRepository,
+                    sftpSyncManager,
+                    bookIntegrityChecker
+                ) as T
             }
         }
     }
