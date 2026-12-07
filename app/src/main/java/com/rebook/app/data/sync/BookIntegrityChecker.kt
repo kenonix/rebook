@@ -287,65 +287,159 @@ class BookIntegrityChecker(
             val checked = AtomicInteger(0)
             val healthy = AtomicInteger(0)
             val issues = Collections.synchronizedList(mutableListOf<IntegrityIssue>())
-            val sem = Semaphore(4)
+            val bookById = books.associateBy { it.id }
 
-            coroutineScope {
-                books.map { book ->
-                    async(Dispatchers.IO) {
-                        sem.withPermit {
-                            val src = book.sourceUri.orEmpty()
-                            val fname = resolveFileName(book)
-                            val ext = book.format.lowercase(Locale.US)
-                            var tempCopy: File? = null
-                            try {
-                                val directFile: File? = when {
-                                    src.startsWith("file://") -> Uri.parse(src).path?.let { File(it) }
-                                    !src.startsWith("content://") -> File(src)
-                                    else -> null
-                                }
+            // Rust + Rayon multi-threaded zero-copy batch verification (32 books/chunk to stay well below FD limits)
+            val chunkSize = 32
+            for (chunk in books.chunked(chunkSize)) {
+                val nativeTasks = ArrayList<uniffi.rebook_core.NativeIntegrityTask>(chunk.size)
+                val openFailedIds = HashMap<Long, String>()
 
-                                val (fileToCheck, openErr) = if (directFile != null) {
-                                    if (directFile.isFile) directFile to null
-                                    else null to "원본 파일이 삭제되었거나 이동되었습니다"
-                                } else {
-                                    val pair = copyUriToTempFile(src, ext)
-                                    tempCopy = pair.first
-                                    pair
-                                }
-
-                                val actualSize = fileToCheck?.length() ?: 0L
-                                val errReason = openErr ?: verifyFileOnDisk(fileToCheck!!, ext)
-
-                                if (errReason != null) {
-                                    issues.add(
-                                        IntegrityIssue(
-                                            bookId = book.id,
-                                            title = book.title,
-                                            format = book.format,
-                                            folderPath = book.folderPath,
-                                            fileName = fname,
-                                            sourceUri = src,
-                                            expectedSize = book.fileSizeBytes,
-                                            actualSize = actualSize,
-                                            reason = errReason
-                                        )
-                                    )
-                                } else {
-                                    healthy.incrementAndGet()
-                                }
-                            } finally {
-                                runCatching { tempCopy?.delete() }
-                                val done = checked.incrementAndGet()
-                                _state.value = _state.value.copy(
-                                    checkedBooks = done,
-                                    healthyBooks = healthy.get(),
-                                    currentMessage = "무결성 검사 중 ($done / $total): ${book.title}",
-                                    issues = issues.toList()
+                for (book in chunk) {
+                    val src = book.sourceUri.orEmpty()
+                    if (src.startsWith("content://")) {
+                        val pfd = runCatching {
+                            context.contentResolver.openFileDescriptor(Uri.parse(src), "r")
+                        }.getOrNull()
+                        if (pfd != null) {
+                            nativeTasks.add(
+                                uniffi.rebook_core.NativeIntegrityTask(
+                                    bookId = book.id,
+                                    fd = pfd.detachFd(),
+                                    filePath = "",
+                                    format = book.format
                                 )
-                            }
+                            )
+                        } else {
+                            openFailedIds[book.id] = "원본 파일을 찾을 수 없거나 접근 권한이 없습니다"
+                        }
+                    } else {
+                        val diskPath = if (src.startsWith("file://")) {
+                            Uri.parse(src).path.orEmpty()
+                        } else {
+                            src
+                        }
+                        if (diskPath.isNotBlank() && File(diskPath).isFile) {
+                            nativeTasks.add(
+                                uniffi.rebook_core.NativeIntegrityTask(
+                                    bookId = book.id,
+                                    fd = -1,
+                                    filePath = diskPath,
+                                    format = book.format
+                                )
+                            )
+                        } else {
+                            openFailedIds[book.id] = "원본 파일이 삭제되었거나 이동되었습니다"
                         }
                     }
-                }.awaitAll()
+                }
+
+                // Record immediate open failures
+                for ((bId, reason) in openFailedIds) {
+                    val b = bookById[bId] ?: continue
+                    issues.add(
+                        IntegrityIssue(
+                            bookId = b.id,
+                            title = b.title,
+                            format = b.format,
+                            folderPath = b.folderPath,
+                            fileName = resolveFileName(b),
+                            sourceUri = b.sourceUri.orEmpty(),
+                            expectedSize = b.fileSizeBytes,
+                            actualSize = 0L,
+                            reason = reason
+                        )
+                    )
+                }
+
+                // Execute Rayon all-core parallel verification in Rust native core
+                if (nativeTasks.isNotEmpty()) {
+                    val nativeResults = runCatching {
+                        uniffi.rebook_core.verifyBooksBatchNative(nativeTasks)
+                    }.getOrNull()
+
+                    if (nativeResults != null) {
+                        for (res in nativeResults) {
+                            val b = bookById[res.bookId] ?: continue
+                            val err = res.errorReason
+                            if (err != null) {
+                                issues.add(
+                                    IntegrityIssue(
+                                        bookId = b.id,
+                                        title = b.title,
+                                        format = b.format,
+                                        folderPath = b.folderPath,
+                                        fileName = resolveFileName(b),
+                                        sourceUri = b.sourceUri.orEmpty(),
+                                        expectedSize = b.fileSizeBytes,
+                                        actualSize = res.actualSize.toLong(),
+                                        reason = err
+                                    )
+                                )
+                            } else {
+                                healthy.incrementAndGet()
+                            }
+                        }
+                    } else {
+                        // Kotlin fallback only if native library failed to load
+                        val sem = Semaphore(4)
+                        coroutineScope {
+                            chunk.filter { it.id !in openFailedIds }.map { book ->
+                                async(Dispatchers.IO) {
+                                    sem.withPermit {
+                                        val src = book.sourceUri.orEmpty()
+                                        val ext = book.format.lowercase(Locale.US)
+                                        var tempCopy: File? = null
+                                        try {
+                                            val directFile: File? = when {
+                                                src.startsWith("file://") -> Uri.parse(src).path?.let { File(it) }
+                                                !src.startsWith("content://") -> File(src)
+                                                else -> null
+                                            }
+                                            val (fileToCheck, openErr) = if (directFile != null) {
+                                                if (directFile.isFile) directFile to null
+                                                else null to "원본 파일이 삭제되었거나 이동되었습니다"
+                                            } else {
+                                                val pair = copyUriToTempFile(src, ext)
+                                                tempCopy = pair.first
+                                                pair
+                                            }
+                                            val actualSize = fileToCheck?.length() ?: 0L
+                                            val errReason = openErr ?: verifyFileOnDisk(fileToCheck!!, ext)
+                                            if (errReason != null) {
+                                                issues.add(
+                                                    IntegrityIssue(
+                                                        bookId = book.id,
+                                                        title = book.title,
+                                                        format = book.format,
+                                                        folderPath = book.folderPath,
+                                                        fileName = resolveFileName(book),
+                                                        sourceUri = src,
+                                                        expectedSize = book.fileSizeBytes,
+                                                        actualSize = actualSize,
+                                                        reason = errReason
+                                                    )
+                                                )
+                                            } else {
+                                                healthy.incrementAndGet()
+                                            }
+                                        } finally {
+                                            runCatching { tempCopy?.delete() }
+                                        }
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                }
+
+                val done = checked.addAndGet(chunk.size)
+                _state.value = _state.value.copy(
+                    checkedBooks = done,
+                    healthyBooks = healthy.get(),
+                    currentMessage = "Rust 멀티스레드 검사 중 ($done / $total)…",
+                    issues = issues.toList()
+                )
             }
 
             val finalIssues = issues.sortedBy { it.title.lowercase(Locale.US) }
@@ -544,6 +638,13 @@ class BookIntegrityChecker(
         if (srcCopy == null) return null
         val outFile = File.createTempFile("rebook_salvage_", ".epub", context.cacheDir)
         return try {
+            // Fast path: native Rust ZIP salvage/repack
+            val nativeOk = runCatching {
+                uniffi.rebook_core.salvageEpubNative(srcCopy.absolutePath, outFile.absolutePath)
+            }.getOrDefault(false)
+            if (nativeOk && outFile.isFile && outFile.length() > 0L) {
+                return outFile
+            }
             var salvagedEntries = 0
             ZipInputStream(BufferedInputStream(FileInputStream(srcCopy), IO_BUFFER)).use { zis ->
                 ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile), IO_BUFFER)).use { zos ->

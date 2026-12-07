@@ -1999,6 +1999,253 @@ pub fn unpack_epub_parallel(epub_path: String, output_dir: String) -> Option<Unp
     })
 }
 
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeIntegrityTask {
+    pub book_id: i64,
+    pub fd: i32,
+    pub file_path: String,
+    pub format: String,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeIntegrityResult {
+    pub book_id: i64,
+    pub actual_size: u64,
+    pub error_reason: Option<String>,
+}
+
+fn verify_epub_file_handle(mut file: File) -> (u64, Option<String>) {
+    use std::io::{Seek, SeekFrom};
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return (0, Some("빈 파일(0 바이트)".to_string()));
+    }
+    let mut header = [0u8; 4];
+    if file.seek(SeekFrom::Start(0)).is_err() || file.read(&mut header).unwrap_or(0) < 2 {
+        return (size, Some("EPUB 파일 읽기 실패".to_string()));
+    }
+    if header[0] != b'P' || header[1] != b'K' {
+        return (size, Some("EPUB ZIP 헤더 손상 (PK 시그니처 없음)".to_string()));
+    }
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut archive = match ZipArchive::new(file) {
+        Ok(a) => a,
+        Err(e) => return (size, Some(format!("EPUB ZIP 구조 손상: {}", e))),
+    };
+    let total = archive.len();
+    if total == 0 {
+        return (size, Some("EPUB 내부 엔트리가 비어 있음".to_string()));
+    }
+    let mut has_structure = false;
+    let mut checked_streams = 0usize;
+    let mut buf = [0u8; 8192];
+    for idx in 0..total {
+        let mut entry = match archive.by_index(idx) {
+            Ok(e) => e,
+            Err(e) => return (size, Some(format!("EPUB 엔트리 손상(#{}): {}", idx, e))),
+        };
+        let lower = entry.name().to_lowercase();
+        let is_core = lower == "meta-inf/container.xml"
+            || lower.ends_with(".opf")
+            || lower.ends_with(".xhtml")
+            || lower.ends_with(".html")
+            || lower.ends_with(".htm");
+        if is_core {
+            has_structure = true;
+            if !entry.is_dir() && entry.size() > 0 && checked_streams < 16 {
+                loop {
+                    match entry.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) => {
+                            return (
+                                size,
+                                Some(format!("EPUB 압축 스트림/CRC 손상({}): {}", entry.name(), e)),
+                            );
+                        }
+                    }
+                }
+                checked_streams += 1;
+            }
+        }
+    }
+    if !has_structure {
+        return (size, Some("EPUB 필수 구조(container.xml/OPF/HTML) 누락".to_string()));
+    }
+    (size, None)
+}
+
+fn verify_pdf_file_handle(mut file: File) -> (u64, Option<String>) {
+    use std::io::{Seek, SeekFrom};
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if size < 16 {
+        return (size, Some("빈 파일 또는 너무 작은 PDF".to_string()));
+    }
+    let mut header = [0u8; 8];
+    if file.seek(SeekFrom::Start(0)).is_err() || file.read(&mut header).unwrap_or(0) < 5 {
+        return (size, Some("PDF 헤더 읽기 실패".to_string()));
+    }
+    if &header[..5] != b"%PDF-" {
+        return (size, Some("PDF 헤더 손상 (%PDF- 시그니처 없음)".to_string()));
+    }
+    // Check trailing 8KB for %%EOF marker
+    let tail_len = size.min(8192);
+    if file.seek(SeekFrom::End(-(tail_len as i64))).is_err() {
+        return (size, Some("PDF 끝부분 탐색 실패".to_string()));
+    }
+    let mut tail = vec![0u8; tail_len as usize];
+    let n = file.read(&mut tail).unwrap_or(0);
+    let tail_slice = &tail[..n];
+    let has_eof = tail_slice.windows(5).any(|w| w == b"%%EOF");
+    if !has_eof {
+        return (size, Some("PDF 끝부분 손상 (%%EOF 마커 누락)".to_string()));
+    }
+    (size, None)
+}
+
+fn verify_text_file_handle(mut file: File) -> (u64, Option<String>) {
+    use std::io::{Seek, SeekFrom};
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return (0, Some("텍스트 파일이 비어 있음".to_string()));
+    }
+    let _ = file.seek(SeekFrom::Start(0));
+    let sample_len = size.min(8192) as usize;
+    let mut sample = vec![0u8; sample_len];
+    let n = file.read(&mut sample).unwrap_or(0);
+    if n == 0 {
+        return (size, Some("텍스트 파일 읽기 실패".to_string()));
+    }
+    let nul_count = sample[..n].iter().filter(|&&b| b == 0).count();
+    if nul_count > n / 4 {
+        return (size, Some("텍스트 파일 바이너리 손상 (NUL 바이트 과다)".to_string()));
+    }
+    (size, None)
+}
+
+fn verify_file_handle_by_format(file: File, format: &str) -> (u64, Option<String>) {
+    match format.to_lowercase().as_str() {
+        "epub" => verify_epub_file_handle(file),
+        "pdf" => verify_pdf_file_handle(file),
+        "txt" | "md" => verify_text_file_handle(file),
+        _ => {
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if size == 0 {
+                (0, Some("빈 파일(0 바이트)".to_string()))
+            } else {
+                (size, None)
+            }
+        }
+    }
+}
+
+/// Multi-threaded (Rayon) zero-copy batch book integrity verifier.
+/// Accepts either detached Unix file descriptors (for SAF/SD card content:// URIs with zero copying)
+/// or direct disk paths, and verifies all books in parallel across all CPU cores.
+#[uniffi::export]
+pub fn verify_books_batch_native(tasks: Vec<NativeIntegrityTask>) -> Vec<NativeIntegrityResult> {
+    tasks
+        .into_par_iter()
+        .map(|task| {
+            let file_opt: Option<File> = if task.fd >= 0 {
+                #[cfg(unix)]
+                unsafe {
+                    use std::os::unix::io::FromRawFd;
+                    Some(File::from_raw_fd(task.fd))
+                }
+                #[cfg(not(unix))]
+                {
+                    File::open(&task.file_path).ok()
+                }
+            } else if !task.file_path.is_empty() {
+                File::open(&task.file_path).ok()
+            } else {
+                None
+            };
+
+            let Some(file) = file_opt else {
+                return NativeIntegrityResult {
+                    book_id: task.book_id,
+                    actual_size: 0,
+                    error_reason: Some("원본 파일이 삭제되었거나 접근 권한이 없습니다".to_string()),
+                };
+            };
+
+            let (actual_size, error_reason) = verify_file_handle_by_format(file, &task.format);
+            NativeIntegrityResult {
+                book_id: task.book_id,
+                actual_size,
+                error_reason,
+            }
+        })
+        .collect()
+}
+
+/// Fast native single-file integrity verifier for SFTP downloads/uploads.
+#[uniffi::export]
+pub fn verify_book_file_native(file_path: String, format: String) -> Option<String> {
+    let file = match File::open(&file_path) {
+        Ok(f) => f,
+        Err(e) => return Some(format!("파일 열기 실패: {}", e)),
+    };
+    let (_, err) = verify_file_handle_by_format(file, &format);
+    err
+}
+
+/// Native Rust EPUB ZIP salvage/repack utility for partially damaged EPUB archives.
+#[uniffi::export]
+pub fn salvage_epub_native(src_path: String, out_path: String) -> bool {
+    let Ok(src_file) = File::open(&src_path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(src_file) else {
+        return false;
+    };
+    let Ok(out_file) = File::create(&out_path) else {
+        return false;
+    };
+    let mut writer = zip::ZipWriter::new(out_file);
+    let mut seen = std::collections::HashSet::new();
+    let mut salvaged = 0usize;
+
+    for idx in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(idx) else {
+            continue;
+        };
+        let name = entry.name().to_string();
+        if entry.is_dir() || !seen.insert(name.clone()) {
+            continue;
+        }
+        let mut data = Vec::new();
+        if entry.read_to_end(&mut data).is_err() {
+            continue;
+        }
+        let method = if name == "mimetype" {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        };
+        let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+        if writer.start_file(&name, opts).is_ok() && std::io::Write::write_all(&mut writer, &data).is_ok() {
+            salvaged += 1;
+        }
+    }
+
+    if writer.finish().is_err() || salvaged == 0 {
+        let _ = fs::remove_file(&out_path);
+        return false;
+    }
+
+    // Verify the salvaged archive passes deep integrity check
+    let ok = File::open(&out_path)
+        .map(|f| verify_epub_file_handle(f).1.is_none())
+        .unwrap_or(false);
+    if !ok {
+        let _ = fs::remove_file(&out_path);
+    }
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
