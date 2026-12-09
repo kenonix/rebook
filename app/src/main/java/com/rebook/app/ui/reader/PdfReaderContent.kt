@@ -76,6 +76,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -240,12 +241,7 @@ fun PdfReaderContent(
         jumpToPage(target)
     }
 
-    LaunchedEffect(currentPage, pageCount, isTwoPageSpread, autoCropMargins, engineReady) {
-        if (pageCount > 0) {
-            onPageChanged(currentPage, pageCount)
-        }
-        engineReady?.prefetchAround(currentPage, isTwoPageSpread, autoCropMargins)
-    }
+    // Page change & HD prefetch are driven inside BoxWithConstraints once screen widthPx is known
 
     DisposableEffect(volumeKeyNavigation, pageCount, pageStep, currentPage) {
         if (volumeKeyNavigation) {
@@ -268,6 +264,35 @@ fun PdfReaderContent(
         val widthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val heightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val engine = engineReady
+
+        // Screen-adaptive crisp HD target widths (supersampled ~1.35x for razor-sharp text)
+        val baseSingleTargetW = (widthPx * 1.35f).toInt().coerceIn(1600, 2400)
+        val baseSpreadTargetW = (widthPx * 0.72f).toInt().coerceIn(1200, 1800)
+        val activeBaseTargetW = if (effectiveTwoPage) baseSpreadTargetW else baseSingleTargetW
+
+        // Re-render at higher DPI automatically when user zooms in (> 1.25x)
+        var settledZoomFactor by remember { mutableFloatStateOf(1f) }
+        LaunchedEffect(zoomScale) {
+            if (zoomScale <= 1.1f) {
+                settledZoomFactor = 1f
+            } else {
+                delay(180L)
+                settledZoomFactor = zoomScale.coerceIn(1f, 2.2f)
+            }
+        }
+        val effectiveTargetW = (activeBaseTargetW * settledZoomFactor).toInt().coerceAtMost(3200)
+
+        LaunchedEffect(currentPage, pageCount, isTwoPageSpread, autoCropMargins, engineReady, activeBaseTargetW) {
+            if (pageCount > 0) {
+                onPageChanged(currentPage, pageCount)
+            }
+            engineReady?.prefetchAround(
+                currentPage = currentPage,
+                isTwoPageSpread = isTwoPageSpread,
+                autoCropMargins = autoCropMargins,
+                targetWidthPx = activeBaseTargetW
+            )
+        }
 
         when {
             errorMessage != null -> {
@@ -495,7 +520,7 @@ fun PdfReaderContent(
                                         pageIndex = leftPageIndex,
                                         invertNight = invertNight,
                                         autoCropMargins = autoCropMargins,
-                                        targetWidthPx = 840,
+                                        targetWidthPx = effectiveTargetW,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterEnd,
                                         roundedCorners = false
@@ -514,7 +539,7 @@ fun PdfReaderContent(
                                         pageIndex = rightPageIndex,
                                         invertNight = invertNight,
                                         autoCropMargins = autoCropMargins,
-                                        targetWidthPx = 840,
+                                        targetWidthPx = effectiveTargetW,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterStart,
                                         roundedCorners = false
@@ -528,7 +553,7 @@ fun PdfReaderContent(
                             pageIndex = currentPage,
                             invertNight = invertNight,
                             autoCropMargins = autoCropMargins,
-                            targetWidthPx = 1152,
+                            targetWidthPx = effectiveTargetW,
                             surfaceColors = surfaceColors,
                             imageAlignment = Alignment.Center,
                             roundedCorners = true
@@ -999,7 +1024,7 @@ private fun FastPdfPageView(
     }
 
     LaunchedEffect(engine, pageIndex, autoCropMargins, targetWidthPx) {
-        val fullHit = engine.getCachedFull(pageIndex, autoCropMargins)
+        val fullHit = engine.getCachedFull(pageIndex, autoCropMargins, minWidthPx = targetWidthPx)
         if (fullHit != null) {
             renderedBitmap = fullHit.first
             return@LaunchedEffect
@@ -1009,8 +1034,8 @@ private fun FastPdfPageView(
                 renderedBitmap = fastBmp
             }
         }
-        // Short settle delay prevents wasted full-res renders while rapidly flipping past pages
-        delay(110L)
+        // Short 60ms settle delay so rapid flips stay instant while stationary pages snap to crisp HD
+        delay(60L)
         engine.renderFull(pageIndex, targetWidthPx = targetWidthPx, autoCropMargins = autoCropMargins)?.let { (fullBmp, _) ->
             renderedBitmap = fullBmp
         }
@@ -1023,6 +1048,7 @@ private fun FastPdfPageView(
             contentDescription = "Page ${pageIndex + 1}",
             alignment = imageAlignment,
             contentScale = ContentScale.Fit,
+            filterQuality = FilterQuality.High,
             colorFilter = if (invertNight) ColorFilter.colorMatrix(INVERT_COLOR_MATRIX) else null,
             modifier = Modifier
                 .fillMaxSize()

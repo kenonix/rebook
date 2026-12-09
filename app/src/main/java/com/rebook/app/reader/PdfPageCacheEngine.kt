@@ -30,16 +30,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Ultra-responsive PDFium (PdfRenderer) priority-queued rendering & LRU cache engine.
+ * High-DPI, ultra-responsive PDFium (PdfRenderer) priority-queued rendering & LRU cache engine.
  *
- * Key architecture insights for rapid page turning:
- * 1) Android's PdfRenderer holds a process-wide native PDFium mutex (sLock), so firing
- *    many concurrent threads causes severe lock contention and starves the visible page.
- * 2) Using a SINGLE dedicated native render thread backed by a strict PriorityBlockingQueue
- *    guarantees the currently visible page ALWAYS runs first with 0ms lock starvation.
- * 3) Rapid flips drop all stale queued prefetch tasks in O(1), render an ultra-fast 360px
- *    preview (~8ms), and upgrade to crisp full-res only after the user settles (~120ms).
- * 4) Idle background prefetch warms +1..+6 / -1..-2 pages one-by-one without ever blocking taps.
+ * Architecture for crisp HD text + instant page flips:
+ * 1) Single dedicated high-priority native PDFium thread with PriorityBlockingQueue prevents
+ *    PDFium global sLock contention so visible pages always render first.
+ * 2) Native ARGB_8888 output (no lossy RGB_565 down-conversion copy) gives razor-sharp glyph
+ *    anti-aliasing AND saves the per-page bitmap copy overhead.
+ * 3) Screen-adaptive high-DPI rendering (1600-2400px single / 1200-1800px spread, up to 3200px
+ *    when zoomed) paired with a ~10ms 640px fast preview and proactive +1..+5 / -1..-2 prefetch.
  */
 class PdfPageCacheEngine(
     private val context: Context,
@@ -51,6 +50,12 @@ class PdfPageCacheEngine(
         private const val PRIORITY_FULL_VISIBLE = 1
         private const val PRIORITY_PREFETCH = 2
     }
+
+    private data class CachedPage(
+        val bitmap: ImageBitmap,
+        val aspectRatio: Float,
+        val renderedWidthPx: Int
+    )
 
     private data class RenderTask(
         val pageIndex: Int,
@@ -65,7 +70,6 @@ class PdfPageCacheEngine(
         override fun compareTo(other: RenderTask): Int {
             val pCmp = priority.compareTo(other.priority)
             if (pCmp != 0) return pCmp
-            // Newer user navigation generation wins over older ones
             val gCmp = other.generation.compareTo(generation)
             if (gCmp != 0) return gCmp
             return seq.compareTo(other.seq)
@@ -88,25 +92,32 @@ class PdfPageCacheEngine(
     var pageCount: Int = 0
         private set
 
-    // 96 MB full-res LRU cache (~40-60 pages in RGB_565) for instant 0ms revisits
-    private val fullCache = object : LruCache<Int, Pair<ImageBitmap, Float>>(96 * 1024) {
-        override fun sizeOf(key: Int, value: Pair<ImageBitmap, Float>): Int {
-            return ((value.first.width * value.first.height * 2) / 1024).coerceAtLeast(1)
+    // Adaptive HD LRU cache: 25% of app heap, clamped to 96 MB .. 192 MB (ARGB_8888)
+    private val fullCacheMaxKb: Int = run {
+        val heapKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
+        (heapKb / 4).coerceIn(96 * 1024, 192 * 1024)
+    }
+
+    private val fullCache = object : LruCache<Int, CachedPage>(fullCacheMaxKb) {
+        override fun sizeOf(key: Int, value: CachedPage): Int {
+            return ((value.bitmap.width * value.bitmap.height * 4) / 1024).coerceAtLeast(1)
         }
     }
 
-    // 16 MB fast-preview LRU cache
-    private val fastCache = object : LruCache<Int, Pair<ImageBitmap, Float>>(16 * 1024) {
-        override fun sizeOf(key: Int, value: Pair<ImageBitmap, Float>): Int {
-            return ((value.first.width * value.first.height * 2) / 1024).coerceAtLeast(1)
+    // 24 MB fast-preview LRU cache
+    private val fastCache = object : LruCache<Int, CachedPage>(24 * 1024) {
+        override fun sizeOf(key: Int, value: CachedPage): Int {
+            return ((value.bitmap.width * value.bitmap.height * 4) / 1024).coerceAtLeast(1)
         }
     }
 
     private fun cacheKey(pageIndex: Int, autoCropMargins: Boolean): Int =
         if (autoCropMargins) pageIndex + 1_000_000 else pageIndex
 
-    private fun flightKey(pageIndex: Int, isFast: Boolean, autoCropMargins: Boolean): String =
-        "$pageIndex|$isFast|$autoCropMargins"
+    private fun flightKey(pageIndex: Int, isFast: Boolean, autoCropMargins: Boolean, targetWidthPx: Int): String {
+        val bucket = if (isFast) 0 else (targetWidthPx / 128)
+        return "$pageIndex|$isFast|$autoCropMargins|$bucket"
+    }
 
     suspend fun open(): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
@@ -131,18 +142,19 @@ class PdfPageCacheEngine(
                 } catch (_: InterruptedException) {
                     break
                 }
+                val fk = flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins, task.targetWidthPx)
                 if (closed.get()) {
+                    inFlight.remove(fk)
                     task.deferred.complete(null)
                     break
                 }
-                // Drop stale prefetch or superseded requests immediately without touching PDFium
                 if (task.priority == PRIORITY_PREFETCH && task.generation < navGeneration.get()) {
-                    inFlight.remove(flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins))
+                    inFlight.remove(fk)
                     task.deferred.complete(null)
                     continue
                 }
                 if (task.deferred.isCancelled) {
-                    inFlight.remove(flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins))
+                    inFlight.remove(fk)
                     continue
                 }
 
@@ -150,28 +162,32 @@ class PdfPageCacheEngine(
                 val cached = if (task.isFastPreview) {
                     fullCache.get(k) ?: fastCache.get(k)
                 } else {
-                    fullCache.get(k)
+                    fullCache.get(k)?.takeIf { it.renderedWidthPx >= (task.targetWidthPx * 0.92f).toInt() }
                 }
                 if (cached != null) {
-                    inFlight.remove(flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins))
-                    task.deferred.complete(cached)
+                    inFlight.remove(fk)
+                    task.deferred.complete(cached.bitmap to cached.aspectRatio)
                     continue
                 }
 
                 val rendered = renderOnWorkerThread(
                     pageIndex = task.pageIndex,
                     targetWidthPx = task.targetWidthPx,
-                    autoCropMargins = task.autoCropMargins,
-                    isFastPreview = task.isFastPreview
+                    autoCropMargins = task.autoCropMargins
                 )
                 if (rendered != null) {
+                    val entry = CachedPage(rendered.first, rendered.second, task.targetWidthPx)
                     if (task.isFastPreview) {
-                        fastCache.put(k, rendered)
+                        fastCache.put(k, entry)
                     } else {
-                        fullCache.put(k, rendered)
+                        val existing = fullCache.get(k)
+                        // Never downgrade an already cached higher-resolution page
+                        if (existing == null || entry.renderedWidthPx >= existing.renderedWidthPx) {
+                            fullCache.put(k, entry)
+                        }
                     }
                 }
-                inFlight.remove(flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins))
+                inFlight.remove(fk)
                 task.deferred.complete(rendered)
             }
         }, "Rebook-PdfRenderWorker").apply {
@@ -183,12 +199,20 @@ class PdfPageCacheEngine(
     }
 
     /** Zero-latency synchronous cache lookup for instant 0ms page flips. */
-    fun getCachedFull(pageIndex: Int, autoCropMargins: Boolean = false): Pair<ImageBitmap, Float>? =
-        fullCache.get(cacheKey(pageIndex, autoCropMargins))
+    fun getCachedFull(
+        pageIndex: Int,
+        autoCropMargins: Boolean = false,
+        minWidthPx: Int = 0
+    ): Pair<ImageBitmap, Float>? {
+        val hit = fullCache.get(cacheKey(pageIndex, autoCropMargins)) ?: return null
+        if (minWidthPx > 0 && hit.renderedWidthPx < (minWidthPx * 0.92f).toInt()) return null
+        return hit.bitmap to hit.aspectRatio
+    }
 
     fun getCachedAny(pageIndex: Int, autoCropMargins: Boolean = false): Pair<ImageBitmap, Float>? {
         val k = cacheKey(pageIndex, autoCropMargins)
-        return fullCache.get(k) ?: fastCache.get(k)
+        val hit = fullCache.get(k) ?: fastCache.get(k) ?: return null
+        return hit.bitmap to hit.aspectRatio
     }
 
     suspend fun renderFastPreview(
@@ -197,11 +221,11 @@ class PdfPageCacheEngine(
     ): Pair<ImageBitmap, Float>? {
         if (closed.get() || pageIndex !in 0 until pageCount) return null
         val k = cacheKey(pageIndex, autoCropMargins)
-        fullCache.get(k)?.let { return it }
-        fastCache.get(k)?.let { return it }
+        fullCache.get(k)?.let { return it.bitmap to it.aspectRatio }
+        fastCache.get(k)?.let { return it.bitmap to it.aspectRatio }
         return enqueueRender(
             pageIndex = pageIndex,
-            targetWidthPx = 360,
+            targetWidthPx = 640,
             autoCropMargins = autoCropMargins,
             isFastPreview = true,
             priority = PRIORITY_FAST_VISIBLE,
@@ -211,15 +235,15 @@ class PdfPageCacheEngine(
 
     suspend fun renderFull(
         pageIndex: Int,
-        targetWidthPx: Int = 1152,
+        targetWidthPx: Int = 1800,
         autoCropMargins: Boolean = false
     ): Pair<ImageBitmap, Float>? {
         if (closed.get() || pageIndex !in 0 until pageCount) return null
-        val k = cacheKey(pageIndex, autoCropMargins)
-        fullCache.get(k)?.let { return it }
+        val clampedW = targetWidthPx.coerceIn(720, 3200)
+        getCachedFull(pageIndex, autoCropMargins, clampedW)?.let { return it }
         return enqueueRender(
             pageIndex = pageIndex,
-            targetWidthPx = targetWidthPx,
+            targetWidthPx = clampedW,
             autoCropMargins = autoCropMargins,
             isFastPreview = false,
             priority = PRIORITY_FULL_VISIBLE,
@@ -235,7 +259,7 @@ class PdfPageCacheEngine(
         priority: Int,
         generation: Long
     ): Pair<ImageBitmap, Float>? {
-        val fk = flightKey(pageIndex, isFastPreview, autoCropMargins)
+        val fk = flightKey(pageIndex, isFastPreview, autoCropMargins, targetWidthPx)
         inFlight[fk]?.let { existing ->
             return existing.await()
         }
@@ -260,22 +284,22 @@ class PdfPageCacheEngine(
     }
 
     /**
-     * Cancels any stale prefetch queue immediately on navigation and schedules gentle,
-     * sequential ahead-of-time prefetching only after the user settles (~180ms).
+     * Cancels stale prefetch tasks immediately on navigation and warms neighboring pages at full HD
+     * after a brief 90ms settle delay so consecutive page flips hit the HD cache in 0ms.
      */
     fun prefetchAround(
         currentPage: Int,
         isTwoPageSpread: Boolean,
-        autoCropMargins: Boolean = false
+        autoCropMargins: Boolean = false,
+        targetWidthPx: Int = if (isTwoPageSpread) 1440 else 1800
     ) {
         if (closed.get() || pageCount <= 0) return
         val gen = navGeneration.incrementAndGet()
         prefetchJob?.cancel()
 
-        // Immediately purge queued low-priority prefetch tasks so visible pages jump straight to front
         queue.removeIf { task ->
             if (task.priority == PRIORITY_PREFETCH) {
-                inFlight.remove(flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins))
+                inFlight.remove(flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins, task.targetWidthPx))
                 task.deferred.complete(null)
                 true
             } else {
@@ -283,29 +307,28 @@ class PdfPageCacheEngine(
             }
         }
 
-        val targetW = if (isTwoPageSpread) 840 else 1152
+        val clampedW = targetWidthPx.coerceIn(720, 2600)
         val priorityOffsets = if (isTwoPageSpread) {
-            listOf(2, 3, 4, 5, 6, 7, -2, -1)
+            listOf(2, 3, 4, 5, -2, -1)
         } else {
-            listOf(1, 2, 3, 4, 5, -1, -2)
+            listOf(1, 2, 3, 4, -1, -2)
         }
 
         val targets = priorityOffsets
             .map { currentPage + it }
-            .filter { it in 0 until pageCount && fullCache.get(cacheKey(it, autoCropMargins)) == null }
+            .filter { it in 0 until pageCount && getCachedFull(it, autoCropMargins, clampedW) == null }
             .distinct()
 
         if (targets.isEmpty()) return
 
         prefetchJob = engineScope.launch {
-            // Wait briefly so rapid page flips don't waste CPU on skipped pages
-            delay(180L)
+            delay(90L)
             for (targetPage in targets) {
                 if (!isActive || closed.get() || navGeneration.get() != gen) break
-                if (fullCache.get(cacheKey(targetPage, autoCropMargins)) == null) {
+                if (getCachedFull(targetPage, autoCropMargins, clampedW) == null) {
                     enqueueRender(
                         pageIndex = targetPage,
-                        targetWidthPx = targetW,
+                        targetWidthPx = clampedW,
                         autoCropMargins = autoCropMargins,
                         isFastPreview = false,
                         priority = PRIORITY_PREFETCH,
@@ -319,8 +342,7 @@ class PdfPageCacheEngine(
     private fun renderOnWorkerThread(
         pageIndex: Int,
         targetWidthPx: Int,
-        autoCropMargins: Boolean,
-        isFastPreview: Boolean
+        autoCropMargins: Boolean
     ): Pair<ImageBitmap, Float>? {
         val activeRenderer = renderer ?: return null
         if (pageIndex !in 0 until pageCount) return null
@@ -328,25 +350,19 @@ class PdfPageCacheEngine(
             activeRenderer.openPage(pageIndex).use { page ->
                 val pageW = page.width.coerceAtLeast(1)
                 val pageH = page.height.coerceAtLeast(1)
-                val scale = (targetWidthPx.toFloat() / pageW.toFloat()).coerceIn(0.3f, 2.5f)
+                // Allow up to 5.0x scale and clamp max pixel dimension to 4096 to keep memory safe
+                val rawScale = (targetWidthPx.toFloat() / pageW.toFloat()).coerceIn(0.35f, 5.0f)
+                val maxDim = maxOf(pageW * rawScale, pageH * rawScale)
+                val scale = if (maxDim > 4096f) rawScale * (4096f / maxDim) else rawScale
                 val outW = (pageW * scale).toInt().coerceAtLeast(1)
                 val outH = (pageH * scale).toInt().coerceAtLeast(1)
 
-                val argb = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                Canvas(argb).drawColor(Color.WHITE)
-                page.render(argb, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-
-                // Fast previews skip RGB_565 copy to save ~40% latency; full pages compact to RGB_565 for larger LRU capacity
-                var finalBmp: Bitmap = if (isFastPreview) {
-                    argb
-                } else {
-                    val rgb565 = argb.copy(Bitmap.Config.RGB_565, false)
-                    argb.recycle()
-                    rgb565 ?: return@runCatching null
-                }
+                // Keep crisp ARGB_8888 directly (eliminates lossy RGB_565 banding AND copy latency)
+                var finalBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                Canvas(finalBmp).drawColor(Color.WHITE)
+                page.render(finalBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
                 if (autoCropMargins && finalBmp.width >= 32 && finalBmp.height >= 32) {
-                    val bpp = if (finalBmp.config == Bitmap.Config.RGB_565) 2u else 4u
                     val buf = ByteBuffer.allocate(finalBmp.byteCount)
                     finalBmp.copyPixelsToBuffer(buf)
                     val bounds = runCatching {
@@ -354,7 +370,7 @@ class PdfPageCacheEngine(
                             buf.array(),
                             finalBmp.width.toUInt(),
                             finalBmp.height.toUInt(),
-                            bpp,
+                            4u,
                             242u
                         )
                     }.getOrNull()
@@ -388,7 +404,7 @@ class PdfPageCacheEngine(
         val tmp = File(dir, "$hash.tmp")
         context.contentResolver.openInputStream(sourceUri)?.use { input ->
             FileOutputStream(tmp).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
+                input.copyTo(output, bufferSize = 128 * 1024)
             }
         } ?: error("Cannot read PDF stream from URI.")
         if (tmp.length() == 0L) {
