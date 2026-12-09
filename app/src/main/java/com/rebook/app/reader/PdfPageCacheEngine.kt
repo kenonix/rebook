@@ -168,7 +168,9 @@ class PdfPageCacheEngine(
             }
             val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
             file.setLastModified(System.currentTimeMillis())
-            bmp.asImageBitmap() to (bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f))
+            val img = bmp.asImageBitmap()
+            runCatching { img.prepareToDraw() }
+            img to (bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f))
         }.getOrNull()
     }
 
@@ -206,6 +208,17 @@ class PdfPageCacheEngine(
                 }
             }
         }
+    }
+
+    fun hasDiskCache(
+        pageIndex: Int,
+        autoCropMargins: Boolean = false,
+        targetWidthPx: Int = 1800
+    ): Boolean {
+        if (!diskCacheEnabled) return false
+        val clampedW = targetWidthPx.coerceIn(720, 3200)
+        val file = l2FileFor(pageIndex, clampedW, autoCropMargins)
+        return file.exists() && file.length() > 0L
     }
 
     fun clearDiskCache() {
@@ -309,7 +322,9 @@ class PdfPageCacheEngine(
                     autoCropMargins = task.autoCropMargins
                 )
                 val rendered = rawBmp?.let { bmp ->
-                    bmp.asImageBitmap() to (bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f))
+                    val img = bmp.asImageBitmap()
+                    runCatching { img.prepareToDraw() }
+                    img to (bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f))
                 }
                 if (rendered != null && rawBmp != null) {
                     val entry = CachedPage(rendered.first, rendered.second, task.targetWidthPx)
@@ -468,22 +483,36 @@ class PdfPageCacheEngine(
         val spreadBonus = if (isTwoPageSpread) 1 else 0
         val startFwd = if (isTwoPageSpread && currentPage > 0) 2 else 1
 
-        val l1Ahead = (clampedPrefetch.coerceAtMost(8) + spreadBonus)
-        val l1Behind = ((clampedPrefetch / 2).coerceIn(2, 4) + spreadBonus)
-        val l2AheadEnd = (clampedPrefetch + 6 + spreadBonus).coerceAtMost(20)
-        val l2BehindEnd = (l1Behind + 4 + spreadBonus).coerceAtMost(10)
+        // Compute safe L1 RAM slot budget so far-ahead prefetch pages NEVER evict +1 / -1 from LRU
+        val estPageKb = ((clampedW.toLong() * (clampedW * 1.42f).toLong() * 4L) / 1024L).toInt().coerceAtLeast(1024)
+        val maxL1Slots = (fullCacheMaxKb / estPageKb).coerceIn(3, 12)
+        val currentSlots = if (isTwoPageSpread && currentPage > 0) 2 else 1
+        val availableL1 = (maxL1Slots - currentSlots).coerceAtLeast(2)
+
+        val l1AheadCount = ((availableL1 * 2) / 3)
+            .coerceAtLeast(if (isTwoPageSpread) 2 else 1)
+            .coerceAtMost(clampedPrefetch)
+        val l1BehindCount = (availableL1 - l1AheadCount)
+            .coerceAtLeast(1)
+            .coerceAtMost((clampedPrefetch / 2).coerceAtLeast(1))
+
+        val l1FwdEnd = startFwd + l1AheadCount - 1
+        val l1BwdEnd = l1BehindCount + spreadBonus
+        val l2AheadEnd = (clampedPrefetch + 4 + spreadBonus).coerceAtMost(20)
+        val l2BehindEnd = (l1BwdEnd + 4 + spreadBonus).coerceAtMost(10)
 
         val l1Offsets = if (!movingBackward) {
-            (startFwd..l1Ahead).toList() + (1..l1Behind).map { -it }
+            (startFwd..l1FwdEnd).toList() + (1..l1BwdEnd).map { -it }
         } else {
-            (1..l1Ahead).map { -it } + (startFwd..l1Behind).toList()
+            (1..(l1AheadCount + spreadBonus)).map { -it } + (startFwd..(startFwd + l1BehindCount - 1)).toList()
         }
 
         val l2Offsets = if (enableDiskCache) {
             if (!movingBackward) {
-                ((l1Ahead + 1)..l2AheadEnd).toList() + ((l1Behind + 1)..l2BehindEnd).map { -it }
+                ((l1FwdEnd + 1)..l2AheadEnd).toList() + ((l1BwdEnd + 1)..l2BehindEnd).map { -it }
             } else {
-                ((l1Ahead + 1)..l2AheadEnd).map { -it } + ((l1Behind + 1)..l2BehindEnd).toList()
+                ((l1AheadCount + spreadBonus + 1)..l2AheadEnd).map { -it } +
+                    ((startFwd + l1BehindCount)..l2BehindEnd).toList()
             }
         } else {
             emptyList()
@@ -506,7 +535,7 @@ class PdfPageCacheEngine(
         if (l1Targets.isEmpty() && l2Targets.isEmpty()) return
 
         prefetchJob = engineScope.launch {
-            delay(80L)
+            delay(50L)
             for (targetPage in l1Targets) {
                 if (!isActive || closed.get() || navGeneration.get() != gen) break
                 if (getCachedFull(targetPage, autoCropMargins, clampedW) == null) {
@@ -521,8 +550,16 @@ class PdfPageCacheEngine(
                     )
                 }
             }
+            // Touch immediate neighbor pages so +1 / -1 stay at MRU head of L1 LRU
+            val touchOffsets = if (!movingBackward) listOf(-1, startFwd, startFwd + 1, 0) else listOf(startFwd, -1, -2, 0)
+            for (off in touchOffsets) {
+                val p = currentPage + off
+                if (p in 0 until pageCount) {
+                    fullCache.get(cacheKey(p, autoCropMargins))
+                }
+            }
             if (enableDiskCache && l2Targets.isNotEmpty()) {
-                delay(120L)
+                delay(100L)
                 for (targetPage in l2Targets) {
                     if (!isActive || closed.get() || navGeneration.get() != gen) break
                     val l2File = l2FileFor(targetPage, clampedW, autoCropMargins)

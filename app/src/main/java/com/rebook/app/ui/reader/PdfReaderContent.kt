@@ -182,6 +182,7 @@ fun PdfReaderContent(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var engineReady by remember { mutableStateOf<PdfPageCacheEngine?>(null) }
     var lastTapAt by remember { mutableLongStateOf(0L) }
+    var lastDoubleTapCandidateAt by remember { mutableLongStateOf(0L) }
 
     // Cover (page 0) always displays alone as 1 page even in 2-page spread mode
     val showCoverAlone = isTwoPageSpread && currentPage == 0
@@ -208,13 +209,6 @@ fun PdfReaderContent(
                 pageCount = count
                 currentPage = currentPage.coerceIn(0, (count - 1).coerceAtLeast(0))
                 engineReady = engine
-                engine.prefetchAround(
-                    currentPage = currentPage,
-                    isTwoPageSpread = isTwoPageSpread,
-                    autoCropMargins = autoCropMargins,
-                    prefetchCount = prefetchPages,
-                    enableDiskCache = diskCacheEnabled
-                )
             }
             .onFailure { err ->
                 engine.close()
@@ -465,19 +459,9 @@ fun PdfReaderContent(
                                         }
                                     }
                                     .pointerInput(widthPx, heightPx, pageCount, pageStep, currentPage, isRtl, pageUnderlines, zoomLocked, doubleTapZoom) {
+                                        // onDoubleTap is intentionally null so left/right page-turn taps fire in 0ms
+                                        // instead of waiting 300ms for Android's ViewConfiguration.doubleTapTimeoutMillis.
                                         detectTapGestures(
-                                            onDoubleTap = if (doubleTapZoom) {
-                                                {
-                                                    if (!zoomLocked) {
-                                                        if (zoomScale > 1.05f) {
-                                                            zoomScale = 1f
-                                                            panOffset = Offset.Zero
-                                                        } else {
-                                                            zoomScale = 2f
-                                                        }
-                                                    }
-                                                }
-                                            } else null,
                                             onTap = { offset ->
                                                 val now = SystemClock.elapsedRealtime()
                                                 if (now - lastTapAt < 45L) return@detectTapGestures
@@ -503,11 +487,32 @@ fun PdfReaderContent(
                                                 }
 
                                                 val ratio = offset.x / widthPx
-                                                when {
-                                                    ratio < 0.28f -> if (isRtl) goNext() else goPrev()
-                                                    ratio > 0.72f -> if (isRtl) goPrev() else goNext()
-                                                    else -> showHud = !showHud
+                                                val isEdgeTurnZone = ratio < 0.28f || ratio > 0.72f
+
+                                                // Instant 0ms page turn on left/right zones when not zoomed in
+                                                if (isEdgeTurnZone && zoomScale <= 1.05f) {
+                                                    lastDoubleTapCandidateAt = 0L
+                                                    if (ratio < 0.28f) {
+                                                        if (isRtl) goNext() else goPrev()
+                                                    } else {
+                                                        if (isRtl) goPrev() else goNext()
+                                                    }
+                                                    return@detectTapGestures
                                                 }
+
+                                                // Lightweight double-tap zoom on center zone or while zoomed in (no 300ms delay on page turns)
+                                                if (doubleTapZoom && !zoomLocked && (now - lastDoubleTapCandidateAt) <= 280L) {
+                                                    lastDoubleTapCandidateAt = 0L
+                                                    if (zoomScale > 1.05f) {
+                                                        zoomScale = 1f
+                                                        panOffset = Offset.Zero
+                                                    } else {
+                                                        zoomScale = 2f
+                                                    }
+                                                    return@detectTapGestures
+                                                }
+                                                lastDoubleTapCandidateAt = now
+                                                showHud = !showHud
                                             }
                                         )
                                     }
@@ -1346,13 +1351,13 @@ private fun FastPdfPageView(
             renderedBitmap = fullHit.first
             return@LaunchedEffect
         }
-        if (renderedBitmap == null) {
+        if (renderedBitmap == null && !engine.hasDiskCache(pageIndex, autoCropMargins, targetWidthPx)) {
             engine.renderFastPreview(pageIndex, autoCropMargins)?.let { (fastBmp, _) ->
                 renderedBitmap = fastBmp
             }
+            // Short 50ms settle delay only when we had to rasterize a fresh page from PDFium
+            delay(50L)
         }
-        // Short 60ms settle delay so rapid flips stay instant while stationary pages snap to crisp HD
-        delay(60L)
         engine.renderFull(pageIndex, targetWidthPx = targetWidthPx, autoCropMargins = autoCropMargins)?.let { (fullBmp, _) ->
             renderedBitmap = fullBmp
         }
