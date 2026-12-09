@@ -68,6 +68,9 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PDF_LOCKED_ZOOM_SCALE = floatPreferencesKey("pdf_locked_zoom_scale")
         val PDF_AUTO_CROP_MARGINS = booleanPreferencesKey("pdf_auto_crop_margins")
         val PDF_DOUBLE_TAP_ZOOM = booleanPreferencesKey("pdf_double_tap_zoom")
+        val PDF_PREFETCH_PAGES = intPreferencesKey("pdf_prefetch_pages")
+        val PDF_DISK_CACHE_ENABLED = booleanPreferencesKey("pdf_disk_cache_enabled")
+        val PDF_VOLUME_KEY_NAV = booleanPreferencesKey("pdf_volume_key_nav")
         val TEXT_ALIGN_MODE = stringPreferencesKey("text_align_mode")
         val TEXT_BOLD = booleanPreferencesKey("text_bold")
         val TEXT_ITALIC = booleanPreferencesKey("text_italic")
@@ -190,6 +193,9 @@ class ReaderPreferencesRepository(private val context: Context) {
             pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
             pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
             pdfDoubleTapZoom = prefs[Keys.PDF_DOUBLE_TAP_ZOOM] ?: true,
+            pdfPrefetchPages = prefs[Keys.PDF_PREFETCH_PAGES] ?: 8,
+            pdfDiskCacheEnabled = prefs[Keys.PDF_DISK_CACHE_ENABLED] ?: true,
+            pdfVolumeKeyNavigation = prefs[Keys.PDF_VOLUME_KEY_NAV] ?: true,
             textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                 ?: TextAlignMode.LEFT,
             textBold = prefs[Keys.TEXT_BOLD] ?: false,
@@ -263,6 +269,9 @@ class ReaderPreferencesRepository(private val context: Context) {
                 pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
                 pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
                 pdfDoubleTapZoom = prefs[Keys.PDF_DOUBLE_TAP_ZOOM] ?: true,
+                pdfPrefetchPages = prefs[Keys.PDF_PREFETCH_PAGES] ?: 8,
+                pdfDiskCacheEnabled = prefs[Keys.PDF_DISK_CACHE_ENABLED] ?: true,
+                pdfVolumeKeyNavigation = prefs[Keys.PDF_VOLUME_KEY_NAV] ?: true,
                 textAlignMode = prefs[Keys.TEXT_ALIGN_MODE]?.let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() }
                     ?: TextAlignMode.LEFT,
                 textBold = prefs[Keys.TEXT_BOLD] ?: false,
@@ -331,6 +340,9 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PDF_LOCKED_ZOOM_SCALE] = updated.pdfLockedZoomScale
             prefs[Keys.PDF_AUTO_CROP_MARGINS] = updated.pdfAutoCropMargins
             prefs[Keys.PDF_DOUBLE_TAP_ZOOM] = updated.pdfDoubleTapZoom
+            prefs[Keys.PDF_PREFETCH_PAGES] = updated.pdfPrefetchPages
+            prefs[Keys.PDF_DISK_CACHE_ENABLED] = updated.pdfDiskCacheEnabled
+            prefs[Keys.PDF_VOLUME_KEY_NAV] = updated.pdfVolumeKeyNavigation
             prefs[Keys.TEXT_ALIGN_MODE] = updated.textAlignMode.name
             prefs[Keys.TEXT_BOLD] = updated.textBold
             prefs[Keys.TEXT_ITALIC] = updated.textItalic

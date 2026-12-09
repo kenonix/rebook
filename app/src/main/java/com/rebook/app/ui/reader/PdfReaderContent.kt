@@ -3,6 +3,7 @@ package com.rebook.app.ui.reader
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -28,36 +29,39 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.BorderColor
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Contrast
-import androidx.compose.material.icons.outlined.Crop
-import androidx.compose.material.icons.outlined.CropPortrait
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.StickyNote2
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -94,9 +98,10 @@ import com.rebook.app.domain.model.HighlightTone
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.reader.PdfPageCacheEngine
-import com.rebook.app.ui.components.RebookBadge
+import com.rebook.app.ui.components.RebookCard
 import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
+import com.rebook.app.ui.components.RebookSectionHeader
 import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.ReaderSurfaceColors
 import com.rebook.app.ui.theme.RebookTokens
@@ -142,14 +147,17 @@ fun PdfReaderContent(
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val isRtl = pageTurnDirection == PageTurnDirection.RTL
     val warmthAlpha = settings.warmthAlpha
-    val volumeKeyNavigation = settings.volumeKeyNavigation
+    val volumeKeyNavigation = settings.pdfVolumeKeyNavigation
     val pdfTwoPageInLandscape = settings.pdfTwoPageInLandscape
 
     var showHud by remember { mutableStateOf(false) }
+    var showPdfSettingsSheet by remember { mutableStateOf(false) }
     val invertNight = settings.pdfInvertNight
     val zoomLocked = settings.pdfZoomLocked
     val autoCropMargins = settings.pdfAutoCropMargins
     val doubleTapZoom = settings.pdfDoubleTapZoom
+    val prefetchPages = settings.pdfPrefetchPages
+    val diskCacheEnabled = settings.pdfDiskCacheEnabled
 
     var manualTwoPageOverride by remember { mutableStateOf<Boolean?>(null) }
     val isTwoPageSpread = manualTwoPageOverride ?: (isLandscape && pdfTwoPageInLandscape)
@@ -200,7 +208,13 @@ fun PdfReaderContent(
                 pageCount = count
                 currentPage = currentPage.coerceIn(0, (count - 1).coerceAtLeast(0))
                 engineReady = engine
-                engine.prefetchAround(currentPage, isTwoPageSpread, autoCropMargins)
+                engine.prefetchAround(
+                    currentPage = currentPage,
+                    isTwoPageSpread = isTwoPageSpread,
+                    autoCropMargins = autoCropMargins,
+                    prefetchCount = prefetchPages,
+                    enableDiskCache = diskCacheEnabled
+                )
             }
             .onFailure { err ->
                 engine.close()
@@ -282,7 +296,16 @@ fun PdfReaderContent(
         }
         val effectiveTargetW = (activeBaseTargetW * settledZoomFactor).toInt().coerceAtMost(3200)
 
-        LaunchedEffect(currentPage, pageCount, isTwoPageSpread, autoCropMargins, engineReady, activeBaseTargetW) {
+        LaunchedEffect(
+            currentPage,
+            pageCount,
+            isTwoPageSpread,
+            autoCropMargins,
+            engineReady,
+            activeBaseTargetW,
+            prefetchPages,
+            diskCacheEnabled
+        ) {
             if (pageCount > 0) {
                 onPageChanged(currentPage, pageCount)
             }
@@ -290,7 +313,9 @@ fun PdfReaderContent(
                 currentPage = currentPage,
                 isTwoPageSpread = isTwoPageSpread,
                 autoCropMargins = autoCropMargins,
-                targetWidthPx = activeBaseTargetW
+                targetWidthPx = activeBaseTargetW,
+                prefetchCount = prefetchPages,
+                enableDiskCache = diskCacheEnabled
             )
         }
 
@@ -772,80 +797,37 @@ fun PdfReaderContent(
                         onClick = {
                             tempBookmarkPage = if (tempBookmarkPage == currentPage) null else currentPage
                         },
-                        modifier = Modifier.size(32.dp)
+                        modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
                             Icons.Outlined.PushPin,
                             contentDescription = tr("임시 북마크", "Temp bookmark"),
                             tint = if (tempBookmarkPage == currentPage) Color(0xFFD97706) else appColors.foreground,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(
-                        onClick = {
-                            val nextLock = !zoomLocked
-                            onUpdateSettings {
-                                it.copy(
-                                    pdfZoomLocked = nextLock,
-                                    pdfLockedZoomScale = if (nextLock) zoomScale else 1f
-                                )
-                            }
-                        },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (zoomLocked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-                            contentDescription = tr("확대 잠금", "Zoom lock"),
-                            tint = if (zoomLocked) Color(0xFFD97706) else appColors.foreground,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            onUpdateSettings { it.copy(pdfAutoCropMargins = !it.pdfAutoCropMargins) }
-                        },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Crop,
-                            contentDescription = tr("여백 자동 제거", "Auto crop margins"),
-                            tint = if (autoCropMargins) Color(0xFFD97706) else appColors.foreground,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(onClick = { underlinePenMode = !underlinePenMode }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { underlinePenMode = !underlinePenMode }, modifier = Modifier.size(36.dp)) {
                         Icon(
                             Icons.Outlined.BorderColor,
                             contentDescription = tr("밑줄 블록", "Underline block"),
                             tint = if (underlinePenMode) Color(0xFFD97706) else appColors.foreground,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(36.dp)) {
                         Icon(
                             Icons.Outlined.StickyNote2,
                             contentDescription = tr("포스트잇", "Post-it note"),
                             tint = appColors.foreground,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { manualTwoPageOverride = !isTwoPageSpread }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { showPdfSettingsSheet = true }, modifier = Modifier.size(36.dp)) {
                         Icon(
-                            imageVector = if (isTwoPageSpread) Icons.Outlined.AutoStories else Icons.Outlined.CropPortrait,
-                            contentDescription = "Toggle 1P / 2P",
+                            Icons.Outlined.Tune,
+                            contentDescription = tr("PDF 설정", "PDF Settings"),
                             tint = appColors.foreground,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { onUpdateSettings { it.copy(pdfInvertNight = !it.pdfInvertNight) } },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            Icons.Outlined.Contrast,
-                            contentDescription = tr("색상 반전", "Invert colors"),
-                            tint = if (invertNight) Color(0xFFD97706) else appColors.foreground,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -887,13 +869,6 @@ fun PdfReaderContent(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            RebookBadge(
-                                text = if (isRtl) tr("← 좌넘김", "← RTL") else tr("우넘김 →", "LTR →"),
-                                textColor = appColors.foreground,
-                                backgroundColor = appColors.surfaceMuted,
-                                borderColor = appColors.borderSubtle,
-                                modifier = Modifier.clickable(onClick = onTogglePageTurnDirection)
-                            )
                             IconButton(
                                 onClick = {
                                     val next = (zoomScale - 0.35f).coerceAtLeast(1f)
@@ -901,33 +876,38 @@ fun PdfReaderContent(
                                     if (next <= 1.02f) panOffset = Offset.Zero
                                     if (zoomLocked) onUpdateSettings { it.copy(pdfLockedZoomScale = next) }
                                 },
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(30.dp)
                             ) {
                                 Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = appColors.foreground, modifier = Modifier.size(18.dp))
                             }
+                            Text(
+                                text = String.format("%.0f%%", zoomScale * 100),
+                                color = appColors.foregroundMuted,
+                                style = MaterialTheme.typography.labelSmall
+                            )
                             IconButton(
                                 onClick = {
                                     val next = (zoomScale + 0.35f).coerceAtMost(3.5f)
                                     zoomScale = next
                                     if (zoomLocked) onUpdateSettings { it.copy(pdfLockedZoomScale = next) }
                                 },
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(30.dp)
                             ) {
                                 Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = appColors.foreground, modifier = Modifier.size(18.dp))
                             }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             RebookChip(
-                                label = tr("더블탭 확대", "2× Zoom"),
-                                selected = doubleTapZoom,
-                                onClick = {
-                                    onUpdateSettings { it.copy(pdfDoubleTapZoom = !it.pdfDoubleTapZoom) }
-                                }
+                                label = tr("${currentPage + 1} / $pageCount · 이동", "${currentPage + 1} / $pageCount · Go"),
+                                mono = true,
+                                onClick = { showGoToPageDialog = true }
+                            )
+                            RebookChip(
+                                label = tr("설정", "Settings"),
+                                leadingIcon = Icons.Outlined.Tune,
+                                onClick = { showPdfSettingsSheet = true }
                             )
                         }
-                        RebookChip(
-                            label = tr("${currentPage + 1} / $pageCount · 페이지 이동", "${currentPage + 1} / $pageCount · Go"),
-                            mono = true,
-                            onClick = { showGoToPageDialog = true }
-                        )
                     }
                 }
             }
@@ -1004,6 +984,342 @@ fun PdfReaderContent(
             onUpdate = onUpdateAnnotation,
             onDelete = onDeleteAnnotation,
             onDismiss = { editingPdfBlock = null }
+        )
+    }
+
+    if (showPdfSettingsSheet) {
+        PdfSettingsSheet(
+            settings = settings,
+            isTwoPageSpread = isTwoPageSpread,
+            pageTurnDirection = pageTurnDirection,
+            currentZoomScale = zoomScale,
+            onSetTwoPageOverride = { twoPage -> manualTwoPageOverride = twoPage },
+            onTogglePageTurnDirection = onTogglePageTurnDirection,
+            onUpdateSettings = onUpdateSettings,
+            onClearDiskCache = {
+                engineReady?.clearDiskCache()
+                Toast.makeText(
+                    context,
+                    tr("PDF 디스크 캐시를 비웠습니다.", "Cleared PDF disk cache."),
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = { showPdfSettingsSheet = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PdfSettingsSheet(
+    settings: ReaderSettings,
+    isTwoPageSpread: Boolean,
+    pageTurnDirection: PageTurnDirection,
+    currentZoomScale: Float,
+    onSetTwoPageOverride: (Boolean) -> Unit,
+    onTogglePageTurnDirection: () -> Unit,
+    onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
+    onClearDiskCache: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isRtl = pageTurnDirection == PageTurnDirection.RTL
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.foreground
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = tr("PDF 보기 설정", "PDF Reader Settings"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.foreground
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Outlined.Close,
+                        contentDescription = tr("닫기", "Close"),
+                        tint = colors.foregroundMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            // 1. 화면 표시 (Display)
+            RebookSectionHeader(title = tr("화면 표시", "Display"))
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = tr("페이지 보기", "Page Layout"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.foreground
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            RebookChip(
+                                label = tr("1페이지", "1 Page"),
+                                selected = !isTwoPageSpread,
+                                onClick = { onSetTwoPageOverride(false) }
+                            )
+                            RebookChip(
+                                label = tr("2페이지 양면", "2-Page Spread"),
+                                selected = isTwoPageSpread,
+                                onClick = { onSetTwoPageOverride(true) }
+                            )
+                        }
+                    }
+
+                    RebookDivider()
+
+                    PdfToggleRow(
+                        label = tr("가로 화면 자동 양면 보기", "Auto 2-Page in Landscape"),
+                        checked = settings.pdfTwoPageInLandscape,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfTwoPageInLandscape = v) } }
+                    )
+
+                    RebookDivider()
+
+                    PdfToggleRow(
+                        label = tr("색상 반전 (야간 모드)", "Invert Colors (Night Mode)"),
+                        checked = settings.pdfInvertNight,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfInvertNight = v) } }
+                    )
+
+                    RebookDivider()
+
+                    PdfToggleRow(
+                        label = tr("여백 자동 제거", "Auto Crop Margins"),
+                        checked = settings.pdfAutoCropMargins,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfAutoCropMargins = v) } }
+                    )
+
+                    RebookDivider()
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = tr("따뜻한 화면 색감 (블루라이트 필터)", "Warm Screen Filter"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.foreground
+                            )
+                            Text(
+                                text = "${((settings.warmthAlpha / 0.35f) * 100f).toInt().coerceIn(0, 100)}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.foregroundMuted
+                            )
+                        }
+                        Slider(
+                            value = settings.warmthAlpha,
+                            onValueChange = { v -> onUpdateSettings { it.copy(warmthAlpha = v) } },
+                            valueRange = 0f..0.35f,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            // 2. 조작 및 넘김 (Controls)
+            RebookSectionHeader(title = tr("조작 및 넘김", "Controls & Navigation"))
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = tr("페이지 넘김 방향", "Page Turn Direction"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.foreground
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            RebookChip(
+                                label = tr("우넘김 →", "LTR →"),
+                                selected = !isRtl,
+                                onClick = { if (isRtl) onTogglePageTurnDirection() }
+                            )
+                            RebookChip(
+                                label = tr("← 좌넘김", "← RTL"),
+                                selected = isRtl,
+                                onClick = { if (!isRtl) onTogglePageTurnDirection() }
+                            )
+                        }
+                    }
+
+                    RebookDivider()
+
+                    PdfToggleRow(
+                        label = tr("볼륨키로 페이지 넘기기", "Volume Key Page Turn"),
+                        subtitle = tr("PDF 화면에서 볼륨 버튼으로 이전/다음 이동", "Use volume buttons to turn pages in PDF"),
+                        checked = settings.pdfVolumeKeyNavigation,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfVolumeKeyNavigation = v) } }
+                    )
+
+                    RebookDivider()
+
+                    PdfToggleRow(
+                        label = tr("더블탭 2× 확대 / 축소", "Double-Tap 2× Zoom"),
+                        checked = settings.pdfDoubleTapZoom,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfDoubleTapZoom = v) } }
+                    )
+
+                    RebookDivider()
+
+                    PdfToggleRow(
+                        label = tr("현재 확대 배율 잠금", "Lock Current Zoom Scale"),
+                        subtitle = if (settings.pdfZoomLocked) {
+                            tr(
+                                "고정 배율: ${String.format("%.0f%%", settings.pdfLockedZoomScale * 100)}",
+                                "Locked at ${String.format("%.0f%%", settings.pdfLockedZoomScale * 100)}"
+                            )
+                        } else null,
+                        checked = settings.pdfZoomLocked,
+                        onCheckedChange = { nextLock ->
+                            onUpdateSettings {
+                                it.copy(
+                                    pdfZoomLocked = nextLock,
+                                    pdfLockedZoomScale = if (nextLock) currentZoomScale else 1f
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+
+            // 3. 성능 및 프리패치 캐시 (Performance & Prefetch Cache)
+            RebookSectionHeader(title = tr("성능 및 페이지 캐싱", "Performance & Page Caching"))
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("미리 준비할 페이지 수", "Prefetch Pages Ahead"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.foreground
+                            )
+                            Text(
+                                text = tr("읽기 방향을 감지해 이전·다음 페이지를 선렌더링", "Direction-aware background rendering"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.foregroundSubtle
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(4, 8, 12).forEach { count ->
+                                RebookChip(
+                                    label = tr("${count}장", "$count"),
+                                    selected = settings.pdfPrefetchPages == count ||
+                                        (count == 8 && settings.pdfPrefetchPages !in listOf(4, 8, 12)),
+                                    onClick = { onUpdateSettings { it.copy(pdfPrefetchPages = count) } }
+                                )
+                            }
+                        }
+                    }
+
+                    RebookDivider()
+
+                    PdfToggleRow(
+                        label = tr("L2 디스크 캐시 사용", "Enable L2 Disk Cache"),
+                        subtitle = tr("RAM 밖의 페이지도 디스크에 보관해 즉시 재로딩 (최대 120MB)", "Keep extra rendered pages on disk (up to 120MB)"),
+                        checked = settings.pdfDiskCacheEnabled,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfDiskCacheEnabled = v) } }
+                    )
+
+                    RebookDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = tr("렌더링 디스크 캐시 비우기", "Clear Rendered Disk Cache"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.foreground
+                        )
+                        RebookChip(
+                            label = tr("캐시 삭제", "Clear"),
+                            leadingIcon = Icons.Outlined.DeleteOutline,
+                            onClick = onClearDiskCache
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun PdfToggleRow(
+    label: String,
+    subtitle: String? = null,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val colors = RebookTokens.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) },
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.foreground
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.foregroundSubtle
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
         )
     }
 }

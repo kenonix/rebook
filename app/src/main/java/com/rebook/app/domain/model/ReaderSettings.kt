@@ -80,6 +80,9 @@ data class ReaderSettings(
     val pdfLockedZoomScale: Float = 1f,
     val pdfAutoCropMargins: Boolean = false,
     val pdfDoubleTapZoom: Boolean = true,
+    val pdfPrefetchPages: Int = 8, // 4 / 8 / 12 pages to prefetch ahead
+    val pdfDiskCacheEnabled: Boolean = true,
+    val pdfVolumeKeyNavigation: Boolean = true,
     val textAlignMode: TextAlignMode = TextAlignMode.LEFT,
     val textBold: Boolean = false,
     val textItalic: Boolean = false,

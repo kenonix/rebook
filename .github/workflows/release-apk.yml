@@ -87,7 +87,7 @@ jobs:
           fi
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG_NAME="v1.27.5"
+            TAG_NAME="v1.27.6"
           fi
           OUT_NAME="Rebook-${TAG_NAME}.apk"
           cp "$APK_PATH" "$OUT_NAME"

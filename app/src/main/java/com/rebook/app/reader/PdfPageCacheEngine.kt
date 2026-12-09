@@ -2,6 +2,7 @@ package com.rebook.app.reader
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
@@ -49,6 +50,9 @@ class PdfPageCacheEngine(
         private const val PRIORITY_FAST_VISIBLE = 0
         private const val PRIORITY_FULL_VISIBLE = 1
         private const val PRIORITY_PREFETCH = 2
+        private const val PRIORITY_L2_PREFETCH = 3
+        private const val L2_MAX_BYTES = 120L * 1024L * 1024L
+        private const val L2_JPEG_QUALITY = 92
     }
 
     private data class CachedPage(
@@ -62,6 +66,7 @@ class PdfPageCacheEngine(
         val targetWidthPx: Int,
         val autoCropMargins: Boolean,
         val isFastPreview: Boolean,
+        val l2Only: Boolean,
         val priority: Int,
         val generation: Long,
         val seq: Long,
@@ -82,6 +87,24 @@ class PdfPageCacheEngine(
     private val seqCounter = AtomicLong(0L)
     private val navGeneration = AtomicLong(0L)
     private val closed = AtomicBoolean(false)
+    private val diskWritesSincePrune = AtomicLong(0L)
+
+    @Volatile
+    private var diskCacheEnabled: Boolean = true
+
+    @Volatile
+    private var lastPrefetchPage: Int = -1
+
+    private val bookHash: String by lazy {
+        MessageDigest.getInstance("SHA-1")
+            .digest(sourceUri.toString().toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+    }
+
+    private val l2CacheDir: File by lazy {
+        File(context.cacheDir, "pdf_page_l2/$bookHash").apply { if (!exists()) mkdirs() }
+    }
 
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
@@ -114,9 +137,83 @@ class PdfPageCacheEngine(
     private fun cacheKey(pageIndex: Int, autoCropMargins: Boolean): Int =
         if (autoCropMargins) pageIndex + 1_000_000 else pageIndex
 
-    private fun flightKey(pageIndex: Int, isFast: Boolean, autoCropMargins: Boolean, targetWidthPx: Int): String {
+    private fun flightKey(
+        pageIndex: Int,
+        isFast: Boolean,
+        l2Only: Boolean,
+        autoCropMargins: Boolean,
+        targetWidthPx: Int
+    ): String {
         val bucket = if (isFast) 0 else (targetWidthPx / 128)
-        return "$pageIndex|$isFast|$autoCropMargins|$bucket"
+        return "$pageIndex|$isFast|$l2Only|$autoCropMargins|$bucket"
+    }
+
+    private fun l2FileFor(pageIndex: Int, targetWidthPx: Int, autoCropMargins: Boolean): File {
+        val bucket = (targetWidthPx / 128).coerceAtLeast(1)
+        val cropFlag = if (autoCropMargins) 1 else 0
+        return File(l2CacheDir, "p_${pageIndex}_w${bucket}_c${cropFlag}.jpg")
+    }
+
+    private fun loadFromDiskCache(
+        pageIndex: Int,
+        targetWidthPx: Int,
+        autoCropMargins: Boolean
+    ): Pair<ImageBitmap, Float>? {
+        if (!diskCacheEnabled) return null
+        val file = l2FileFor(pageIndex, targetWidthPx, autoCropMargins)
+        if (!file.exists() || file.length() <= 0L) return null
+        return runCatching {
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+            file.setLastModified(System.currentTimeMillis())
+            bmp.asImageBitmap() to (bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f))
+        }.getOrNull()
+    }
+
+    private fun saveBitmapToDiskCache(file: File, bmp: Bitmap) {
+        runCatching {
+            if (!l2CacheDir.exists()) l2CacheDir.mkdirs()
+            val tmp = File(l2CacheDir, "${file.name}.tmp")
+            FileOutputStream(tmp).use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, L2_JPEG_QUALITY, out)
+            }
+            if (tmp.length() > 0L) {
+                tmp.renameTo(file)
+            } else {
+                tmp.delete()
+            }
+            if (diskWritesSincePrune.incrementAndGet() % 12L == 0L) {
+                pruneDiskCacheIfNeeded()
+            }
+        }
+    }
+
+    private fun pruneDiskCacheIfNeeded() {
+        runCatching {
+            val root = File(context.cacheDir, "pdf_page_l2")
+            if (!root.exists()) return
+            val allFiles = root.walkTopDown().filter { it.isFile && it.name.endsWith(".jpg") }.toList()
+            var totalBytes = allFiles.sumOf { it.length() }
+            if (totalBytes <= L2_MAX_BYTES) return
+            val sorted = allFiles.sortedBy { it.lastModified() }
+            for (f in sorted) {
+                if (totalBytes <= (L2_MAX_BYTES * 8L) / 10L) break
+                val len = f.length()
+                if (f.delete()) {
+                    totalBytes -= len
+                }
+            }
+        }
+    }
+
+    fun clearDiskCache() {
+        engineScope.launch(Dispatchers.IO) {
+            runCatching {
+                File(context.cacheDir, "pdf_page_l2").deleteRecursively()
+            }
+        }
     }
 
     suspend fun open(): Result<Int> = withContext(Dispatchers.IO) {
@@ -142,19 +239,40 @@ class PdfPageCacheEngine(
                 } catch (_: InterruptedException) {
                     break
                 }
-                val fk = flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins, task.targetWidthPx)
+                val fk = flightKey(task.pageIndex, task.isFastPreview, task.l2Only, task.autoCropMargins, task.targetWidthPx)
                 if (closed.get()) {
                     inFlight.remove(fk)
                     task.deferred.complete(null)
                     break
                 }
-                if (task.priority == PRIORITY_PREFETCH && task.generation < navGeneration.get()) {
+                if (task.priority >= PRIORITY_PREFETCH && task.generation < navGeneration.get()) {
                     inFlight.remove(fk)
                     task.deferred.complete(null)
                     continue
                 }
                 if (task.deferred.isCancelled) {
                     inFlight.remove(fk)
+                    continue
+                }
+
+                // L2-only background disk warmup: render straight to disk and recycle without evicting L1 RAM
+                if (task.l2Only) {
+                    if (diskCacheEnabled) {
+                        val l2File = l2FileFor(task.pageIndex, task.targetWidthPx, task.autoCropMargins)
+                        if (!l2File.exists() || l2File.length() == 0L) {
+                            val bmp = renderRawBitmapOnWorkerThread(
+                                pageIndex = task.pageIndex,
+                                targetWidthPx = task.targetWidthPx,
+                                autoCropMargins = task.autoCropMargins
+                            )
+                            if (bmp != null) {
+                                saveBitmapToDiskCache(l2File, bmp)
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                    inFlight.remove(fk)
+                    task.deferred.complete(null)
                     continue
                 }
 
@@ -170,12 +288,30 @@ class PdfPageCacheEngine(
                     continue
                 }
 
-                val rendered = renderOnWorkerThread(
+                // Check L2 disk cache before invoking PDFium rasterization
+                if (!task.isFastPreview && diskCacheEnabled) {
+                    val diskHit = loadFromDiskCache(task.pageIndex, task.targetWidthPx, task.autoCropMargins)
+                    if (diskHit != null) {
+                        val entry = CachedPage(diskHit.first, diskHit.second, task.targetWidthPx)
+                        val existing = fullCache.get(k)
+                        if (existing == null || entry.renderedWidthPx >= existing.renderedWidthPx) {
+                            fullCache.put(k, entry)
+                        }
+                        inFlight.remove(fk)
+                        task.deferred.complete(diskHit)
+                        continue
+                    }
+                }
+
+                val rawBmp = renderRawBitmapOnWorkerThread(
                     pageIndex = task.pageIndex,
                     targetWidthPx = task.targetWidthPx,
                     autoCropMargins = task.autoCropMargins
                 )
-                if (rendered != null) {
+                val rendered = rawBmp?.let { bmp ->
+                    bmp.asImageBitmap() to (bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f))
+                }
+                if (rendered != null && rawBmp != null) {
                     val entry = CachedPage(rendered.first, rendered.second, task.targetWidthPx)
                     if (task.isFastPreview) {
                         fastCache.put(k, entry)
@@ -184,6 +320,14 @@ class PdfPageCacheEngine(
                         // Never downgrade an already cached higher-resolution page
                         if (existing == null || entry.renderedWidthPx >= existing.renderedWidthPx) {
                             fullCache.put(k, entry)
+                        }
+                        if (diskCacheEnabled) {
+                            val l2File = l2FileFor(task.pageIndex, task.targetWidthPx, task.autoCropMargins)
+                            if (!l2File.exists() || l2File.length() == 0L) {
+                                engineScope.launch(Dispatchers.IO) {
+                                    saveBitmapToDiskCache(l2File, rawBmp)
+                                }
+                            }
                         }
                     }
                 }
@@ -228,6 +372,7 @@ class PdfPageCacheEngine(
             targetWidthPx = 640,
             autoCropMargins = autoCropMargins,
             isFastPreview = true,
+            l2Only = false,
             priority = PRIORITY_FAST_VISIBLE,
             generation = navGeneration.get()
         )
@@ -246,6 +391,7 @@ class PdfPageCacheEngine(
             targetWidthPx = clampedW,
             autoCropMargins = autoCropMargins,
             isFastPreview = false,
+            l2Only = false,
             priority = PRIORITY_FULL_VISIBLE,
             generation = navGeneration.get()
         )
@@ -256,10 +402,11 @@ class PdfPageCacheEngine(
         targetWidthPx: Int,
         autoCropMargins: Boolean,
         isFastPreview: Boolean,
+        l2Only: Boolean,
         priority: Int,
         generation: Long
     ): Pair<ImageBitmap, Float>? {
-        val fk = flightKey(pageIndex, isFastPreview, autoCropMargins, targetWidthPx)
+        val fk = flightKey(pageIndex, isFastPreview, l2Only, autoCropMargins, targetWidthPx)
         inFlight[fk]?.let { existing ->
             return existing.await()
         }
@@ -274,6 +421,7 @@ class PdfPageCacheEngine(
                 targetWidthPx = targetWidthPx,
                 autoCropMargins = autoCropMargins,
                 isFastPreview = isFastPreview,
+                l2Only = l2Only,
                 priority = priority,
                 generation = generation,
                 seq = seqCounter.incrementAndGet(),
@@ -285,21 +433,29 @@ class PdfPageCacheEngine(
 
     /**
      * Cancels stale prefetch tasks immediately on navigation and warms neighboring pages at full HD
-     * after a brief 90ms settle delay so consecutive page flips hit the HD cache in 0ms.
+     * using 2-tier caching (L1 RAM + L2 Disk) with automatic reading-direction detection.
      */
     fun prefetchAround(
         currentPage: Int,
         isTwoPageSpread: Boolean,
         autoCropMargins: Boolean = false,
-        targetWidthPx: Int = if (isTwoPageSpread) 1440 else 1800
+        targetWidthPx: Int = if (isTwoPageSpread) 1440 else 1800,
+        prefetchCount: Int = 6,
+        enableDiskCache: Boolean = true
     ) {
         if (closed.get() || pageCount <= 0) return
+        diskCacheEnabled = enableDiskCache
+        val movingBackward = lastPrefetchPage >= 0 && currentPage < lastPrefetchPage
+        lastPrefetchPage = currentPage
+
         val gen = navGeneration.incrementAndGet()
         prefetchJob?.cancel()
 
         queue.removeIf { task ->
-            if (task.priority == PRIORITY_PREFETCH) {
-                inFlight.remove(flightKey(task.pageIndex, task.isFastPreview, task.autoCropMargins, task.targetWidthPx))
+            if (task.priority >= PRIORITY_PREFETCH) {
+                inFlight.remove(
+                    flightKey(task.pageIndex, task.isFastPreview, task.l2Only, task.autoCropMargins, task.targetWidthPx)
+                )
                 task.deferred.complete(null)
                 true
             } else {
@@ -308,22 +464,50 @@ class PdfPageCacheEngine(
         }
 
         val clampedW = targetWidthPx.coerceIn(720, 2600)
-        val priorityOffsets = if (isTwoPageSpread) {
-            listOf(2, 3, 4, 5, -2, -1)
+        val clampedPrefetch = prefetchCount.coerceIn(2, 16)
+        val spreadBonus = if (isTwoPageSpread) 1 else 0
+        val startFwd = if (isTwoPageSpread && currentPage > 0) 2 else 1
+
+        val l1Ahead = (clampedPrefetch.coerceAtMost(8) + spreadBonus)
+        val l1Behind = ((clampedPrefetch / 2).coerceIn(2, 4) + spreadBonus)
+        val l2AheadEnd = (clampedPrefetch + 6 + spreadBonus).coerceAtMost(20)
+        val l2BehindEnd = (l1Behind + 4 + spreadBonus).coerceAtMost(10)
+
+        val l1Offsets = if (!movingBackward) {
+            (startFwd..l1Ahead).toList() + (1..l1Behind).map { -it }
         } else {
-            listOf(1, 2, 3, 4, -1, -2)
+            (1..l1Ahead).map { -it } + (startFwd..l1Behind).toList()
         }
 
-        val targets = priorityOffsets
+        val l2Offsets = if (enableDiskCache) {
+            if (!movingBackward) {
+                ((l1Ahead + 1)..l2AheadEnd).toList() + ((l1Behind + 1)..l2BehindEnd).map { -it }
+            } else {
+                ((l1Ahead + 1)..l2AheadEnd).map { -it } + ((l1Behind + 1)..l2BehindEnd).toList()
+            }
+        } else {
+            emptyList()
+        }
+
+        val l1Targets = l1Offsets
             .map { currentPage + it }
             .filter { it in 0 until pageCount && getCachedFull(it, autoCropMargins, clampedW) == null }
             .distinct()
 
-        if (targets.isEmpty()) return
+        val l2Targets = l2Offsets
+            .map { currentPage + it }
+            .filter { page ->
+                page in 0 until pageCount &&
+                    getCachedFull(page, autoCropMargins, clampedW) == null &&
+                    !l2FileFor(page, clampedW, autoCropMargins).let { it.exists() && it.length() > 0L }
+            }
+            .distinct()
+
+        if (l1Targets.isEmpty() && l2Targets.isEmpty()) return
 
         prefetchJob = engineScope.launch {
-            delay(90L)
-            for (targetPage in targets) {
+            delay(80L)
+            for (targetPage in l1Targets) {
                 if (!isActive || closed.get() || navGeneration.get() != gen) break
                 if (getCachedFull(targetPage, autoCropMargins, clampedW) == null) {
                     enqueueRender(
@@ -331,19 +515,38 @@ class PdfPageCacheEngine(
                         targetWidthPx = clampedW,
                         autoCropMargins = autoCropMargins,
                         isFastPreview = false,
+                        l2Only = false,
                         priority = PRIORITY_PREFETCH,
                         generation = gen
                     )
                 }
             }
+            if (enableDiskCache && l2Targets.isNotEmpty()) {
+                delay(120L)
+                for (targetPage in l2Targets) {
+                    if (!isActive || closed.get() || navGeneration.get() != gen) break
+                    val l2File = l2FileFor(targetPage, clampedW, autoCropMargins)
+                    if (!l2File.exists() || l2File.length() == 0L) {
+                        enqueueRender(
+                            pageIndex = targetPage,
+                            targetWidthPx = clampedW,
+                            autoCropMargins = autoCropMargins,
+                            isFastPreview = false,
+                            l2Only = true,
+                            priority = PRIORITY_L2_PREFETCH,
+                            generation = gen
+                        )
+                    }
+                }
+            }
         }
     }
 
-    private fun renderOnWorkerThread(
+    private fun renderRawBitmapOnWorkerThread(
         pageIndex: Int,
         targetWidthPx: Int,
         autoCropMargins: Boolean
-    ): Pair<ImageBitmap, Float>? {
+    ): Bitmap? {
         val activeRenderer = renderer ?: return null
         if (pageIndex !in 0 until pageCount) return null
         return runCatching {
@@ -386,7 +589,7 @@ class PdfPageCacheEngine(
                         }
                     }
                 }
-                finalBmp.asImageBitmap() to (finalBmp.width.toFloat() / finalBmp.height.toFloat().coerceAtLeast(1f))
+                finalBmp
             }
         }.getOrNull()
     }
