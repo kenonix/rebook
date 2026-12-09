@@ -357,6 +357,7 @@ class ReaderViewModel(
         val next = if (currentEffective == PageTurnDirection.LTR) PageTurnDirection.RTL else PageTurnDirection.LTR
         viewModelScope.launch {
             repository.setBookPageTurnDirection(bookId, next)
+            preferences.updateSettings { it.copy(pageTurnDirection = next) }
         }
     }
 

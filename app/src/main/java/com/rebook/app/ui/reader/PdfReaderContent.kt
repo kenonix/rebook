@@ -159,8 +159,11 @@ fun PdfReaderContent(
     val prefetchPages = settings.pdfPrefetchPages
     val diskCacheEnabled = settings.pdfDiskCacheEnabled
 
-    var manualTwoPageOverride by remember { mutableStateOf<Boolean?>(null) }
-    val isTwoPageSpread = manualTwoPageOverride ?: (isLandscape && pdfTwoPageInLandscape)
+    val isTwoPageSpread = when (settings.pdfPageLayoutMode) {
+        1 -> false
+        2 -> true
+        else -> isLandscape && pdfTwoPageInLandscape
+    }
 
     var zoomScale by remember(settings.pdfZoomLocked, settings.pdfLockedZoomScale) {
         mutableFloatStateOf(if (settings.pdfZoomLocked) settings.pdfLockedZoomScale.coerceIn(1f, 3.5f) else 1f)
@@ -874,6 +877,11 @@ fun PdfReaderContent(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RebookChip(
+                                label = if (isRtl) tr("← 좌넘김", "← RTL") else tr("우넘김 →", "LTR →"),
+                                selected = isRtl,
+                                onClick = onTogglePageTurnDirection
+                            )
                             IconButton(
                                 onClick = {
                                     val next = (zoomScale - 0.35f).coerceAtLeast(1f)
@@ -881,7 +889,7 @@ fun PdfReaderContent(
                                     if (next <= 1.02f) panOffset = Offset.Zero
                                     if (zoomLocked) onUpdateSettings { it.copy(pdfLockedZoomScale = next) }
                                 },
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out", tint = appColors.foreground, modifier = Modifier.size(18.dp))
                             }
@@ -896,14 +904,14 @@ fun PdfReaderContent(
                                     zoomScale = next
                                     if (zoomLocked) onUpdateSettings { it.copy(pdfLockedZoomScale = next) }
                                 },
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in", tint = appColors.foreground, modifier = Modifier.size(18.dp))
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             RebookChip(
-                                label = tr("${currentPage + 1} / $pageCount · 이동", "${currentPage + 1} / $pageCount · Go"),
+                                label = tr("${currentPage + 1}/$pageCount · 이동", "${currentPage + 1}/$pageCount · Go"),
                                 mono = true,
                                 onClick = { showGoToPageDialog = true }
                             )
@@ -996,10 +1004,8 @@ fun PdfReaderContent(
         val cacheClearedMsg = tr("PDF 디스크 캐시를 비웠습니다.", "Cleared PDF disk cache.")
         PdfSettingsSheet(
             settings = settings,
-            isTwoPageSpread = isTwoPageSpread,
             pageTurnDirection = pageTurnDirection,
             currentZoomScale = zoomScale,
-            onSetTwoPageOverride = { twoPage -> manualTwoPageOverride = twoPage },
             onTogglePageTurnDirection = onTogglePageTurnDirection,
             onUpdateSettings = onUpdateSettings,
             onClearDiskCache = {
@@ -1019,10 +1025,8 @@ fun PdfReaderContent(
 @Composable
 private fun PdfSettingsSheet(
     settings: ReaderSettings,
-    isTwoPageSpread: Boolean,
     pageTurnDirection: PageTurnDirection,
     currentZoomScale: Float,
-    onSetTwoPageOverride: (Boolean) -> Unit,
     onTogglePageTurnDirection: () -> Unit,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
     onClearDiskCache: () -> Unit,
@@ -1085,25 +1089,22 @@ private fun PdfSettingsSheet(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             RebookChip(
-                                label = tr("1페이지", "1 Page"),
-                                selected = !isTwoPageSpread,
-                                onClick = { onSetTwoPageOverride(false) }
+                                label = tr("1페이지", "1P"),
+                                selected = settings.pdfPageLayoutMode == 1,
+                                onClick = { onUpdateSettings { it.copy(pdfPageLayoutMode = 1) } }
                             )
                             RebookChip(
-                                label = tr("2페이지 양면", "2-Page Spread"),
-                                selected = isTwoPageSpread,
-                                onClick = { onSetTwoPageOverride(true) }
+                                label = tr("2페이지", "2P"),
+                                selected = settings.pdfPageLayoutMode == 2,
+                                onClick = { onUpdateSettings { it.copy(pdfPageLayoutMode = 2) } }
+                            )
+                            RebookChip(
+                                label = tr("가로 자동", "Auto"),
+                                selected = settings.pdfPageLayoutMode == 0,
+                                onClick = { onUpdateSettings { it.copy(pdfPageLayoutMode = 0, pdfTwoPageInLandscape = true) } }
                             )
                         }
                     }
-
-                    RebookDivider()
-
-                    PdfToggleRow(
-                        label = tr("가로 화면 자동 양면 보기", "Auto 2-Page in Landscape"),
-                        checked = settings.pdfTwoPageInLandscape,
-                        onCheckedChange = { v -> onUpdateSettings { it.copy(pdfTwoPageInLandscape = v) } }
-                    )
 
                     RebookDivider()
 

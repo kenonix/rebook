@@ -63,6 +63,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val EPUB_CENTER_EACH_COLUMN = booleanPreferencesKey("epub_center_each_column")
         val EPUB_ORIGINAL_CSS_MODE = booleanPreferencesKey("epub_original_css_mode")
         val PDF_TWO_PAGE_LANDSCAPE = booleanPreferencesKey("pdf_two_page_landscape")
+        val PDF_PAGE_LAYOUT_MODE = intPreferencesKey("pdf_page_layout_mode")
         val PDF_INVERT_NIGHT = booleanPreferencesKey("pdf_invert_night")
         val PDF_ZOOM_LOCKED = booleanPreferencesKey("pdf_zoom_locked")
         val PDF_LOCKED_ZOOM_SCALE = floatPreferencesKey("pdf_locked_zoom_scale")
@@ -188,6 +189,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
             epubOriginalCssMode = prefs[Keys.EPUB_ORIGINAL_CSS_MODE] ?: false,
             pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
+            pdfPageLayoutMode = prefs[Keys.PDF_PAGE_LAYOUT_MODE] ?: 0,
             pdfInvertNight = prefs[Keys.PDF_INVERT_NIGHT] ?: false,
             pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
             pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
@@ -264,6 +266,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 epubCenterEachColumn = prefs[Keys.EPUB_CENTER_EACH_COLUMN] ?: true,
             epubOriginalCssMode = prefs[Keys.EPUB_ORIGINAL_CSS_MODE] ?: false,
                 pdfTwoPageInLandscape = prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] ?: true,
+                pdfPageLayoutMode = prefs[Keys.PDF_PAGE_LAYOUT_MODE] ?: 0,
                 pdfInvertNight = prefs[Keys.PDF_INVERT_NIGHT] ?: false,
                 pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
                 pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
@@ -335,6 +338,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.EPUB_CENTER_EACH_COLUMN] = updated.epubCenterEachColumn
             prefs[Keys.EPUB_ORIGINAL_CSS_MODE] = updated.epubOriginalCssMode
             prefs[Keys.PDF_TWO_PAGE_LANDSCAPE] = updated.pdfTwoPageInLandscape
+            prefs[Keys.PDF_PAGE_LAYOUT_MODE] = updated.pdfPageLayoutMode
             prefs[Keys.PDF_INVERT_NIGHT] = updated.pdfInvertNight
             prefs[Keys.PDF_ZOOM_LOCKED] = updated.pdfZoomLocked
             prefs[Keys.PDF_LOCKED_ZOOM_SCALE] = updated.pdfLockedZoomScale
