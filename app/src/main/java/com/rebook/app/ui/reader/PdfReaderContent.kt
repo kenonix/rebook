@@ -988,6 +988,7 @@ fun PdfReaderContent(
     }
 
     if (showPdfSettingsSheet) {
+        val cacheClearedMsg = tr("PDF 디스크 캐시를 비웠습니다.", "Cleared PDF disk cache.")
         PdfSettingsSheet(
             settings = settings,
             isTwoPageSpread = isTwoPageSpread,
@@ -1000,7 +1001,7 @@ fun PdfReaderContent(
                 engineReady?.clearDiskCache()
                 Toast.makeText(
                     context,
-                    tr("PDF 디스크 캐시를 비웠습니다.", "Cleared PDF disk cache."),
+                    cacheClearedMsg,
                     Toast.LENGTH_SHORT
                 ).show()
             },
