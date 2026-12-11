@@ -37,7 +37,7 @@ fun AliasedParagraphText(
 ) {
     val density = LocalDensity.current
     val fontSizePx = with(density) { settings.fontSizeSp.sp.toPx() }
-    val effectiveLetterSpacingSp = settings.letterSpacingSp + if (settings.tightSpacing) -0.45f else 0f
+    val effectiveLetterSpacingSp = settings.letterSpacingSp + if (settings.tightSpacing) -0.20f else 0f
     val letterSpacingEm = if (settings.fontSizeSp > 0f) effectiveLetterSpacingSp / settings.fontSizeSp else 0f
     val effectiveLineMult = settings.lineHeightMultiplier * if (settings.tightSpacing) 0.90f else 1f
     val inkArgb = inkColor.toArgb()

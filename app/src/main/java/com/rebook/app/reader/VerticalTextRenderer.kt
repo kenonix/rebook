@@ -77,10 +77,19 @@ object VerticalTextPaginator {
         var currentXs = mutableListOf<Float>()
         var cursorX = viewportWidthPx - halfCol
 
-        fun flushTextPage() {
+        fun flushTextPage(isFullPage: Boolean) {
             if (currentCols.isNotEmpty()) {
                 val firstPara = currentCols.first().originalParagraphIndex
-                pages.add(VerticalPage(pages.size, currentCols, currentXs, originalParagraphIndex = firstPara))
+                // Balance left and right margins symmetrically on full pages so tightSpacing / columnStep
+                // never leaves all remainder whitespace on the left edge only.
+                val balancedXs = if (isFullPage && currentXs.size >= 2) {
+                    val leftMarginRemainder = (currentXs.last() - halfCol).coerceAtLeast(0f)
+                    val shiftLeft = leftMarginRemainder * 0.5f
+                    if (shiftLeft > 0.5f) currentXs.map { it - shiftLeft } else currentXs
+                } else {
+                    currentXs
+                }
+                pages.add(VerticalPage(pages.size, currentCols, balancedXs, originalParagraphIndex = firstPara))
                 currentCols = mutableListOf()
                 currentXs = mutableListOf()
                 cursorX = viewportWidthPx - halfCol
@@ -90,7 +99,7 @@ object VerticalTextPaginator {
         for (item in flowItems) {
             when (item) {
                 is VerticalFlowItem.ImageBlock -> {
-                    flushTextPage()
+                    flushTextPage(isFullPage = false)
                     pages.add(
                         VerticalPage(
                             pageIndex = pages.size,
@@ -104,7 +113,7 @@ object VerticalTextPaginator {
                 is VerticalFlowItem.TextCol -> {
                     val col = item.column
                     if (currentCols.isNotEmpty() && cursorX < halfCol) {
-                        flushTextPage()
+                        flushTextPage(isFullPage = true)
                     }
                     currentCols.add(col)
                     currentXs.add(cursorX)
@@ -113,7 +122,7 @@ object VerticalTextPaginator {
             }
         }
 
-        flushTextPage()
+        flushTextPage(isFullPage = cursorX < halfCol)
         return pages.ifEmpty { listOf(VerticalPage(0, emptyList(), emptyList())) }
     }
 

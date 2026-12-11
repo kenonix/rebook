@@ -520,8 +520,9 @@ fun ReaderScreen(
         TextAlignMode.JUSTIFY -> TextAlign.Justify
     }
     val isRtl = state.effectivePageTurnDirection == PageTurnDirection.RTL
-    val effectiveLetterSpacingSp = (state.settings.letterSpacingSp + if (state.settings.tightSpacing) -0.45f else 0f).sp
+    val effectiveLetterSpacingSp = (state.settings.letterSpacingSp + if (state.settings.tightSpacing) -0.20f else 0f).sp
     val effectiveLineHeightSp = (state.settings.fontSizeSp * state.settings.lineHeightMultiplier * if (state.settings.tightSpacing) 0.90f else 1f).sp
+    val effectiveParagraphSpacingDp = state.settings.paragraphSpacingDp * if (state.settings.tightSpacing) 0.72f else 1f
     val effectiveFontWeight = if (state.settings.textBold) FontWeight.ExtraBold else FontWeight.Normal
     val effectiveFontStyle = if (state.settings.textItalic) FontStyle.Italic else FontStyle.Normal
     val effectiveTextDecoration = if (state.settings.textUnderline) TextDecoration.Underline else TextDecoration.None
@@ -864,7 +865,7 @@ fun ReaderScreen(
                         top = (state.settings.marginTopDp + 24f).dp,
                         bottom = (state.settings.marginBottomDp + 36f).dp
                     ),
-                    verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
+                    verticalArrangement = Arrangement.spacedBy(effectiveParagraphSpacingDp.dp)
                 ) {
                     val firstScrollPara = paragraphs.firstOrNull()?.trim().orEmpty()
                     val isScrollImageFirst = firstScrollPara.startsWith(EpubParser.IMAGE_TOKEN_PREFIX) && firstScrollPara.endsWith(EpubParser.IMAGE_TOKEN_SUFFIX)
@@ -1078,7 +1079,7 @@ fun ReaderScreen(
 
                     val availWidthPx = with(density) { (maxWidth - leftPadDp - rightPadDp).toPx().toInt() }.coerceAtLeast(100)
                     val availHeightPx = with(density) { (maxHeight - topPadDp - bottomPadDp).toPx().toInt() }.coerceAtLeast(160)
-                    val paraGapPx = with(density) { state.settings.paragraphSpacingDp.dp.toPx().toInt() }
+                    val paraGapPx = with(density) { effectiveParagraphSpacingDp.dp.toPx().toInt() }
                     val titleGapPx = with(density) { 18.dp.toPx().toInt() }
 
                     // Horizontal multi-column (spread) count: 0 = Auto (2 in landscape, 1 in portrait), 1..3 = fixed
@@ -1314,7 +1315,7 @@ fun ReaderScreen(
                                 Column(
                                     modifier = (if (centerEachColumn) Modifier.width(columnWidthDp) else Modifier.fillMaxWidth())
                                         .fillMaxHeight(),
-                                    verticalArrangement = Arrangement.spacedBy(state.settings.paragraphSpacingDp.dp)
+                                    verticalArrangement = Arrangement.spacedBy(effectiveParagraphSpacingDp.dp)
                                 ) {
                                     if (slotPage == null) return@Column
                                     if (slotPage.showChapterTitle) {
