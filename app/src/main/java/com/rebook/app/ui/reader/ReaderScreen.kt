@@ -180,6 +180,9 @@ fun ReaderScreen(
         ink = state.settings.customTextColorHex?.let { Color(it) } ?: baseSurfaceColors.ink
     )
 
+    // Hide Android system status bar while reading (both PDF & EPUB) and restore on exit
+    ReaderImmersiveStatusBarEffect()
+
     // Dedicated native PDF reader surface when opening PDF documents
     val loadedBook = state.book
     if (loadedBook != null && loadedBook.format == BookFormat.PDF) {
@@ -1492,8 +1495,12 @@ fun ReaderScreen(
                 }
             }
 
-            // Minimal always-on bottom telemetry line when HUD is hidden
+            // Minimal always-on top status bar (Date/Time on left, Signal/Battery on right) & bottom telemetry
             if (!showHud) {
+                ReaderMiniStatusBar(
+                    textColor = surfaceColors.mutedInk,
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)

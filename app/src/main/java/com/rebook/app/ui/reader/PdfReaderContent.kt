@@ -530,7 +530,12 @@ fun PdfReaderContent(
                             translationX = panOffset.x + swipeDragOffsetX,
                             translationY = panOffset.y
                         )
-                        .padding(horizontal = if (isTwoPageSpread) 0.dp else 4.dp, vertical = 4.dp),
+                        .padding(
+                            start = if (isTwoPageSpread) 0.dp else 4.dp,
+                            end = if (isTwoPageSpread) 0.dp else 4.dp,
+                            top = 22.dp,
+                            bottom = 4.dp
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     if (effectiveTwoPage) {
@@ -730,8 +735,12 @@ fun PdfReaderContent(
             }
         }
 
-        // Minimal bottom telemetry when HUD is hidden
+        // Minimal top status bar (Date/Time on left, Signal/Battery on right) & bottom telemetry when HUD is hidden
         if (!showHud && engine != null) {
+            ReaderMiniStatusBar(
+                textColor = surfaceColors.mutedInk,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
             val pageText = if (effectiveTwoPage) {
                 "${currentPage + 1}-${currentPage + 2} / $pageCount"
             } else {
