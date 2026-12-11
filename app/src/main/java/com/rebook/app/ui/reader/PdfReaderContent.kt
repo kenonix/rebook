@@ -155,6 +155,7 @@ fun PdfReaderContent(
     val invertNight = settings.pdfInvertNight
     val zoomLocked = settings.pdfZoomLocked
     val autoCropMargins = settings.pdfAutoCropMargins
+    val cropStrength = settings.pdfCropStrength
     val doubleTapZoom = settings.pdfDoubleTapZoom
     val prefetchPages = settings.pdfPrefetchPages
     val diskCacheEnabled = settings.pdfDiskCacheEnabled
@@ -298,6 +299,7 @@ fun PdfReaderContent(
             pageCount,
             isTwoPageSpread,
             autoCropMargins,
+            cropStrength,
             engineReady,
             activeBaseTargetW,
             prefetchPages,
@@ -312,7 +314,8 @@ fun PdfReaderContent(
                 autoCropMargins = autoCropMargins,
                 targetWidthPx = activeBaseTargetW,
                 prefetchCount = prefetchPages,
-                enableDiskCache = diskCacheEnabled
+                enableDiskCache = diskCacheEnabled,
+                cropStrength = cropStrength
             )
         }
 
@@ -553,6 +556,7 @@ fun PdfReaderContent(
                                         pageIndex = leftPageIndex,
                                         invertNight = invertNight,
                                         autoCropMargins = autoCropMargins,
+                                        cropStrength = cropStrength,
                                         targetWidthPx = effectiveTargetW,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterEnd,
@@ -572,6 +576,7 @@ fun PdfReaderContent(
                                         pageIndex = rightPageIndex,
                                         invertNight = invertNight,
                                         autoCropMargins = autoCropMargins,
+                                        cropStrength = cropStrength,
                                         targetWidthPx = effectiveTargetW,
                                         surfaceColors = surfaceColors,
                                         imageAlignment = Alignment.CenterStart,
@@ -586,6 +591,7 @@ fun PdfReaderContent(
                             pageIndex = currentPage,
                             invertNight = invertNight,
                             autoCropMargins = autoCropMargins,
+                            cropStrength = cropStrength,
                             targetWidthPx = effectiveTargetW,
                             surfaceColors = surfaceColors,
                             imageAlignment = Alignment.Center,
@@ -1122,6 +1128,61 @@ private fun PdfSettingsSheet(
                         onCheckedChange = { v -> onUpdateSettings { it.copy(pdfAutoCropMargins = v) } }
                     )
 
+                    if (settings.pdfAutoCropMargins) {
+                        Column(
+                            modifier = Modifier.padding(top = 2.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = tr("여백 제거 강도", "Crop Aggressiveness"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.foregroundMuted
+                                )
+                                Text(
+                                    text = "${settings.pdfCropStrength}%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.foreground
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    40 to tr("약하게", "Light"),
+                                    70 to tr("보통", "Medium"),
+                                    100 to tr("강하게", "Strong"),
+                                    115 to tr("최대", "Max")
+                                ).forEach { (preset, label) ->
+                                    RebookChip(
+                                        label = label,
+                                        selected = settings.pdfCropStrength == preset,
+                                        onClick = {
+                                            onUpdateSettings { it.copy(pdfCropStrength = preset) }
+                                        }
+                                    )
+                                }
+                            }
+                            Slider(
+                                value = settings.pdfCropStrength.toFloat().coerceIn(20f, 120f),
+                                onValueChange = { raw ->
+                                    val snapped = ((raw / 5f).toInt() * 5).coerceIn(20, 120)
+                                    if (snapped != settings.pdfCropStrength) {
+                                        onUpdateSettings { it.copy(pdfCropStrength = snapped) }
+                                    }
+                                },
+                                valueRange = 20f..120f,
+                                steps = 19,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
                     RebookDivider()
 
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1337,29 +1398,35 @@ private fun FastPdfPageView(
     pageIndex: Int,
     invertNight: Boolean,
     autoCropMargins: Boolean,
+    cropStrength: Int,
     targetWidthPx: Int,
     surfaceColors: ReaderSurfaceColors,
     imageAlignment: Alignment = Alignment.Center,
     roundedCorners: Boolean = true
 ) {
-    var renderedBitmap by remember(engine, pageIndex, autoCropMargins) {
-        mutableStateOf<ImageBitmap?>(engine.getCachedAny(pageIndex, autoCropMargins)?.first)
+    var renderedBitmap by remember(engine, pageIndex, autoCropMargins, cropStrength) {
+        mutableStateOf<ImageBitmap?>(engine.getCachedAny(pageIndex, autoCropMargins, cropStrength)?.first)
     }
 
-    LaunchedEffect(engine, pageIndex, autoCropMargins, targetWidthPx) {
-        val fullHit = engine.getCachedFull(pageIndex, autoCropMargins, minWidthPx = targetWidthPx)
+    LaunchedEffect(engine, pageIndex, autoCropMargins, cropStrength, targetWidthPx) {
+        val fullHit = engine.getCachedFull(pageIndex, autoCropMargins, minWidthPx = targetWidthPx, cropStrength = cropStrength)
         if (fullHit != null) {
             renderedBitmap = fullHit.first
             return@LaunchedEffect
         }
-        if (renderedBitmap == null && !engine.hasDiskCache(pageIndex, autoCropMargins, targetWidthPx)) {
-            engine.renderFastPreview(pageIndex, autoCropMargins)?.let { (fastBmp, _) ->
+        if (renderedBitmap == null && !engine.hasDiskCache(pageIndex, autoCropMargins, targetWidthPx, cropStrength)) {
+            engine.renderFastPreview(pageIndex, autoCropMargins, cropStrength)?.let { (fastBmp, _) ->
                 renderedBitmap = fastBmp
             }
             // Short 50ms settle delay only when we had to rasterize a fresh page from PDFium
             delay(50L)
         }
-        engine.renderFull(pageIndex, targetWidthPx = targetWidthPx, autoCropMargins = autoCropMargins)?.let { (fullBmp, _) ->
+        engine.renderFull(
+            pageIndex = pageIndex,
+            targetWidthPx = targetWidthPx,
+            autoCropMargins = autoCropMargins,
+            cropStrength = cropStrength
+        )?.let { (fullBmp, _) ->
             renderedBitmap = fullBmp
         }
     }

@@ -80,6 +80,7 @@ data class ReaderSettings(
     val pdfZoomLocked: Boolean = false,
     val pdfLockedZoomScale: Float = 1f,
     val pdfAutoCropMargins: Boolean = false,
+    val pdfCropStrength: Int = 100, // 20..120 (%) margin crop aggressiveness
     val pdfDoubleTapZoom: Boolean = true,
     val pdfPrefetchPages: Int = 8, // 4 / 8 / 12 pages to prefetch ahead
     val pdfDiskCacheEnabled: Boolean = true,

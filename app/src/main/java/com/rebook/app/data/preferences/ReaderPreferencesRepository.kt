@@ -68,6 +68,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val PDF_ZOOM_LOCKED = booleanPreferencesKey("pdf_zoom_locked")
         val PDF_LOCKED_ZOOM_SCALE = floatPreferencesKey("pdf_locked_zoom_scale")
         val PDF_AUTO_CROP_MARGINS = booleanPreferencesKey("pdf_auto_crop_margins")
+        val PDF_CROP_STRENGTH = intPreferencesKey("pdf_crop_strength")
         val PDF_DOUBLE_TAP_ZOOM = booleanPreferencesKey("pdf_double_tap_zoom")
         val PDF_PREFETCH_PAGES = intPreferencesKey("pdf_prefetch_pages")
         val PDF_DISK_CACHE_ENABLED = booleanPreferencesKey("pdf_disk_cache_enabled")
@@ -194,6 +195,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
             pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
             pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
+            pdfCropStrength = (prefs[Keys.PDF_CROP_STRENGTH] ?: 100).coerceIn(20, 120),
             pdfDoubleTapZoom = prefs[Keys.PDF_DOUBLE_TAP_ZOOM] ?: true,
             pdfPrefetchPages = prefs[Keys.PDF_PREFETCH_PAGES] ?: 8,
             pdfDiskCacheEnabled = prefs[Keys.PDF_DISK_CACHE_ENABLED] ?: true,
@@ -271,6 +273,7 @@ class ReaderPreferencesRepository(private val context: Context) {
                 pdfZoomLocked = prefs[Keys.PDF_ZOOM_LOCKED] ?: false,
                 pdfLockedZoomScale = prefs[Keys.PDF_LOCKED_ZOOM_SCALE] ?: 1f,
                 pdfAutoCropMargins = prefs[Keys.PDF_AUTO_CROP_MARGINS] ?: false,
+                pdfCropStrength = (prefs[Keys.PDF_CROP_STRENGTH] ?: 100).coerceIn(20, 120),
                 pdfDoubleTapZoom = prefs[Keys.PDF_DOUBLE_TAP_ZOOM] ?: true,
                 pdfPrefetchPages = prefs[Keys.PDF_PREFETCH_PAGES] ?: 8,
                 pdfDiskCacheEnabled = prefs[Keys.PDF_DISK_CACHE_ENABLED] ?: true,
@@ -343,6 +346,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.PDF_ZOOM_LOCKED] = updated.pdfZoomLocked
             prefs[Keys.PDF_LOCKED_ZOOM_SCALE] = updated.pdfLockedZoomScale
             prefs[Keys.PDF_AUTO_CROP_MARGINS] = updated.pdfAutoCropMargins
+            prefs[Keys.PDF_CROP_STRENGTH] = updated.pdfCropStrength.coerceIn(20, 120)
             prefs[Keys.PDF_DOUBLE_TAP_ZOOM] = updated.pdfDoubleTapZoom
             prefs[Keys.PDF_PREFETCH_PAGES] = updated.pdfPrefetchPages
             prefs[Keys.PDF_DISK_CACHE_ENABLED] = updated.pdfDiskCacheEnabled

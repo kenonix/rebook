@@ -65,6 +65,7 @@ class PdfPageCacheEngine(
         val pageIndex: Int,
         val targetWidthPx: Int,
         val autoCropMargins: Boolean,
+        val cropStrength: Int,
         val isFastPreview: Boolean,
         val l2Only: Boolean,
         val priority: Int,
@@ -134,33 +135,44 @@ class PdfPageCacheEngine(
         }
     }
 
-    private fun cacheKey(pageIndex: Int, autoCropMargins: Boolean): Int =
-        if (autoCropMargins) pageIndex + 1_000_000 else pageIndex
+    private fun cropMode(autoCropMargins: Boolean, cropStrength: Int): Int =
+        if (!autoCropMargins) 0 else cropStrength.coerceIn(20, 120)
+
+    private fun cacheKey(pageIndex: Int, autoCropMargins: Boolean, cropStrength: Int = 100): Int =
+        pageIndex + cropMode(autoCropMargins, cropStrength) * 1_000_000
 
     private fun flightKey(
         pageIndex: Int,
         isFast: Boolean,
         l2Only: Boolean,
         autoCropMargins: Boolean,
+        cropStrength: Int,
         targetWidthPx: Int
     ): String {
         val bucket = if (isFast) 0 else (targetWidthPx / 128)
-        return "$pageIndex|$isFast|$l2Only|$autoCropMargins|$bucket"
+        val cm = cropMode(autoCropMargins, cropStrength)
+        return "$pageIndex|$isFast|$l2Only|$cm|$bucket"
     }
 
-    private fun l2FileFor(pageIndex: Int, targetWidthPx: Int, autoCropMargins: Boolean): File {
+    private fun l2FileFor(
+        pageIndex: Int,
+        targetWidthPx: Int,
+        autoCropMargins: Boolean,
+        cropStrength: Int = 100
+    ): File {
         val bucket = (targetWidthPx / 128).coerceAtLeast(1)
-        val cropFlag = if (autoCropMargins) 1 else 0
-        return File(l2CacheDir, "p_${pageIndex}_w${bucket}_c${cropFlag}.jpg")
+        val cm = cropMode(autoCropMargins, cropStrength)
+        return File(l2CacheDir, "p_${pageIndex}_w${bucket}_c${cm}.jpg")
     }
 
     private fun loadFromDiskCache(
         pageIndex: Int,
         targetWidthPx: Int,
-        autoCropMargins: Boolean
+        autoCropMargins: Boolean,
+        cropStrength: Int = 100
     ): Pair<ImageBitmap, Float>? {
         if (!diskCacheEnabled) return null
-        val file = l2FileFor(pageIndex, targetWidthPx, autoCropMargins)
+        val file = l2FileFor(pageIndex, targetWidthPx, autoCropMargins, cropStrength)
         if (!file.exists() || file.length() <= 0L) return null
         return runCatching {
             val opts = BitmapFactory.Options().apply {
@@ -213,11 +225,12 @@ class PdfPageCacheEngine(
     fun hasDiskCache(
         pageIndex: Int,
         autoCropMargins: Boolean = false,
-        targetWidthPx: Int = 1800
+        targetWidthPx: Int = 1800,
+        cropStrength: Int = 100
     ): Boolean {
         if (!diskCacheEnabled) return false
         val clampedW = targetWidthPx.coerceIn(720, 3200)
-        val file = l2FileFor(pageIndex, clampedW, autoCropMargins)
+        val file = l2FileFor(pageIndex, clampedW, autoCropMargins, cropStrength)
         return file.exists() && file.length() > 0L
     }
 
@@ -252,7 +265,7 @@ class PdfPageCacheEngine(
                 } catch (_: InterruptedException) {
                     break
                 }
-                val fk = flightKey(task.pageIndex, task.isFastPreview, task.l2Only, task.autoCropMargins, task.targetWidthPx)
+                val fk = flightKey(task.pageIndex, task.isFastPreview, task.l2Only, task.autoCropMargins, task.cropStrength, task.targetWidthPx)
                 if (closed.get()) {
                     inFlight.remove(fk)
                     task.deferred.complete(null)
@@ -271,12 +284,13 @@ class PdfPageCacheEngine(
                 // L2-only background disk warmup: render straight to disk and recycle without evicting L1 RAM
                 if (task.l2Only) {
                     if (diskCacheEnabled) {
-                        val l2File = l2FileFor(task.pageIndex, task.targetWidthPx, task.autoCropMargins)
+                        val l2File = l2FileFor(task.pageIndex, task.targetWidthPx, task.autoCropMargins, task.cropStrength)
                         if (!l2File.exists() || l2File.length() == 0L) {
                             val bmp = renderRawBitmapOnWorkerThread(
                                 pageIndex = task.pageIndex,
                                 targetWidthPx = task.targetWidthPx,
-                                autoCropMargins = task.autoCropMargins
+                                autoCropMargins = task.autoCropMargins,
+                                cropStrength = task.cropStrength
                             )
                             if (bmp != null) {
                                 saveBitmapToDiskCache(l2File, bmp)
@@ -289,7 +303,7 @@ class PdfPageCacheEngine(
                     continue
                 }
 
-                val k = cacheKey(task.pageIndex, task.autoCropMargins)
+                val k = cacheKey(task.pageIndex, task.autoCropMargins, task.cropStrength)
                 val cached = if (task.isFastPreview) {
                     fullCache.get(k) ?: fastCache.get(k)
                 } else {
@@ -303,7 +317,7 @@ class PdfPageCacheEngine(
 
                 // Check L2 disk cache before invoking PDFium rasterization
                 if (!task.isFastPreview && diskCacheEnabled) {
-                    val diskHit = loadFromDiskCache(task.pageIndex, task.targetWidthPx, task.autoCropMargins)
+                    val diskHit = loadFromDiskCache(task.pageIndex, task.targetWidthPx, task.autoCropMargins, task.cropStrength)
                     if (diskHit != null) {
                         val entry = CachedPage(diskHit.first, diskHit.second, task.targetWidthPx)
                         val existing = fullCache.get(k)
@@ -319,7 +333,8 @@ class PdfPageCacheEngine(
                 val rawBmp = renderRawBitmapOnWorkerThread(
                     pageIndex = task.pageIndex,
                     targetWidthPx = task.targetWidthPx,
-                    autoCropMargins = task.autoCropMargins
+                    autoCropMargins = task.autoCropMargins,
+                    cropStrength = task.cropStrength
                 )
                 val rendered = rawBmp?.let { bmp ->
                     val img = bmp.asImageBitmap()
@@ -337,7 +352,7 @@ class PdfPageCacheEngine(
                             fullCache.put(k, entry)
                         }
                         if (diskCacheEnabled) {
-                            val l2File = l2FileFor(task.pageIndex, task.targetWidthPx, task.autoCropMargins)
+                            val l2File = l2FileFor(task.pageIndex, task.targetWidthPx, task.autoCropMargins, task.cropStrength)
                             if (!l2File.exists() || l2File.length() == 0L) {
                                 engineScope.launch(Dispatchers.IO) {
                                     saveBitmapToDiskCache(l2File, rawBmp)
@@ -361,31 +376,38 @@ class PdfPageCacheEngine(
     fun getCachedFull(
         pageIndex: Int,
         autoCropMargins: Boolean = false,
-        minWidthPx: Int = 0
+        minWidthPx: Int = 0,
+        cropStrength: Int = 100
     ): Pair<ImageBitmap, Float>? {
-        val hit = fullCache.get(cacheKey(pageIndex, autoCropMargins)) ?: return null
+        val hit = fullCache.get(cacheKey(pageIndex, autoCropMargins, cropStrength)) ?: return null
         if (minWidthPx > 0 && hit.renderedWidthPx < (minWidthPx * 0.92f).toInt()) return null
         return hit.bitmap to hit.aspectRatio
     }
 
-    fun getCachedAny(pageIndex: Int, autoCropMargins: Boolean = false): Pair<ImageBitmap, Float>? {
-        val k = cacheKey(pageIndex, autoCropMargins)
+    fun getCachedAny(
+        pageIndex: Int,
+        autoCropMargins: Boolean = false,
+        cropStrength: Int = 100
+    ): Pair<ImageBitmap, Float>? {
+        val k = cacheKey(pageIndex, autoCropMargins, cropStrength)
         val hit = fullCache.get(k) ?: fastCache.get(k) ?: return null
         return hit.bitmap to hit.aspectRatio
     }
 
     suspend fun renderFastPreview(
         pageIndex: Int,
-        autoCropMargins: Boolean = false
+        autoCropMargins: Boolean = false,
+        cropStrength: Int = 100
     ): Pair<ImageBitmap, Float>? {
         if (closed.get() || pageIndex !in 0 until pageCount) return null
-        val k = cacheKey(pageIndex, autoCropMargins)
+        val k = cacheKey(pageIndex, autoCropMargins, cropStrength)
         fullCache.get(k)?.let { return it.bitmap to it.aspectRatio }
         fastCache.get(k)?.let { return it.bitmap to it.aspectRatio }
         return enqueueRender(
             pageIndex = pageIndex,
             targetWidthPx = 640,
             autoCropMargins = autoCropMargins,
+            cropStrength = cropStrength,
             isFastPreview = true,
             l2Only = false,
             priority = PRIORITY_FAST_VISIBLE,
@@ -396,15 +418,17 @@ class PdfPageCacheEngine(
     suspend fun renderFull(
         pageIndex: Int,
         targetWidthPx: Int = 1800,
-        autoCropMargins: Boolean = false
+        autoCropMargins: Boolean = false,
+        cropStrength: Int = 100
     ): Pair<ImageBitmap, Float>? {
         if (closed.get() || pageIndex !in 0 until pageCount) return null
         val clampedW = targetWidthPx.coerceIn(720, 3200)
-        getCachedFull(pageIndex, autoCropMargins, clampedW)?.let { return it }
+        getCachedFull(pageIndex, autoCropMargins, clampedW, cropStrength)?.let { return it }
         return enqueueRender(
             pageIndex = pageIndex,
             targetWidthPx = clampedW,
             autoCropMargins = autoCropMargins,
+            cropStrength = cropStrength,
             isFastPreview = false,
             l2Only = false,
             priority = PRIORITY_FULL_VISIBLE,
@@ -416,12 +440,13 @@ class PdfPageCacheEngine(
         pageIndex: Int,
         targetWidthPx: Int,
         autoCropMargins: Boolean,
+        cropStrength: Int,
         isFastPreview: Boolean,
         l2Only: Boolean,
         priority: Int,
         generation: Long
     ): Pair<ImageBitmap, Float>? {
-        val fk = flightKey(pageIndex, isFastPreview, l2Only, autoCropMargins, targetWidthPx)
+        val fk = flightKey(pageIndex, isFastPreview, l2Only, autoCropMargins, cropStrength, targetWidthPx)
         inFlight[fk]?.let { existing ->
             return existing.await()
         }
@@ -435,6 +460,7 @@ class PdfPageCacheEngine(
                 pageIndex = pageIndex,
                 targetWidthPx = targetWidthPx,
                 autoCropMargins = autoCropMargins,
+                cropStrength = cropStrength,
                 isFastPreview = isFastPreview,
                 l2Only = l2Only,
                 priority = priority,
@@ -456,7 +482,8 @@ class PdfPageCacheEngine(
         autoCropMargins: Boolean = false,
         targetWidthPx: Int = if (isTwoPageSpread) 1440 else 1800,
         prefetchCount: Int = 6,
-        enableDiskCache: Boolean = true
+        enableDiskCache: Boolean = true,
+        cropStrength: Int = 100
     ) {
         if (closed.get() || pageCount <= 0) return
         diskCacheEnabled = enableDiskCache
@@ -469,7 +496,14 @@ class PdfPageCacheEngine(
         queue.removeIf { task ->
             if (task.priority >= PRIORITY_PREFETCH) {
                 inFlight.remove(
-                    flightKey(task.pageIndex, task.isFastPreview, task.l2Only, task.autoCropMargins, task.targetWidthPx)
+                    flightKey(
+                        task.pageIndex,
+                        task.isFastPreview,
+                        task.l2Only,
+                        task.autoCropMargins,
+                        task.cropStrength,
+                        task.targetWidthPx
+                    )
                 )
                 task.deferred.complete(null)
                 true
@@ -520,15 +554,15 @@ class PdfPageCacheEngine(
 
         val l1Targets = l1Offsets
             .map { currentPage + it }
-            .filter { it in 0 until pageCount && getCachedFull(it, autoCropMargins, clampedW) == null }
+            .filter { it in 0 until pageCount && getCachedFull(it, autoCropMargins, clampedW, cropStrength) == null }
             .distinct()
 
         val l2Targets = l2Offsets
             .map { currentPage + it }
             .filter { page ->
                 page in 0 until pageCount &&
-                    getCachedFull(page, autoCropMargins, clampedW) == null &&
-                    !l2FileFor(page, clampedW, autoCropMargins).let { it.exists() && it.length() > 0L }
+                    getCachedFull(page, autoCropMargins, clampedW, cropStrength) == null &&
+                    !l2FileFor(page, clampedW, autoCropMargins, cropStrength).let { it.exists() && it.length() > 0L }
             }
             .distinct()
 
@@ -538,11 +572,12 @@ class PdfPageCacheEngine(
             delay(50L)
             for (targetPage in l1Targets) {
                 if (!isActive || closed.get() || navGeneration.get() != gen) break
-                if (getCachedFull(targetPage, autoCropMargins, clampedW) == null) {
+                if (getCachedFull(targetPage, autoCropMargins, clampedW, cropStrength) == null) {
                     enqueueRender(
                         pageIndex = targetPage,
                         targetWidthPx = clampedW,
                         autoCropMargins = autoCropMargins,
+                        cropStrength = cropStrength,
                         isFastPreview = false,
                         l2Only = false,
                         priority = PRIORITY_PREFETCH,
@@ -555,19 +590,20 @@ class PdfPageCacheEngine(
             for (off in touchOffsets) {
                 val p = currentPage + off
                 if (p in 0 until pageCount) {
-                    fullCache.get(cacheKey(p, autoCropMargins))
+                    fullCache.get(cacheKey(p, autoCropMargins, cropStrength))
                 }
             }
             if (enableDiskCache && l2Targets.isNotEmpty()) {
                 delay(100L)
                 for (targetPage in l2Targets) {
                     if (!isActive || closed.get() || navGeneration.get() != gen) break
-                    val l2File = l2FileFor(targetPage, clampedW, autoCropMargins)
+                    val l2File = l2FileFor(targetPage, clampedW, autoCropMargins, cropStrength)
                     if (!l2File.exists() || l2File.length() == 0L) {
                         enqueueRender(
                             pageIndex = targetPage,
                             targetWidthPx = clampedW,
                             autoCropMargins = autoCropMargins,
+                            cropStrength = cropStrength,
                             isFastPreview = false,
                             l2Only = true,
                             priority = PRIORITY_L2_PREFETCH,
@@ -582,7 +618,8 @@ class PdfPageCacheEngine(
     private fun renderRawBitmapOnWorkerThread(
         pageIndex: Int,
         targetWidthPx: Int,
-        autoCropMargins: Boolean
+        autoCropMargins: Boolean,
+        cropStrength: Int = 100
     ): Bitmap? {
         val activeRenderer = renderer ?: return null
         if (pageIndex !in 0 until pageCount) return null
@@ -603,6 +640,8 @@ class PdfPageCacheEngine(
                 page.render(finalBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
                 if (autoCropMargins && finalBmp.width >= 32 && finalBmp.height >= 32) {
+                    val strength = cropStrength.coerceIn(20, 120)
+                    val whiteThresh = if (strength > 100) 234u else 242u
                     val buf = ByteBuffer.allocate(finalBmp.byteCount)
                     finalBmp.copyPixelsToBuffer(buf)
                     val bounds = runCatching {
@@ -611,14 +650,39 @@ class PdfPageCacheEngine(
                             finalBmp.width.toUInt(),
                             finalBmp.height.toUInt(),
                             4u,
-                            242u
+                            whiteThresh
                         )
                     }.getOrNull()
                     if (bounds != null) {
-                        val left = bounds.left.toInt().coerceIn(0, finalBmp.width - 1)
-                        val top = bounds.top.toInt().coerceIn(0, finalBmp.height - 1)
-                        val cropW = (bounds.right.toInt() - left + 1).coerceIn(16, finalBmp.width - left)
-                        val cropH = (bounds.bottom.toInt() - top + 1).coerceIn(16, finalBmp.height - top)
+                        val detLeft = bounds.left.toInt().coerceIn(0, finalBmp.width - 1)
+                        val detTop = bounds.top.toInt().coerceIn(0, finalBmp.height - 1)
+                        val detRight = bounds.right.toInt().coerceIn(detLeft, finalBmp.width - 1)
+                        val detBottom = bounds.bottom.toInt().coerceIn(detTop, finalBmp.height - 1)
+
+                        val left: Int
+                        val top: Int
+                        val right: Int
+                        val bottom: Int
+                        if (strength <= 100) {
+                            val factor = strength / 100f
+                            val rightMargin = (finalBmp.width - 1) - detRight
+                            val bottomMargin = (finalBmp.height - 1) - detBottom
+                            left = (detLeft * factor).toInt().coerceIn(0, finalBmp.width - 17)
+                            top = (detTop * factor).toInt().coerceIn(0, finalBmp.height - 17)
+                            right = ((finalBmp.width - 1) - (rightMargin * factor).toInt()).coerceIn(left + 16, finalBmp.width - 1)
+                            bottom = ((finalBmp.height - 1) - (bottomMargin * factor).toInt()).coerceIn(top + 16, finalBmp.height - 1)
+                        } else {
+                            // >100% trims into the default ~2.2% Rust safety padding for ultra-tight margins
+                            val extraRatio = ((strength - 100) / 20f).coerceIn(0f, 1f)
+                            val extraX = (finalBmp.width * 0.022f * extraRatio).toInt()
+                            val extraY = (finalBmp.height * 0.022f * extraRatio).toInt()
+                            left = (detLeft + extraX).coerceIn(0, finalBmp.width - 17)
+                            top = (detTop + extraY).coerceIn(0, finalBmp.height - 17)
+                            right = (detRight - extraX).coerceIn(left + 16, finalBmp.width - 1)
+                            bottom = (detBottom - extraY).coerceIn(top + 16, finalBmp.height - 1)
+                        }
+                        val cropW = (right - left + 1).coerceIn(16, finalBmp.width - left)
+                        val cropH = (bottom - top + 1).coerceIn(16, finalBmp.height - top)
                         if (cropW < finalBmp.width - 12 || cropH < finalBmp.height - 12) {
                             val cropped = Bitmap.createBitmap(finalBmp, left, top, cropW, cropH)
                             finalBmp.recycle()
