@@ -2075,26 +2075,53 @@ fn verify_epub_file_handle(mut file: File) -> (u64, Option<String>) {
     (size, None)
 }
 
+/// Reads into `buf` in a loop until `buf` is full or true EOF (0 bytes) is reached,
+/// preventing POSIX/FUSE/SAF short-read false positives on Android `content://` FDs.
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> usize {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(k) => total += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    total
+}
+
 fn verify_pdf_file_handle(mut file: File) -> (u64, Option<String>) {
     use std::io::{Seek, SeekFrom};
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Prefer lseek(SEEK_END) over fstat metadata: Android SAF/FUSE FDs can cache stale st_size after overwrite
+    let size = file
+        .seek(SeekFrom::End(0))
+        .ok()
+        .filter(|&s| s > 0)
+        .unwrap_or_else(|| file.metadata().map(|m| m.len()).unwrap_or(0));
     if size < 16 {
         return (size, Some("빈 파일 또는 너무 작은 PDF".to_string()));
     }
-    let mut header = [0u8; 8];
-    if file.seek(SeekFrom::Start(0)).is_err() || file.read(&mut header).unwrap_or(0) < 5 {
+    let mut header = [0u8; 1024];
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return (size, Some("PDF 헤더 탐색 실패".to_string()));
+    }
+    let hdr_n = read_up_to(&mut file, &mut header);
+    if hdr_n < 5 {
         return (size, Some("PDF 헤더 읽기 실패".to_string()));
     }
-    if &header[..5] != b"%PDF-" {
+    // PDF spec allows %PDF- header anywhere within the first 1024 bytes
+    let has_pdf_header = header[..hdr_n].windows(5).any(|w| w == b"%PDF-");
+    if !has_pdf_header {
         return (size, Some("PDF 헤더 손상 (%PDF- 시그니처 없음)".to_string()));
     }
-    // Check trailing 8KB for %%EOF marker
-    let tail_len = size.min(8192);
-    if file.seek(SeekFrom::End(-(tail_len as i64))).is_err() {
+    // Check trailing 32KB for %%EOF marker using short-read-safe loop
+    let tail_len = size.min(32768);
+    let tail_start = size.saturating_sub(tail_len);
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
         return (size, Some("PDF 끝부분 탐색 실패".to_string()));
     }
     let mut tail = vec![0u8; tail_len as usize];
-    let n = file.read(&mut tail).unwrap_or(0);
+    let n = read_up_to(&mut file, &mut tail);
     let tail_slice = &tail[..n];
     let has_eof = tail_slice.windows(5).any(|w| w == b"%%EOF");
     if !has_eof {
@@ -2105,14 +2132,18 @@ fn verify_pdf_file_handle(mut file: File) -> (u64, Option<String>) {
 
 fn verify_text_file_handle(mut file: File) -> (u64, Option<String>) {
     use std::io::{Seek, SeekFrom};
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let size = file
+        .seek(SeekFrom::End(0))
+        .ok()
+        .filter(|&s| s > 0)
+        .unwrap_or_else(|| file.metadata().map(|m| m.len()).unwrap_or(0));
     if size == 0 {
         return (0, Some("텍스트 파일이 비어 있음".to_string()));
     }
     let _ = file.seek(SeekFrom::Start(0));
     let sample_len = size.min(8192) as usize;
     let mut sample = vec![0u8; sample_len];
-    let n = file.read(&mut sample).unwrap_or(0);
+    let n = read_up_to(&mut file, &mut sample);
     if n == 0 {
         return (size, Some("텍스트 파일 읽기 실패".to_string()));
     }

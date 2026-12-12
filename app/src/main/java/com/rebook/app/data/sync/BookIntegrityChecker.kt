@@ -222,6 +222,24 @@ class BookIntegrityChecker(
         }
     }
 
+    private fun verifyPdfWithAndroidRenderer(sourceUri: String): Boolean {
+        return runCatching {
+            val pfd = if (sourceUri.startsWith("content://")) {
+                context.contentResolver.openFileDescriptor(Uri.parse(sourceUri), "r")
+            } else {
+                val path = if (sourceUri.startsWith("file://")) Uri.parse(sourceUri).path else sourceUri
+                if (!path.isNullOrBlank() && File(path).isFile) {
+                    ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+                } else null
+            } ?: return@runCatching false
+            pfd.use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    renderer.pageCount > 0
+                }
+            }
+        }.getOrDefault(false)
+    }
+
     private fun verifyPdfDeep(file: File): String? {
         return try {
             val header = ByteArray(5)
@@ -361,7 +379,14 @@ class BookIntegrityChecker(
                     if (nativeResults != null) {
                         for (res in nativeResults) {
                             val b = bookById[res.bookId] ?: continue
-                            val err = res.errorReason
+                            var err = res.errorReason
+                            // Secondary PdfRenderer cross-check prevents false-positive %%EOF errors on valid PDFs
+                            if (err != null && b.format.equals("PDF", ignoreCase = true) && !b.sourceUri.isNullOrBlank()) {
+                                val pdfOpensCleanly = verifyPdfWithAndroidRenderer(b.sourceUri)
+                                if (pdfOpensCleanly) {
+                                    err = null
+                                }
+                            }
                             if (err != null) {
                                 issues.add(
                                     IntegrityIssue(
@@ -694,6 +719,7 @@ class BookIntegrityChecker(
                         BufferedInputStream(FileInputStream(healthyFile), IO_BUFFER).use { bis ->
                             bis.copyTo(bos, IO_BUFFER)
                         }
+                        bos.flush()
                     }
                 } != null
             }.getOrDefault(false)
