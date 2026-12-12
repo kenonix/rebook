@@ -1182,88 +1182,315 @@ class SftpSyncManager(
             val safLock = Any()
 
             val workers = config.parallelWorkers.coerceIn(1, 6)
-            val effWorkers = minOf(workers, targets.size)
             val total = targets.size
-            val nextIdx = AtomicInteger(0)
             val doneCount = AtomicInteger(0)
             val repairedFromLocalCount = AtomicInteger(0)
             val repairedBySalvageCount = AtomicInteger(0)
             val healthyCount = AtomicInteger(0)
             val remainingCorrupted = Collections.synchronizedList(mutableListOf<CorruptedBookEntry>())
 
-            _status.value = _status.value.copy(
-                isRunning = true,
-                phaseMessage = "서버 책 무결성 검사·로컬 복구 중 (0/${total}, ${effWorkers}워커)…",
-                progressFraction = 0f
+            val chunkSize = 24
+            data class StagedRemote(
+                val idx: Int,
+                val remote: RemoteFileEntry,
+                val stageFile: File,
+                var downloadError: String? = null
+            )
+            data class RepairUploadJob(
+                val remote: RemoteFileEntry,
+                val replacementFile: File,
+                val sourceKind: String, // "local" | "salvage"
+                val originalReason: String,
+                val originalActualSize: Long
             )
 
-            coroutineScope {
-                (0 until effWorkers).map { workerId ->
-                    async(Dispatchers.IO) {
-                        var wSession: Session? = null
-                        var wSftp: ChannelSftp? = null
-                        try {
-                            val pair = openSftpSession(config)
-                            wSession = pair.first
-                            wSftp = pair.second
+            for (chunk in targets.chunked(chunkSize)) {
+                val stagedList = Collections.synchronizedList(mutableListOf<StagedRemote>())
+                val chunkTotal = chunk.size
+                val dlIdx = AtomicInteger(0)
+                val effDlWorkers = minOf(workers, chunkTotal)
 
-                            while (true) {
-                                val i = nextIdx.getAndIncrement()
-                                if (i >= total) break
-                                val remote = targets[i]
-                                val stageFile = File.createTempFile("rebook_chk_${workerId}_", ".tmp", context.cacheDir)
-                                var healthyReplacement: File? = null
-                                var replacedSource: String? = null
-                                try {
-                                    wSftp.get(remote.fullPath).use { input ->
-                                        BufferedOutputStream(FileOutputStream(stageFile), IO_BUFFER_BYTES).use { bos ->
-                                            input.copyTo(bos, IO_BUFFER_BYTES)
+                // Stage 1: Parallel SFTP download for current chunk
+                _status.value = SftpSyncStatus(
+                    isRunning = true,
+                    phaseMessage = "병렬 다운로드 중 (${doneCount.get()}/${total}, ${effDlWorkers}워커)…",
+                    progressFraction = doneCount.get().toFloat() / total.coerceAtLeast(1),
+                    corruptedFiles = remainingCorrupted.toList()
+                )
+                coroutineScope {
+                    (0 until effDlWorkers).map { workerId ->
+                        async(Dispatchers.IO) {
+                            var wSession: Session? = null
+                            var wSftp: ChannelSftp? = null
+                            try {
+                                val pair = openSftpSession(config)
+                                wSession = pair.first
+                                wSftp = pair.second
+                                while (true) {
+                                    val ci = dlIdx.getAndIncrement()
+                                    if (ci >= chunkTotal) break
+                                    val remote = chunk[ci]
+                                    val stageFile = File.createTempFile("rebook_chk_${workerId}_", ".tmp", context.cacheDir)
+                                    val item = StagedRemote(ci, remote, stageFile)
+                                    try {
+                                        wSftp.get(remote.fullPath).use { input ->
+                                            BufferedOutputStream(FileOutputStream(stageFile), IO_BUFFER_BYTES).use { bos ->
+                                                input.copyTo(bos, IO_BUFFER_BYTES)
+                                            }
                                         }
+                                    } catch (t: Throwable) {
+                                        item.downloadError = "다운로드 오류: ${t.message ?: t.javaClass.simpleName}"
                                     }
+                                    stagedList.add(item)
+                                }
+                            } finally {
+                                runCatching { wSftp?.disconnect() }
+                                runCatching { wSession?.disconnect() }
+                            }
+                        }
+                    }.awaitAll()
+                }
 
-                                    val corruptReason = verifyBookFileIntegrity(stageFile, remote.fileName, remote.size)
-                                    if (corruptReason == null) {
-                                        healthyCount.incrementAndGet()
-                                    } else {
-                                        // 1) Try healthy local copy from library first
-                                        val localBook = localByName[remote.fileName.lowercase(Locale.US)]
-                                        if (localBook != null && !localBook.sourceUri.isNullOrBlank()) {
-                                            val localTmp = File.createTempFile("rebook_loc_${workerId}_", ".tmp", context.cacheDir)
-                                            val copied = runCatching {
-                                                openLocalBookInputStream(localBook.sourceUri)?.use { ins ->
-                                                    BufferedOutputStream(FileOutputStream(localTmp), IO_BUFFER_BYTES).use { bos ->
-                                                        ins.copyTo(bos, IO_BUFFER_BYTES)
-                                                    }
-                                                } != null
-                                            }.getOrDefault(false)
-                                            if (copied && localTmp.length() > 0L &&
-                                                verifyBookFileIntegrity(localTmp, remote.fileName, localTmp.length()) == null
-                                            ) {
-                                                healthyReplacement = localTmp
-                                                replacedSource = "local"
-                                            } else {
-                                                runCatching { localTmp.delete() }
-                                            }
-                                        }
+                // Stage 2: Rust + Rayon multi-threaded batch integrity verification across all CPU cores
+                _status.value = SftpSyncStatus(
+                    isRunning = true,
+                    phaseMessage = "Rust 멀티스레드 무결성 일괄 검사 중 (${doneCount.get()}/${total})…",
+                    progressFraction = doneCount.get().toFloat() / total.coerceAtLeast(1),
+                    corruptedFiles = remainingCorrupted.toList()
+                )
+                val stagedById = stagedList.associateBy { it.idx.toLong() }
+                val verifyTasks = ArrayList<uniffi.rebook_core.NativeIntegrityTask>(stagedList.size)
+                val preErrors = HashMap<Long, String>()
+                for (item in stagedList) {
+                    val id = item.idx.toLong()
+                    if (item.downloadError != null) {
+                        preErrors[id] = item.downloadError!!
+                    } else if (!item.stageFile.isFile || item.stageFile.length() <= 0L) {
+                        preErrors[id] = "빈 파일(0 바이트)"
+                    } else if (item.remote.size > 0L && item.stageFile.length() != item.remote.size) {
+                        preErrors[id] = "전송 크기 불일치 (실제 ${item.stageFile.length()}B != 서버 ${item.remote.size}B)"
+                    } else {
+                        val ext = item.remote.fileName.substringAfterLast('.', "").lowercase(Locale.US)
+                        verifyTasks.add(
+                            uniffi.rebook_core.NativeIntegrityTask(
+                                bookId = id,
+                                fd = -1,
+                                filePath = item.stageFile.absolutePath,
+                                format = ext
+                            )
+                        )
+                    }
+                }
 
-                                        // 2) If no healthy local copy, attempt local Rust EPUB salvage
-                                        val ext = remote.fileName.substringAfterLast('.', "").lowercase(Locale.US)
-                                        if (healthyReplacement == null && ext == "epub") {
-                                            val salvaged = trySalvageEpubLocal(stageFile)
-                                            if (salvaged != null) {
-                                                healthyReplacement = salvaged
-                                                replacedSource = "salvage"
-                                            }
-                                        }
+                val verifyResultById = HashMap<Long, String?>()
+                if (verifyTasks.isNotEmpty()) {
+                    val nativeResults = runCatching {
+                        uniffi.rebook_core.verifyBooksBatchNative(verifyTasks)
+                    }.getOrNull()
+                    if (nativeResults != null) {
+                        nativeResults.forEach { res -> verifyResultById[res.bookId] = res.errorReason }
+                    } else {
+                        verifyTasks.forEach { task ->
+                            val st = stagedById[task.bookId] ?: return@forEach
+                            verifyResultById[task.bookId] = verifyBookFileIntegrity(st.stageFile, st.remote.fileName, st.remote.size)
+                        }
+                    }
+                }
 
-                                        val replacement = healthyReplacement
-                                        if (replacement != null && replacement.isFile && replacement.length() > 0L) {
-                                            // Backup original corrupted remote file first (non-destructive)
+                // Partition healthy vs corrupted
+                val corruptedInChunk = mutableListOf<Pair<StagedRemote, String>>()
+                for (item in stagedList) {
+                    val id = item.idx.toLong()
+                    val reason = preErrors[id] ?: verifyResultById[id]
+                    if (reason == null) {
+                        healthyCount.incrementAndGet()
+                        doneCount.incrementAndGet()
+                    } else {
+                        corruptedInChunk.add(item to reason)
+                    }
+                }
+
+                // Stage 3: Check local healthy copies in batch + Rust Rayon multi-threaded EPUB salvage batch
+                val uploadJobs = mutableListOf<RepairUploadJob>()
+                val localCandidates = HashMap<Long, Pair<StagedRemote, File>>()
+                val localVerifyTasks = ArrayList<uniffi.rebook_core.NativeIntegrityTask>()
+                val corruptedReasonMap = corruptedInChunk.associate { it.first.idx.toLong() to it.second }
+
+                for ((item, _) in corruptedInChunk) {
+                    val localBook = localByName[item.remote.fileName.lowercase(Locale.US)]
+                    if (localBook != null && !localBook.sourceUri.isNullOrBlank()) {
+                        val localTmp = File.createTempFile("rebook_loc_${item.idx}_", ".tmp", context.cacheDir)
+                        val copied = runCatching {
+                            openLocalBookInputStream(localBook.sourceUri)?.use { ins ->
+                                BufferedOutputStream(FileOutputStream(localTmp), IO_BUFFER_BYTES).use { bos ->
+                                    ins.copyTo(bos, IO_BUFFER_BYTES)
+                                }
+                            } != null
+                        }.getOrDefault(false)
+                        if (copied && localTmp.length() > 0L) {
+                            val id = item.idx.toLong()
+                            localCandidates[id] = item to localTmp
+                            val ext = item.remote.fileName.substringAfterLast('.', "").lowercase(Locale.US)
+                            localVerifyTasks.add(
+                                uniffi.rebook_core.NativeIntegrityTask(
+                                    bookId = id,
+                                    fd = -1,
+                                    filePath = localTmp.absolutePath,
+                                    format = ext
+                                )
+                            )
+                        } else {
+                            runCatching { localTmp.delete() }
+                        }
+                    }
+                }
+
+                val resolvedFromLocalIds = HashSet<Long>()
+                if (localVerifyTasks.isNotEmpty()) {
+                    val localVerifyResults = runCatching {
+                        uniffi.rebook_core.verifyBooksBatchNative(localVerifyTasks)
+                    }.getOrNull()
+                    val localErrMap = HashMap<Long, String?>()
+                    if (localVerifyResults != null) {
+                        localVerifyResults.forEach { localErrMap[it.bookId] = it.errorReason }
+                    } else {
+                        localVerifyTasks.forEach { t ->
+                            val (st, lf) = localCandidates[t.bookId] ?: return@forEach
+                            localErrMap[t.bookId] = verifyBookFileIntegrity(lf, st.remote.fileName, lf.length())
+                        }
+                    }
+                    for ((id, pair) in localCandidates) {
+                        val (st, lf) = pair
+                        if (localErrMap[id] == null) {
+                            resolvedFromLocalIds.add(id)
+                            uploadJobs.add(
+                                RepairUploadJob(
+                                    remote = st.remote,
+                                    replacementFile = lf,
+                                    sourceKind = "local",
+                                    originalReason = corruptedReasonMap[id].orEmpty(),
+                                    originalActualSize = st.stageFile.length()
+                                )
+                            )
+                        } else {
+                            runCatching { lf.delete() }
+                        }
+                    }
+                }
+
+                // Batch-salvage all remaining corrupted EPUBs in parallel using Rust + Rayon!
+                val salvageTasks = ArrayList<uniffi.rebook_core.NativeSalvageTask>()
+                val salvageOutFiles = HashMap<Long, Pair<StagedRemote, File>>()
+                for ((item, reason) in corruptedInChunk) {
+                    val id = item.idx.toLong()
+                    if (id in resolvedFromLocalIds) continue
+                    val ext = item.remote.fileName.substringAfterLast('.', "").lowercase(Locale.US)
+                    if (ext == "epub" && item.downloadError == null && item.stageFile.isFile && item.stageFile.length() > 0L) {
+                        val outFile = File.createTempFile("rebook_salvage_${item.idx}_", ".epub", context.cacheDir)
+                        salvageOutFiles[id] = item to outFile
+                        salvageTasks.add(
+                            uniffi.rebook_core.NativeSalvageTask(
+                                taskId = id,
+                                srcPath = item.stageFile.absolutePath,
+                                outPath = outFile.absolutePath
+                            )
+                        )
+                    } else {
+                        remainingCorrupted.add(
+                            CorruptedBookEntry(
+                                relPath = item.remote.relPath,
+                                fileName = item.remote.fileName,
+                                expectedSize = item.remote.size,
+                                actualSize = item.stageFile.length(),
+                                reason = "복구 불가 (${ext.uppercase(Locale.US)} · $reason)"
+                            )
+                        )
+                        doneCount.incrementAndGet()
+                    }
+                }
+
+                if (salvageTasks.isNotEmpty()) {
+                    _status.value = SftpSyncStatus(
+                        isRunning = true,
+                        phaseMessage = "Rust 멀티스레드 EPUB 병렬 복구 중 (${salvageTasks.size}권)…",
+                        progressFraction = doneCount.get().toFloat() / total.coerceAtLeast(1),
+                        corruptedFiles = remainingCorrupted.toList()
+                    )
+                    val salvageResults = runCatching {
+                        uniffi.rebook_core.salvageEpubsBatchNative(salvageTasks)
+                    }.getOrNull()
+                    val salvageOkMap = HashMap<Long, Boolean>()
+                    if (salvageResults != null) {
+                        salvageResults.forEach { salvageOkMap[it.taskId] = it.success }
+                    } else {
+                        // Fallback if native call unavailable
+                        for ((id, pair) in salvageOutFiles) {
+                            val (st, outFile) = pair
+                            runCatching { outFile.delete() }
+                            val fb = trySalvageEpubLocal(st.stageFile)
+                            if (fb != null) {
+                                salvageOutFiles[id] = st to fb
+                                salvageOkMap[id] = true
+                            } else {
+                                salvageOkMap[id] = false
+                            }
+                        }
+                    }
+
+                    for ((id, pair) in salvageOutFiles) {
+                        val (st, outFile) = pair
+                        val ok = salvageOkMap[id] == true && outFile.isFile && outFile.length() > 0L
+                        if (ok) {
+                            uploadJobs.add(
+                                RepairUploadJob(
+                                    remote = st.remote,
+                                    replacementFile = outFile,
+                                    sourceKind = "salvage",
+                                    originalReason = corruptedReasonMap[id].orEmpty(),
+                                    originalActualSize = st.stageFile.length()
+                                )
+                            )
+                        } else {
+                            runCatching { outFile.delete() }
+                            remainingCorrupted.add(
+                                CorruptedBookEntry(
+                                    relPath = st.remote.relPath,
+                                    fileName = st.remote.fileName,
+                                    expectedSize = st.remote.size,
+                                    actualSize = st.stageFile.length(),
+                                    reason = "로컬 EPUB 복구 불가 (${corruptedReasonMap[id].orEmpty()})"
+                                )
+                            )
+                            doneCount.incrementAndGet()
+                        }
+                    }
+                }
+
+                // Stage 4: Parallel SFTP backup + atomic upload of all repaired files
+                if (uploadJobs.isNotEmpty()) {
+                    val upTotal = uploadJobs.size
+                    val upIdx = AtomicInteger(0)
+                    val effUpWorkers = minOf(workers, upTotal)
+                    coroutineScope {
+                        (0 until effUpWorkers).map { _ ->
+                            async(Dispatchers.IO) {
+                                var wSession: Session? = null
+                                var wSftp: ChannelSftp? = null
+                                try {
+                                    val pair = openSftpSession(config)
+                                    wSession = pair.first
+                                    wSftp = pair.second
+                                    while (true) {
+                                        val ui = upIdx.getAndIncrement()
+                                        if (ui >= upTotal) break
+                                        val job = uploadJobs[ui]
+                                        val remote = job.remote
+                                        val replacement = job.replacementFile
+                                        try {
                                             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                                             val backupPath = joinRemote(backupRoot, "${stamp}_${remote.fileName}")
                                             runCatching { wSftp.rename(remote.fullPath, backupPath) }
 
-                                            // Atomic upload via .part -> verify size -> rename
                                             val partRemotePath = "${remote.fullPath}.part"
                                             BufferedInputStream(FileInputStream(replacement), IO_BUFFER_BYTES).use { bis ->
                                                 wSftp.put(bis, partRemotePath)
@@ -1272,14 +1499,13 @@ class SftpSyncManager(
                                             if (uploadedSize == replacement.length()) {
                                                 runCatching { wSftp.rm(remote.fullPath) }
                                                 wSftp.rename(partRemotePath, remote.fullPath)
-                                                if (replacedSource == "local") {
+                                                if (job.sourceKind == "local") {
                                                     repairedFromLocalCount.incrementAndGet()
                                                 } else {
                                                     repairedBySalvageCount.incrementAndGet()
                                                 }
 
-                                                // Also save salvaged healthy copy locally and register in library
-                                                if (replacedSource == "salvage") {
+                                                if (job.sourceKind == "salvage") {
                                                     val targetUri: Uri? = if (safRoot != null) {
                                                         val targetDir = ensureSafSubDir(safRoot, remote.folderPath, safDirCache, safLock)
                                                         val docFile = synchronized(safLock) {
@@ -1325,56 +1551,43 @@ class SftpSyncManager(
                                                         relPath = remote.relPath,
                                                         fileName = remote.fileName,
                                                         expectedSize = remote.size,
-                                                        actualSize = stageFile.length(),
-                                                        reason = "복구 업로드 검증 실패 ($corruptReason)"
+                                                        actualSize = job.originalActualSize,
+                                                        reason = "복구 업로드 검증 실패 (${job.originalReason})"
                                                     )
                                                 )
                                             }
-                                        } else {
-                                            val detail = if (ext == "epub") {
-                                                "로컬 EPUB 복구 불가 ($corruptReason)"
-                                            } else {
-                                                "복구 불가 (${ext.uppercase(Locale.US)} · $corruptReason)"
-                                            }
+                                        } catch (t: Throwable) {
                                             remainingCorrupted.add(
                                                 CorruptedBookEntry(
                                                     relPath = remote.relPath,
                                                     fileName = remote.fileName,
                                                     expectedSize = remote.size,
-                                                    actualSize = stageFile.length(),
-                                                    reason = detail
+                                                    actualSize = job.originalActualSize,
+                                                    reason = "업로드 오류: ${t.message ?: t.javaClass.simpleName}"
                                                 )
+                                            )
+                                        } finally {
+                                            runCatching { replacement.delete() }
+                                            val done = doneCount.incrementAndGet()
+                                            _status.value = SftpSyncStatus(
+                                                isRunning = true,
+                                                phaseMessage = "복구본 서버 업로드 (${done}/${total}): ${remote.fileName}",
+                                                progressFraction = done.toFloat() / total.coerceAtLeast(1),
+                                                corruptedFiles = remainingCorrupted.toList()
                                             )
                                         }
                                     }
-                                } catch (t: Throwable) {
-                                    remainingCorrupted.add(
-                                        CorruptedBookEntry(
-                                            relPath = remote.relPath,
-                                            fileName = remote.fileName,
-                                            expectedSize = remote.size,
-                                            actualSize = stageFile.length(),
-                                            reason = "검사/복구 오류: ${t.message ?: t.javaClass.simpleName}"
-                                        )
-                                    )
                                 } finally {
-                                    runCatching { stageFile.delete() }
-                                    runCatching { healthyReplacement?.delete() }
-                                    val done = doneCount.incrementAndGet()
-                                    _status.value = SftpSyncStatus(
-                                        isRunning = true,
-                                        phaseMessage = "서버 검사·복구 (${done}/${total}): ${remote.fileName}",
-                                        progressFraction = done.toFloat() / total.coerceAtLeast(1),
-                                        corruptedFiles = remainingCorrupted.toList()
-                                    )
+                                    runCatching { wSftp?.disconnect() }
+                                    runCatching { wSession?.disconnect() }
                                 }
                             }
-                        } finally {
-                            runCatching { wSftp?.disconnect() }
-                            runCatching { wSession?.disconnect() }
-                        }
+                        }.awaitAll()
                     }
-                }.awaitAll()
+                }
+
+                // Clean up all staged remote downloads for this chunk
+                stagedList.forEach { runCatching { it.stageFile.delete() } }
             }
 
             val finalRemaining = remainingCorrupted.toList()

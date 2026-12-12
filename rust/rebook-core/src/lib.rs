@@ -2246,6 +2246,41 @@ pub fn salvage_epub_native(src_path: String, out_path: String) -> bool {
     ok
 }
 
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeSalvageTask {
+    pub task_id: i64,
+    pub src_path: String,
+    pub out_path: String,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeSalvageResult {
+    pub task_id: i64,
+    pub success: bool,
+    pub output_size: i64,
+}
+
+/// Multi-threaded (Rayon) batch EPUB salvage/repack across all CPU cores.
+#[uniffi::export]
+pub fn salvage_epubs_batch_native(tasks: Vec<NativeSalvageTask>) -> Vec<NativeSalvageResult> {
+    tasks
+        .into_par_iter()
+        .map(|task| {
+            let ok = salvage_epub_native(task.src_path, task.out_path.clone());
+            let out_size = if ok {
+                fs::metadata(&task.out_path).map(|m| m.len() as i64).unwrap_or(0)
+            } else {
+                0
+            };
+            NativeSalvageResult {
+                task_id: task.task_id,
+                success: ok && out_size > 0,
+                output_size: out_size,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
