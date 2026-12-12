@@ -2623,7 +2623,7 @@ private fun isClosingQuoteOrParen(ch: Char): Boolean =
     ch == '"' || ch == '\'' || ch == '”' || ch == '’' || ch == '」' || ch == '』' || ch == ')' || ch == ']'
 
 /**
- * Finds the full sentence [start..end] (inclusive) inside [text] containing [offset].
+ * Finds the full sentence `start..end` (inclusive) inside [text] containing [offset].
  */
 private fun findSentenceRange(text: String, offset: Int): IntRange {
     if (text.isEmpty()) return IntRange.EMPTY
