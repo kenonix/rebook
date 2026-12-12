@@ -1114,38 +1114,33 @@ fun ReaderScreen(
                                         )
                                         .drawReadingLineMarker(
                                             rawText = paragraph,
-                                            fullParagraph = paragraph,
                                             sliceStartOffset = 0,
                                             readingLineCharOffset = paraReadingLineOffset,
-                                            mode = state.settings.readingLineMode,
                                             layoutResult = layoutResult,
                                             isDarkSurface = surfaceColors.isDark
                                         )
-                                        .pointerInput(paragraph, formatted, paraAnns, readingLineMarkMode, paraReadingLineOffset, state.settings.readingLineMode) {
+                                        .pointerInput(paragraph, formatted, paraAnns, readingLineMarkMode, paraReadingLineOffset) {
                                             detectTapGestures(
                                                 onTap = { pos ->
                                                     if (readingLineMarkMode) {
-                                                        val rawLayoutOffset = layoutResult?.getOffsetForPosition(pos) ?: 0
-                                                        val offset = formattedOffsetToRawOffset(formatted.text, rawLayoutOffset)
+                                                        val layout = layoutResult
+                                                        val fmtTapOff = (layout?.getOffsetForPosition(pos) ?: 0)
+                                                            .coerceIn(0, formatted.text.length)
+                                                        val offset = formattedOffsetToRawOffset(formatted.text, fmtTapOff)
                                                             .coerceIn(0, paragraph.length)
-                                                        val isSameTarget = if (paraReadingLineOffset != null) {
-                                                            if (state.settings.readingLineMode == 1) {
-                                                                true
-                                                            } else {
-                                                                val existingRange = findSentenceRange(paragraph, paraReadingLineOffset)
-                                                                offset in existingRange
-                                                            }
-                                                        } else false
-                                                        if (isSameTarget) {
+                                                        val clickedLine = layout?.getLineForOffset(
+                                                            fmtTapOff.coerceAtMost((formatted.text.length - 1).coerceAtLeast(0))
+                                                        )
+                                                        val existingLine = paraReadingLineOffset?.let { off ->
+                                                            val fmtExisting = rawOffsetToFormattedOffset(formatted.text, off)
+                                                                .coerceIn(0, (formatted.text.length - 1).coerceAtLeast(0))
+                                                            layout?.getLineForOffset(fmtExisting)
+                                                        }
+                                                        if (clickedLine != null && existingLine != null && clickedLine == existingLine) {
                                                             viewModel.clearReadingLine()
                                                             Toast.makeText(context, "줄 표식을 해제했습니다", Toast.LENGTH_SHORT).show()
                                                         } else {
-                                                            val sentRange = findSentenceRange(paragraph, offset)
-                                                            val snippet = if (state.settings.readingLineMode == 0 && !sentRange.isEmpty()) {
-                                                                paragraph.substring(sentRange.first, (sentRange.last + 1).coerceAtMost(paragraph.length)).take(40)
-                                                            } else {
-                                                                paragraph.take(40)
-                                                            }
+                                                            val snippet = paragraph.substring(offset.coerceAtMost(paragraph.length)).take(40)
                                                             viewModel.setReadingLine(chapter.index, idx, offset, snippet)
                                                             Toast.makeText(context, "여기까지 읽음 표시를 저장했습니다", Toast.LENGTH_SHORT).show()
                                                         }
@@ -1630,10 +1625,8 @@ fun ReaderScreen(
                                                     )
                                                     .drawReadingLineMarker(
                                                         rawText = slice.text,
-                                                        fullParagraph = fullParagraphForSlice,
                                                         sliceStartOffset = slice.startCharOffset,
                                                         readingLineCharOffset = paraReadingLineAbsOffset,
-                                                        mode = state.settings.readingLineMode,
                                                         layoutResult = layoutResult,
                                                         isDarkSurface = surfaceColors.isDark
                                                     )
@@ -1649,38 +1642,35 @@ fun ReaderScreen(
                                                         screenWidthPx,
                                                         isRtl,
                                                         readingLineMarkMode,
-                                                        paraReadingLineAbsOffset,
-                                                        state.settings.readingLineMode
+                                                        paraReadingLineAbsOffset
                                                     ) {
                                                         detectTapGestures(
                                                             onTap = { localOffset ->
                                                                 if (readingLineMarkMode) {
-                                                                    val rawLayoutOff = layoutResult?.getOffsetForPosition(localOffset) ?: 0
-                                                                    val localChar = formattedOffsetToRawOffset(formatted.text, rawLayoutOff)
+                                                                    val layout = layoutResult
+                                                                    val fmtTapOff = (layout?.getOffsetForPosition(localOffset) ?: 0)
+                                                                        .coerceIn(0, formatted.text.length)
+                                                                    val localChar = formattedOffsetToRawOffset(formatted.text, fmtTapOff)
                                                                         .coerceIn(0, slice.text.length)
                                                                     val absOffset = (slice.startCharOffset + localChar)
                                                                         .coerceIn(0, fullParagraphForSlice.length)
-                                                                    val isSameTarget = if (paraReadingLineAbsOffset != null) {
-                                                                        if (state.settings.readingLineMode == 1) {
-                                                                            true
-                                                                        } else {
-                                                                            val existingRange = findSentenceRange(fullParagraphForSlice, paraReadingLineAbsOffset)
-                                                                            absOffset in existingRange
+                                                                    val clickedLine = layout?.getLineForOffset(
+                                                                        fmtTapOff.coerceAtMost((formatted.text.length - 1).coerceAtLeast(0))
+                                                                    )
+                                                                    val existingLine = paraReadingLineAbsOffset
+                                                                        ?.takeIf { it in slice.startCharOffset..(slice.startCharOffset + slice.text.length) }
+                                                                        ?.let { absOff ->
+                                                                            val fmtExisting = rawOffsetToFormattedOffset(
+                                                                                formatted.text,
+                                                                                (absOff - slice.startCharOffset).coerceIn(0, slice.text.length)
+                                                                            ).coerceIn(0, (formatted.text.length - 1).coerceAtLeast(0))
+                                                                            layout?.getLineForOffset(fmtExisting)
                                                                         }
-                                                                    } else false
-                                                                    if (isSameTarget) {
+                                                                    if (clickedLine != null && existingLine != null && clickedLine == existingLine) {
                                                                         viewModel.clearReadingLine()
                                                                         Toast.makeText(context, "줄 표식을 해제했습니다", Toast.LENGTH_SHORT).show()
                                                                     } else {
-                                                                        val sentRange = findSentenceRange(fullParagraphForSlice, absOffset)
-                                                                        val snippet = if (state.settings.readingLineMode == 0 && !sentRange.isEmpty()) {
-                                                                            fullParagraphForSlice.substring(
-                                                                                sentRange.first,
-                                                                                (sentRange.last + 1).coerceAtMost(fullParagraphForSlice.length)
-                                                                            ).take(40)
-                                                                        } else {
-                                                                            fullParagraphForSlice.take(40)
-                                                                        }
+                                                                        val snippet = slice.text.substring(localChar.coerceAtMost(slice.text.length)).take(40)
                                                                         viewModel.setReadingLine(
                                                                             chapterIndex = chapter.index,
                                                                             paragraphIndex = slice.originalParagraphIndex,
@@ -2185,11 +2175,7 @@ fun ReaderScreen(
 
         TempMarksSheet(
             readingLine = readingLineAnn,
-            readingLineMode = state.settings.readingLineMode,
             tempBookmarks = tempBookmarks,
-            onSelectReadingLineMode = { mode ->
-                viewModel.updateSettings { it.copy(readingLineMode = mode) }
-            },
             onStartPickReadingLine = {
                 showTempMarksSheet = false
                 showHud = false
@@ -2616,50 +2602,10 @@ private fun rawOffsetToFormattedOffset(formattedText: String, rawOffset: Int): I
     return formattedText.length
 }
 
-private fun isSentenceTerminator(ch: Char): Boolean =
-    ch == '.' || ch == '!' || ch == '?' || ch == '。' || ch == '！' || ch == '？' || ch == '\n'
-
-private fun isClosingQuoteOrParen(ch: Char): Boolean =
-    ch == '"' || ch == '\'' || ch == '”' || ch == '’' || ch == '」' || ch == '』' || ch == ')' || ch == ']'
-
-/**
- * Finds the full sentence `start..end` (inclusive) inside [text] containing [offset].
- */
-private fun findSentenceRange(text: String, offset: Int): IntRange {
-    if (text.isEmpty()) return IntRange.EMPTY
-    val safe = offset.coerceIn(0, text.lastIndex)
-
-    // Walk backward to the character right after the previous sentence terminator
-    var start = safe
-    while (start > 0) {
-        val prev = text[start - 1]
-        if (isSentenceTerminator(prev)) {
-            break
-        }
-        start--
-    }
-    while (start < safe && (text[start].isWhitespace() || isClosingQuoteOrParen(text[start]))) {
-        start++
-    }
-
-    // Walk forward to include the sentence terminator and any trailing closing quotes/brackets
-    var end = safe
-    while (end < text.lastIndex && !isSentenceTerminator(text[end])) {
-        end++
-    }
-    while (end < text.lastIndex && isClosingQuoteOrParen(text[end + 1])) {
-        end++
-    }
-
-    return if (start <= end) start..end else safe..safe
-}
-
 private fun Modifier.drawReadingLineMarker(
     rawText: String,
-    fullParagraph: String,
     sliceStartOffset: Int,
     readingLineCharOffset: Int?,
-    mode: Int, // 0 = Sentence-level, 1 = Paragraph-level
     layoutResult: TextLayoutResult?,
     isDarkSurface: Boolean
 ): Modifier = this.drawBehind {
@@ -2667,110 +2613,44 @@ private fun Modifier.drawReadingLineMarker(
     val layout = layoutResult ?: return@drawBehind
     if (rawText.isEmpty() || layout.lineCount <= 0) return@drawBehind
 
-    val formattedText = layout.layoutInput.text.text
     val sliceEndOffset = sliceStartOffset + rawText.length
-    val markerColor = if (isDarkSurface) Color(0xFFFBBF24) else Color(0xFFD97706)
-    val strokePx = 2.dp.toPx()
-    val cornerPx = 3.dp.toPx()
+    if (absOffset !in sliceStartOffset..sliceEndOffset) return@drawBehind
 
-    if (mode == 1) {
-        // Paragraph-level mark: subtle full-paragraph tint + inner left accent bar + crisp bottom rule
-        val topY = layout.getLineTop(0).coerceAtLeast(0f)
-        val lastLine = layout.lineCount - 1
-        val bottomY = (layout.getLineBottom(lastLine) + 1.5.dp.toPx()).coerceAtMost(size.height)
-        val boxH = (bottomY - topY).coerceAtLeast(4f)
-
-        drawRoundRect(
-            color = markerColor.copy(alpha = if (isDarkSurface) 0.14f else 0.10f),
-            topLeft = Offset(0f, topY),
-            size = Size(size.width, boxH),
-            cornerRadius = CornerRadius(cornerPx, cornerPx)
-        )
-        // Left vertical accent bar drawn inside the text box so it is never clipped
-        val barW = 3.dp.toPx()
-        drawRoundRect(
-            color = markerColor,
-            topLeft = Offset(0f, topY),
-            size = Size(barW, boxH),
-            cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f)
-        )
-        // Draw bottom boundary line on the last slice of the paragraph
-        if (sliceEndOffset >= fullParagraph.length) {
-            drawLine(
-                color = markerColor.copy(alpha = 0.90f),
-                start = Offset(0f, bottomY),
-                end = Offset(size.width, bottomY),
-                strokeWidth = strokePx,
-                cap = StrokeCap.Round,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 6f), 0f)
-            )
-        }
-        return@drawBehind
-    }
-
-    // Sentence-level mark (mode == 0): highlight full sentence across wrapped lines + bottom rule on final line
-    val sentRange = findSentenceRange(fullParagraph, absOffset)
-    if (sentRange.isEmpty()) return@drawBehind
-
-    val overlapStartRaw = maxOf(sentRange.first, sliceStartOffset)
-    val overlapEndRawExclusive = minOf(sentRange.last + 1, sliceEndOffset)
-    if (overlapStartRaw >= overlapEndRawExclusive) return@drawBehind
-
-    val localStartRaw = (overlapStartRaw - sliceStartOffset).coerceIn(0, rawText.length)
-    val localEndRaw = (overlapEndRawExclusive - sliceStartOffset).coerceIn(localStartRaw, rawText.length)
-
-    val fmtStart = rawOffsetToFormattedOffset(formattedText, localStartRaw)
+    val localRawOffset = (absOffset - sliceStartOffset).coerceIn(0, (rawText.length - 1).coerceAtLeast(0))
+    val formattedText = layout.layoutInput.text.text
+    val fmtOffset = rawOffsetToFormattedOffset(formattedText, localRawOffset)
         .coerceIn(0, (formattedText.length - 1).coerceAtLeast(0))
-    val fmtEnd = rawOffsetToFormattedOffset(formattedText, localEndRaw)
-        .coerceIn(fmtStart + 1, formattedText.length)
 
-    val startLine = layout.getLineForOffset(fmtStart).coerceIn(0, layout.lineCount - 1)
-    val endLine = layout.getLineForOffset((fmtEnd - 1).coerceAtLeast(fmtStart)).coerceIn(startLine, layout.lineCount - 1)
+    val line = layout.getLineForOffset(fmtOffset).coerceIn(0, layout.lineCount - 1)
+    // Exact rendered bounds of the characters on this visual line (leftmost char to rightmost char)
+    val left = layout.getLineLeft(line).coerceIn(0f, size.width)
+    val right = layout.getLineRight(line).coerceIn(left, size.width)
+    if (right - left < 2f) return@drawBehind
 
-    val bandColor = markerColor.copy(alpha = if (isDarkSurface) 0.22f else 0.16f)
-    for (line in startLine..endLine) {
-        val segStart = if (line == startLine) fmtStart else layout.getLineStart(line)
-        val segEnd = if (line == endLine) fmtEnd else layout.getLineEnd(line, visibleEnd = true)
-        if (segStart >= segEnd) continue
-        val x1 = layout.getHorizontalPosition(segStart, usePrimaryDirection = true)
-        val x2 = layout.getHorizontalPosition(segEnd, usePrimaryDirection = true)
-        val left = minOf(x1, x2).coerceIn(0f, size.width)
-        val right = maxOf(x1, x2).coerceIn(left, size.width)
-        if (right - left < 2f) continue
-        val lTop = layout.getLineTop(line).coerceAtLeast(0f)
-        val lBot = layout.getLineBottom(line).coerceAtMost(size.height)
-        drawRoundRect(
-            color = bandColor,
-            topLeft = Offset(left, lTop),
-            size = Size(right - left, (lBot - lTop).coerceAtLeast(4f)),
-            cornerRadius = CornerRadius(cornerPx, cornerPx)
-        )
-    }
+    val lTop = layout.getLineTop(line).coerceAtLeast(0f)
+    val lBot = layout.getLineBottom(line).coerceAtMost(size.height)
+    val markerColor = if (isDarkSurface) Color(0xFFFBBF24) else Color(0xFFD97706)
+    val cornerPx = 3.dp.toPx()
+    val strokePx = 2.dp.toPx()
 
-    // Draw crisp reading-stop boundary line & inner marker pin at the end line of the sentence
-    val isSentenceEndInThisSlice = sentRange.last < sliceEndOffset
-    if (isSentenceEndInThisSlice) {
-        val y = (layout.getLineBottom(endLine) + 1.5.dp.toPx()).coerceIn(2f, size.height)
-        drawLine(
-            color = markerColor.copy(alpha = 0.92f),
-            start = Offset(0f, y),
-            end = Offset(size.width, y),
-            strokeWidth = strokePx,
-            cap = StrokeCap.Round,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 6f), 0f)
-        )
-        // Small inner indicator triangle at left edge (x >= 0 so never clipped)
-        val triW = 5.dp.toPx()
-        val triH = 6.dp.toPx()
-        val lineMidY = ((layout.getLineTop(endLine) + layout.getLineBottom(endLine)) * 0.5f).coerceIn(triH, size.height)
-        val flagPath = Path().apply {
-            moveTo(0f, lineMidY - triH * 0.5f)
-            lineTo(triW, lineMidY)
-            lineTo(0f, lineMidY + triH * 0.5f)
-            close()
-        }
-        drawPath(path = flagPath, color = markerColor)
-    }
+    // Subtle tint strictly matching the rendered characters on this line (left edge to right edge)
+    drawRoundRect(
+        color = markerColor.copy(alpha = if (isDarkSurface) 0.22f else 0.16f),
+        topLeft = Offset(left, lTop),
+        size = Size(right - left, (lBot - lTop).coerceAtLeast(4f)),
+        cornerRadius = CornerRadius(cornerPx, cornerPx)
+    )
+
+    // Crisp underline boundary strictly from the line's left character edge to right character edge
+    val y = (lBot + 1.5.dp.toPx()).coerceIn(2f, size.height)
+    drawLine(
+        color = markerColor.copy(alpha = 0.92f),
+        start = Offset(left, y),
+        end = Offset(right, y),
+        strokeWidth = strokePx,
+        cap = StrokeCap.Round,
+        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 6f), 0f)
+    )
 }
 
 private fun Modifier.drawColoredUnderlines(
@@ -2880,9 +2760,7 @@ private data class TempBookmarkItem(
 @Composable
 private fun TempMarksSheet(
     readingLine: BookAnnotation?,
-    readingLineMode: Int,
     tempBookmarks: List<TempBookmarkItem>,
-    onSelectReadingLineMode: (Int) -> Unit,
     onStartPickReadingLine: () -> Unit,
     onJumpReadingLine: (BookAnnotation) -> Unit,
     onClearReadingLine: () -> Unit,
@@ -2985,36 +2863,10 @@ private fun TempMarksSheet(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = tr("표시 범위", "Mark Scope"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.foregroundMuted
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            RebookChip(
-                                label = tr("문장 단위", "Sentence"),
-                                selected = readingLineMode == 0,
-                                onClick = { onSelectReadingLineMode(0) }
-                            )
-                            RebookChip(
-                                label = tr("문단 단위", "Paragraph"),
-                                selected = readingLineMode == 1,
-                                onClick = { onSelectReadingLineMode(1) }
-                            )
-                        }
-                    }
-
-                    RebookDivider()
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         RebookChip(
-                            label = if (readingLine != null) tr("다른 위치에 다시 찍기", "Move Line Mark") else tr("줄 표식 찍기", "Mark a Line"),
+                            label = if (readingLine != null) tr("다른 줄에 다시 찍기", "Move Line Mark") else tr("줄 표식 찍기", "Mark a Line"),
                             leadingIcon = Icons.Outlined.LinearScale,
                             selected = true,
                             onClick = onStartPickReadingLine
