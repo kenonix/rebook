@@ -381,6 +381,41 @@ class ReaderViewModel(
         }
     }
 
+    fun setReadingLine(
+        chapterIndex: Int,
+        paragraphIndex: Int,
+        charOffset: Int,
+        excerpt: String
+    ) {
+        val book = uiState.value.book ?: return
+        val chapterTitle = uiState.value.chapters.getOrNull(chapterIndex)?.title ?: "Ch ${chapterIndex + 1}"
+        val existingLines = uiState.value.annotations.filter { it.type == AnnotationType.READING_LINE }
+        viewModelScope.launch {
+            existingLines.forEach { repository.deleteAnnotation(it.id) }
+            repository.addAnnotation(
+                BookAnnotation(
+                    bookId = book.id,
+                    type = AnnotationType.READING_LINE,
+                    chapterIndex = chapterIndex,
+                    paragraphIndex = paragraphIndex,
+                    chapterTitle = chapterTitle,
+                    excerpt = excerpt.trim().take(40),
+                    note = charOffset.coerceAtLeast(0).toString(),
+                    tone = HighlightTone.AMBER,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    fun clearReadingLine() {
+        val existingLines = uiState.value.annotations.filter { it.type == AnnotationType.READING_LINE }
+        if (existingLines.isEmpty()) return
+        viewModelScope.launch {
+            existingLines.forEach { repository.deleteAnnotation(it.id) }
+        }
+    }
+
     fun updateAnnotation(updated: BookAnnotation) {
         viewModelScope.launch {
             repository.addAnnotation(updated)

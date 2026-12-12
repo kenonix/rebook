@@ -12,7 +12,8 @@ import java.io.File
 data class PageTextSlice(
     val originalParagraphIndex: Int,
     val text: String,
-    val imageSpecs: List<EpubImageSpec> = emptyList()
+    val imageSpecs: List<EpubImageSpec> = emptyList(),
+    val startCharOffset: Int = 0
 )
 
 data class MeasuredPage(
@@ -107,6 +108,7 @@ object PagePaginator {
             }
 
             var guard = 0
+            var consumedOffset = 0
             while (pending.isNotEmpty() && guard < 200) {
                 guard++
                 val measureText = if (breakByCharacter) TextFormatter.insertCharBreakOpportunities(pending) else pending
@@ -119,7 +121,7 @@ object PagePaginator {
 
                 // Entire remaining paragraph fits on current page
                 if (fullHeight <= remainingHeight) {
-                    currentSlices.add(PageTextSlice(pIdx, pending))
+                    currentSlices.add(PageTextSlice(pIdx, pending, startCharOffset = consumedOffset))
                     remainingHeight -= (fullHeight + paragraphSpacingPx)
                     pending = ""
                     break
@@ -160,11 +162,14 @@ object PagePaginator {
                     rawCutOffset.coerceIn(1, pending.length)
                 }
                 val head = pending.substring(0, cutOffset).trimEnd()
-                val tail = pending.substring(cutOffset).trimStart()
+                val rawTail = pending.substring(cutOffset)
+                val trimmedLeading = rawTail.length - rawTail.trimStart().length
+                val tail = rawTail.trimStart()
 
                 if (head.isNotEmpty()) {
-                    currentSlices.add(PageTextSlice(pIdx, head))
+                    currentSlices.add(PageTextSlice(pIdx, head, startCharOffset = consumedOffset))
                 }
+                consumedOffset += cutOffset + trimmedLeading
                 finishCurrentPage()
                 pending = tail
             }

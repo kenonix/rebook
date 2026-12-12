@@ -67,6 +67,7 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.LinearScale
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.RecordVoiceOver
@@ -104,11 +105,16 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -130,6 +136,7 @@ import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -381,6 +388,11 @@ fun ReaderScreen(
     var tempBookmarkTarget by remember(state.book?.id) { mutableStateOf<Pair<Int, Int>?>(null) }
     var pendingTempBookmarkPage by remember { mutableStateOf<Int?>(null) }
     var landOnLastPageNextChapter by remember { mutableStateOf(false) }
+    var readingLineMarkMode by remember { mutableStateOf(false) }
+    var pendingReadingLineJump by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    val readingLineAnn = remember(state.annotations) {
+        state.annotations.firstOrNull { it.type == AnnotationType.READING_LINE }
+    }
 
     // Keep screen on & brightness control
     DisposableEffect(state.settings.keepScreenOn, state.settings.brightness) {
@@ -851,10 +863,92 @@ fun ReaderScreen(
                     } else 1f
                     val effScrollLeftDp = rawLeftDp * hScale
                     val effScrollRightDp = rawRightDp * hScale
+                    val hasNextChapter = state.currentChapterIndex + 1 < state.chapters.size
+                    val hasPrevChapter = state.currentChapterIndex > 0
+                    val edgeTriggerPx = with(LocalDensity.current) { 56.dp.toPx() }
+                    var pullUpNextPx by remember(chapter.index) { mutableFloatStateOf(0f) }
+                    var pullDownPrevPx by remember(chapter.index) { mutableFloatStateOf(0f) }
+
+                    // Reset scroll position when navigating to another chapter in Scroll Mode
+                    LaunchedEffect(chapter.index, pendingReadingLineJump) {
+                        val jumpTarget = pendingReadingLineJump
+                        if (jumpTarget != null && jumpTarget.first == chapter.index) {
+                            listState.scrollToItem(jumpTarget.second.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
+                            pendingReadingLineJump = null
+                        } else {
+                            listState.scrollToItem(state.currentParagraphIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
+                        }
+                    }
+
+                    val chapterEdgeScrollConnection = remember(
+                        chapter.index,
+                        hasNextChapter,
+                        hasPrevChapter,
+                        edgeTriggerPx
+                    ) {
+                        object : NestedScrollConnection {
+                            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                                if (source == NestedScrollSource.UserInput) {
+                                    // Reduce accumulated edge pull if user reverses direction
+                                    if (available.y > 0f && pullUpNextPx > 0f) {
+                                        pullUpNextPx = (pullUpNextPx - available.y).coerceAtLeast(0f)
+                                    } else if (available.y < 0f && pullDownPrevPx > 0f) {
+                                        pullDownPrevPx = (pullDownPrevPx + available.y).coerceAtLeast(0f)
+                                    }
+                                }
+                                return Offset.Zero
+                            }
+
+                            override fun onPostScroll(
+                                consumed: Offset,
+                                available: Offset,
+                                source: NestedScrollSource
+                            ): Offset {
+                                if (source == NestedScrollSource.UserInput) {
+                                    if (available.y < 0f && !listState.canScrollForward && hasNextChapter) {
+                                        pullUpNextPx = (pullUpNextPx + (-available.y)).coerceAtMost(edgeTriggerPx * 2f)
+                                        pullDownPrevPx = 0f
+                                    } else if (available.y > 0f && !listState.canScrollBackward && hasPrevChapter) {
+                                        pullDownPrevPx = (pullDownPrevPx + available.y).coerceAtMost(edgeTriggerPx * 2f)
+                                        pullUpNextPx = 0f
+                                    } else if (consumed.y != 0f) {
+                                        pullUpNextPx = 0f
+                                        pullDownPrevPx = 0f
+                                    }
+                                }
+                                return Offset.Zero
+                            }
+
+                            override suspend fun onPreFling(available: Velocity): Velocity {
+                                if (pullUpNextPx >= edgeTriggerPx && hasNextChapter) {
+                                    pullUpNextPx = 0f
+                                    pullDownPrevPx = 0f
+                                    viewModel.nextChapter()
+                                } else if (pullDownPrevPx >= edgeTriggerPx && hasPrevChapter) {
+                                    pullUpNextPx = 0f
+                                    pullDownPrevPx = 0f
+                                    viewModel.previousChapter()
+                                } else {
+                                    pullUpNextPx = 0f
+                                    pullDownPrevPx = 0f
+                                }
+                                return Velocity.Zero
+                            }
+
+                            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                                pullUpNextPx = 0f
+                                pullDownPrevPx = 0f
+                                return Velocity.Zero
+                            }
+                        }
+                    }
+
+                Box(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
+                        .nestedScroll(chapterEdgeScrollConnection)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -898,8 +992,14 @@ fun ReaderScreen(
                         }
 
                         val paraAnns = chapterAnnotations.filter {
-                            it.paragraphIndex == idx && it.type != AnnotationType.BOOKMARK && it.type != AnnotationType.POST_IT
+                            it.paragraphIndex == idx &&
+                                it.type != AnnotationType.BOOKMARK &&
+                                it.type != AnnotationType.POST_IT &&
+                                it.type != AnnotationType.READING_LINE
                         }
+                        val paraReadingLineOffset = readingLineAnn
+                            ?.takeIf { it.chapterIndex == chapter.index && it.paragraphIndex == idx }
+                            ?.note?.toIntOrNull()
                         val noteAnn = paraAnns.firstOrNull { it.note.isNotBlank() }
                         val isTtsActive = state.ttsState.isSpeaking && state.ttsState.currentParagraphIndex == idx
                         val focusAlpha = if (state.settings.focusMode) {
@@ -1001,9 +1101,32 @@ fun ReaderScreen(
                                             layoutResult = layoutResult,
                                             isDarkSurface = surfaceColors.isDark
                                         )
-                                        .pointerInput(paragraph, paraAnns) {
+                                        .drawReadingLineMarker(
+                                            text = paragraph,
+                                            charOffsetInText = paraReadingLineOffset,
+                                            layoutResult = layoutResult,
+                                            isDarkSurface = surfaceColors.isDark
+                                        )
+                                        .pointerInput(paragraph, paraAnns, readingLineMarkMode, paraReadingLineOffset) {
                                             detectTapGestures(
                                                 onTap = { pos ->
+                                                    if (readingLineMarkMode) {
+                                                        val offset = (layoutResult?.getOffsetForPosition(pos) ?: 0).coerceIn(0, paragraph.length)
+                                                        val clickedLine = layoutResult?.getLineForOffset(offset.coerceAtMost((paragraph.length - 1).coerceAtLeast(0)))
+                                                        val existingLine = paraReadingLineOffset?.let { off ->
+                                                            layoutResult?.getLineForOffset(off.coerceIn(0, (paragraph.length - 1).coerceAtLeast(0)))
+                                                        }
+                                                        if (clickedLine != null && existingLine != null && clickedLine == existingLine) {
+                                                            viewModel.clearReadingLine()
+                                                            Toast.makeText(context, "줄 표식을 해제했습니다", Toast.LENGTH_SHORT).show()
+                                                        } else {
+                                                            val snippet = paragraph.substring(offset.coerceAtMost(paragraph.length)).take(36)
+                                                            viewModel.setReadingLine(chapter.index, idx, offset, snippet)
+                                                            Toast.makeText(context, "여기까지 읽음 표시를 저장했습니다", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                        readingLineMarkMode = false
+                                                        return@detectTapGestures
+                                                    }
                                                     if (selectionSliceKey != null) {
                                                         clearInlineSelection()
                                                         return@detectTapGestures
@@ -1052,10 +1175,85 @@ fun ReaderScreen(
                         }
                     }
 
-                    // End of chapter spacer
+                    // End of chapter footer: pull up further or tap to advance to next chapter
                     item(key = "chapter_footer") {
-                        Spacer(modifier = Modifier.height(24.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 24.dp, bottom = 36.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            RebookDivider()
+                            if (hasNextChapter) {
+                                val ready = pullUpNextPx >= edgeTriggerPx
+                                Text(
+                                    text = if (ready) {
+                                        tr("놓으면 다음 장으로 이동합니다 ↑", "Release for Next Chapter ↑")
+                                    } else {
+                                        tr("위로 더 올려서 다음 장으로 이동 ↑", "Pull up to continue to Next Chapter ↑")
+                                    },
+                                    color = if (ready) Color(0xFFD97706) else surfaceColors.mutedInk,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                                ChapterNavButton(
+                                    label = tr("다음 장 →", "Next Chapter →"),
+                                    ink = surfaceColors.ink,
+                                    border = surfaceColors.chromeBorder,
+                                    onClick = { viewModel.nextChapter() }
+                                )
+                            } else {
+                                Text(
+                                    text = tr("책의 마지막 장입니다", "End of Book"),
+                                    color = surfaceColors.mutedInk,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
                     }
+                }
+
+                // Live pull-up / pull-down chapter transition pill indicator
+                if (pullUpNextPx > 12f && hasNextChapter) {
+                    val ready = pullUpNextPx >= edgeTriggerPx
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 36.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (ready) Color(0xFFD97706) else surfaceColors.chromeSurface.copy(alpha = 0.95f))
+                            .border(1.dp, if (ready) Color(0xFFD97706) else surfaceColors.chromeBorder, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (ready) tr("놓으면 다음 장으로 이동 ↑", "Release for Next Chapter ↑")
+                            else tr("위로 더 당겨서 다음 장 ↑", "Keep pulling for Next Chapter ↑"),
+                            color = if (ready) Color.White else surfaceColors.ink,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                } else if (pullDownPrevPx > 12f && hasPrevChapter) {
+                    val ready = pullDownPrevPx >= edgeTriggerPx
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 36.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (ready) Color(0xFFD97706) else surfaceColors.chromeSurface.copy(alpha = 0.95f))
+                            .border(1.dp, if (ready) Color(0xFFD97706) else surfaceColors.chromeBorder, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (ready) tr("놓으면 이전 장으로 이동 ↓", "Release for Previous Chapter ↓")
+                            else tr("아래로 더 당겨서 이전 장 ↓", "Keep pulling for Previous Chapter ↓"),
+                            color = if (ready) Color.White else surfaceColors.ink,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
                 }
                 }
             } else {
@@ -1162,12 +1360,27 @@ fun ReaderScreen(
                         )
                     }
 
-                    LaunchedEffect(measuredPages.size, chapter.index, effectiveColumns, pendingTempBookmarkPage) {
+                    LaunchedEffect(measuredPages.size, chapter.index, effectiveColumns, pendingTempBookmarkPage, pendingReadingLineJump) {
                         totalPagesInChapter = measuredPages.size.coerceAtLeast(1)
                         val pending = pendingTempBookmarkPage
+                        val lineJump = pendingReadingLineJump
                         if (pending != null) {
                             currentPageInChapter = pending.coerceIn(0, (measuredPages.size - 1).coerceAtLeast(0))
                             pendingTempBookmarkPage = null
+                        } else if (lineJump != null && lineJump.first == chapter.index) {
+                            val targetPara = lineJump.second
+                            val targetOff = readingLineAnn?.note?.toIntOrNull() ?: 0
+                            val matchedIdx = measuredPages.indexOfFirst { page ->
+                                page.slices.any { s ->
+                                    s.originalParagraphIndex == targetPara &&
+                                        targetOff in s.startCharOffset..(s.startCharOffset + s.text.length)
+                                }
+                            }.takeIf { it >= 0 }
+                                ?: measuredPages.indexOfFirst { page ->
+                                    page.slices.any { it.originalParagraphIndex == targetPara }
+                                }.coerceAtLeast(0)
+                            currentPageInChapter = matchedIdx.coerceIn(0, (measuredPages.size - 1).coerceAtLeast(0))
+                            pendingReadingLineJump = null
                         } else if (landOnLastPageNextChapter) {
                             val lastIdx = (measuredPages.size - 1).coerceAtLeast(0)
                             currentPageInChapter = if (chapter.index == 0 && effectiveColumns > 1 && lastIdx > 0) {
@@ -1355,8 +1568,21 @@ fun ReaderScreen(
                                             val paraAnns = chapterAnnotations.filter {
                                                 it.paragraphIndex == slice.originalParagraphIndex &&
                                                     it.type != AnnotationType.BOOKMARK &&
-                                                    it.type != AnnotationType.POST_IT
+                                                    it.type != AnnotationType.POST_IT &&
+                                                    it.type != AnnotationType.READING_LINE
                                             }
+                                            val sliceReadingLineLocalOffset = readingLineAnn
+                                                ?.takeIf {
+                                                    it.chapterIndex == chapter.index &&
+                                                        it.paragraphIndex == slice.originalParagraphIndex
+                                                }
+                                                ?.note?.toIntOrNull()
+                                                ?.let { absOff ->
+                                                    val endOff = slice.startCharOffset + slice.text.length
+                                                    if (absOff in slice.startCharOffset..endOff) {
+                                                        (absOff - slice.startCharOffset).coerceIn(0, slice.text.length)
+                                                    } else null
+                                                }
 
                                             val formatted = remember(
                                                 slice.text,
@@ -1414,10 +1640,55 @@ fun ReaderScreen(
                                                         layoutResult = layoutResult,
                                                         isDarkSurface = surfaceColors.isDark
                                                     )
+                                                    .drawReadingLineMarker(
+                                                        text = slice.text,
+                                                        charOffsetInText = sliceReadingLineLocalOffset,
+                                                        layoutResult = layoutResult,
+                                                        isDarkSurface = surfaceColors.isDark
+                                                    )
                                                     .onGloballyPositioned { coords -> itemRootX = coords.positionInRoot().x }
-                                                    .pointerInput(slice, slotPage, paraAnns, spreadStart, effectiveColumns, measuredPages.size, screenWidthPx, isRtl) {
+                                                    .pointerInput(
+                                                        slice,
+                                                        slotPage,
+                                                        paraAnns,
+                                                        spreadStart,
+                                                        effectiveColumns,
+                                                        measuredPages.size,
+                                                        screenWidthPx,
+                                                        isRtl,
+                                                        readingLineMarkMode,
+                                                        sliceReadingLineLocalOffset
+                                                    ) {
                                                         detectTapGestures(
                                                             onTap = { localOffset ->
+                                                                if (readingLineMarkMode) {
+                                                                    val localChar = (layoutResult?.getOffsetForPosition(localOffset) ?: 0)
+                                                                        .coerceIn(0, slice.text.length)
+                                                                    val clickedLine = layoutResult?.getLineForOffset(
+                                                                        localChar.coerceAtMost((slice.text.length - 1).coerceAtLeast(0))
+                                                                    )
+                                                                    val existingLine = sliceReadingLineLocalOffset?.let { off ->
+                                                                        layoutResult?.getLineForOffset(
+                                                                            off.coerceIn(0, (slice.text.length - 1).coerceAtLeast(0))
+                                                                        )
+                                                                    }
+                                                                    if (clickedLine != null && existingLine != null && clickedLine == existingLine) {
+                                                                        viewModel.clearReadingLine()
+                                                                        Toast.makeText(context, "줄 표식을 해제했습니다", Toast.LENGTH_SHORT).show()
+                                                                    } else {
+                                                                        val absOffset = slice.startCharOffset + localChar
+                                                                        val snippet = slice.text.substring(localChar.coerceAtMost(slice.text.length)).take(36)
+                                                                        viewModel.setReadingLine(
+                                                                            chapterIndex = chapter.index,
+                                                                            paragraphIndex = slice.originalParagraphIndex,
+                                                                            charOffset = absOffset,
+                                                                            excerpt = snippet
+                                                                        )
+                                                                        Toast.makeText(context, "여기까지 읽음 표시를 저장했습니다", Toast.LENGTH_SHORT).show()
+                                                                    }
+                                                                    readingLineMarkMode = false
+                                                                    return@detectTapGestures
+                                                                }
                                                                 if (selectionSliceKey != null) {
                                                                     clearInlineSelection()
                                                                     return@detectTapGestures
@@ -1673,6 +1944,99 @@ fun ReaderScreen(
                 }
             }
 
+            // Active Reading Line Marker placement banner
+            if (readingLineMarkMode) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 36.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(surfaceColors.chromeSurface.copy(alpha = 0.96f))
+                        .border(1.dp, Color(0xFFD97706), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.LinearScale,
+                        contentDescription = null,
+                        tint = Color(0xFFD97706),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = tr("표시할 줄을 탭하세요", "Tap any line to mark"),
+                        color = surfaceColors.ink,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    if (readingLineAnn != null) {
+                        Text(
+                            text = tr("삭제", "Clear"),
+                            color = Color(0xFFDC2626),
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.clickable {
+                                viewModel.clearReadingLine()
+                                readingLineMarkMode = false
+                                Toast.makeText(context, "줄 표식을 삭제했습니다", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Cancel",
+                        tint = surfaceColors.mutedInk,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable { readingLineMarkMode = false }
+                    )
+                }
+            }
+
+            // Quick jump chip to saved reading line marker when HUD is open
+            val savedLine = readingLineAnn
+            if (showHud && !readingLineMarkMode && savedLine != null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 14.dp, bottom = 112.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(surfaceColors.chromeSurface.copy(alpha = 0.96f))
+                        .border(1.dp, Color(0xFFD97706), RoundedCornerShape(999.dp))
+                        .clickable {
+                            pendingReadingLineJump = savedLine.chapterIndex to savedLine.paragraphIndex
+                            viewModel.jumpTo(savedLine.chapterIndex, savedLine.paragraphIndex)
+                            showHud = false
+                        }
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.LinearScale,
+                        contentDescription = null,
+                        tint = Color(0xFFD97706),
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = tr("줄 표식 (Ch ${savedLine.chapterIndex + 1})", "Line Mark (Ch ${savedLine.chapterIndex + 1})"),
+                        color = surfaceColors.ink,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Remove line mark",
+                        tint = surfaceColors.mutedInk,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clickable {
+                                viewModel.clearReadingLine()
+                                Toast.makeText(context, "줄 표식을 삭제했습니다", Toast.LENGTH_SHORT).show()
+                            }
+                    )
+                }
+            }
+
             // Top Rebook HUD (follows App Theme)
             AnimatedVisibility(
                 visible = showHud,
@@ -1730,6 +2094,20 @@ fun ReaderScreen(
                         }
                         IconButton(onClick = { showSearchDialog = true }, modifier = Modifier.size(36.dp)) {
                             Icon(Icons.Outlined.Search, contentDescription = "Search", tint = appColors.foreground, modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                readingLineMarkMode = !readingLineMarkMode
+                                if (readingLineMarkMode) showHud = false
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.LinearScale,
+                                contentDescription = tr("줄 표식", "Reading line marker"),
+                                tint = if (readingLineMarkMode || readingLineAnn != null) Color(0xFFD97706) else appColors.foreground,
+                                modifier = Modifier.size(19.dp)
+                            )
                         }
                         IconButton(
                             onClick = {
@@ -2238,6 +2616,45 @@ private data class SelectionParagraphSegment(
     val startOffset: Int,
     val endOffset: Int
 )
+
+private fun Modifier.drawReadingLineMarker(
+    text: String,
+    charOffsetInText: Int?,
+    layoutResult: TextLayoutResult?,
+    isDarkSurface: Boolean
+): Modifier = this.drawBehind {
+    val offset = charOffsetInText ?: return@drawBehind
+    val layout = layoutResult ?: return@drawBehind
+    if (text.isEmpty() || layout.lineCount <= 0) return@drawBehind
+
+    val safeOffset = offset.coerceIn(0, (text.length - 1).coerceAtLeast(0))
+    val line = layout.getLineForOffset(safeOffset).coerceIn(0, layout.lineCount - 1)
+    val y = (layout.getLineBottom(line) + 1.5.dp.toPx()).coerceIn(2f, size.height)
+    val markerColor = if (isDarkSurface) Color(0xFFFBBF24) else Color(0xFFD97706)
+    val strokePx = 2.dp.toPx()
+
+    // Dashed crisp indicator line across the full line width
+    drawLine(
+        color = markerColor.copy(alpha = 0.88f),
+        start = Offset(0f, y),
+        end = Offset(size.width, y),
+        strokeWidth = strokePx,
+        cap = StrokeCap.Round,
+        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 7f), 0f)
+    )
+
+    // Small triangular reading-position flag pin at the left edge of that line
+    val triW = 6.dp.toPx()
+    val triH = 7.dp.toPx()
+    val lineMidY = ((layout.getLineTop(line) + layout.getLineBottom(line)) * 0.5f).coerceIn(triH, size.height)
+    val flagPath = Path().apply {
+        moveTo(-triW - 2.dp.toPx(), lineMidY - triH * 0.5f)
+        lineTo(-2.dp.toPx(), lineMidY)
+        lineTo(-triW - 2.dp.toPx(), lineMidY + triH * 0.5f)
+        close()
+    }
+    drawPath(path = flagPath, color = markerColor)
+}
 
 private fun Modifier.drawColoredUnderlines(
     text: String,

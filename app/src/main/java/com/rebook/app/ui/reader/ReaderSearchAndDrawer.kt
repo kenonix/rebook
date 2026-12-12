@@ -72,7 +72,9 @@ fun ContentsAndAnnotationsSheet(
         if (real.isNotEmpty()) real else chapters
     }
     val bookmarks = remember(annotations) { annotations.filter { it.type == AnnotationType.BOOKMARK } }
-    val highlights = remember(annotations) { annotations.filter { it.type != AnnotationType.BOOKMARK } }
+    val highlights = remember(annotations) {
+        annotations.filter { it.type != AnnotationType.BOOKMARK && it.type != AnnotationType.READING_LINE }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
