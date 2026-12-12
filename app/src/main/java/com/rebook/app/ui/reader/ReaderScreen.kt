@@ -25,6 +25,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
@@ -62,11 +64,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.LinearScale
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PushPin
@@ -77,13 +81,16 @@ import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -112,9 +119,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -136,7 +141,6 @@ import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -159,9 +163,11 @@ import com.rebook.app.reader.VerticalTextPageCanvas
 import com.rebook.app.reader.VerticalTextPaginator
 import com.rebook.app.reader.TextFormatter
 import com.rebook.app.ui.components.RebookBadge
+import com.rebook.app.ui.components.RebookCard
 import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
 import com.rebook.app.ui.components.RebookProgressBar
+import com.rebook.app.ui.components.RebookSectionHeader
 import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
 import com.rebook.app.ui.theme.toSurfaceColors
@@ -385,8 +391,10 @@ fun ReaderScreen(
     var totalPagesInChapter by remember(state.currentChapterIndex) { mutableIntStateOf(1) }
     var currentPageStep by remember { mutableIntStateOf(1) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
-    var tempBookmarkTarget by remember(state.book?.id) { mutableStateOf<Pair<Int, Int>?>(null) }
+    var tempBookmarks by remember(state.book?.id) { mutableStateOf<List<TempBookmarkItem>>(emptyList()) }
+    var showTempMarksSheet by remember { mutableStateOf(false) }
     var pendingTempBookmarkPage by remember { mutableStateOf<Int?>(null) }
+    var pendingTempBookmarkScrollPara by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var landOnLastPageNextChapter by remember { mutableStateOf(false) }
     var readingLineMarkMode by remember { mutableStateOf(false) }
     var pendingReadingLineJump by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -869,86 +877,87 @@ fun ReaderScreen(
                     var pullUpNextPx by remember(chapter.index) { mutableFloatStateOf(0f) }
                     var pullDownPrevPx by remember(chapter.index) { mutableFloatStateOf(0f) }
 
-                    // Reset scroll position when navigating to another chapter in Scroll Mode
-                    LaunchedEffect(chapter.index, pendingReadingLineJump) {
-                        val jumpTarget = pendingReadingLineJump
-                        if (jumpTarget != null && jumpTarget.first == chapter.index) {
-                            listState.scrollToItem(jumpTarget.second.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
-                            pendingReadingLineJump = null
-                        } else {
-                            listState.scrollToItem(state.currentParagraphIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
+                    // Reset scroll position when navigating to another chapter or jumping to a mark in Scroll Mode
+                    LaunchedEffect(chapter.index, pendingReadingLineJump, pendingTempBookmarkScrollPara) {
+                        val lineJump = pendingReadingLineJump
+                        val tempJump = pendingTempBookmarkScrollPara
+                        when {
+                            lineJump != null && lineJump.first == chapter.index -> {
+                                listState.scrollToItem(lineJump.second.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
+                                pendingReadingLineJump = null
+                            }
+                            tempJump != null && tempJump.first == chapter.index -> {
+                                listState.scrollToItem(tempJump.second.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
+                                pendingTempBookmarkScrollPara = null
+                            }
+                            else -> {
+                                listState.scrollToItem(state.currentParagraphIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
+                            }
                         }
                     }
 
-                    val chapterEdgeScrollConnection = remember(
-                        chapter.index,
-                        hasNextChapter,
-                        hasPrevChapter,
-                        edgeTriggerPx
-                    ) {
-                        object : NestedScrollConnection {
-                            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                                if (source == NestedScrollSource.UserInput) {
-                                    // Reduce accumulated edge pull if user reverses direction
-                                    if (available.y > 0f && pullUpNextPx > 0f) {
-                                        pullUpNextPx = (pullUpNextPx - available.y).coerceAtLeast(0f)
-                                    } else if (available.y < 0f && pullDownPrevPx > 0f) {
-                                        pullDownPrevPx = (pullDownPrevPx + available.y).coerceAtLeast(0f)
-                                    }
-                                }
-                                return Offset.Zero
-                            }
+                // Observe raw touch drag at PointerEventPass.Initial so Android's Stretch OverscrollEffect
+                // never swallows edge pulls at the bottom/top of the LazyColumn.
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(chapter.index, hasNextChapter, hasPrevChapter, edgeTriggerPx) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                var lastY = down.position.y
+                                var lastFirstItem = listState.firstVisibleItemIndex
+                                var lastFirstOffset = listState.firstVisibleItemScrollOffset
+                                var upAccum = 0f
+                                var downAccum = 0f
+                                do {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                                    if (change != null && change.pressed) {
+                                        val curY = change.position.y
+                                        val dy = curY - lastY
+                                        lastY = curY
 
-                            override fun onPostScroll(
-                                consumed: Offset,
-                                available: Offset,
-                                source: NestedScrollSource
-                            ): Offset {
-                                if (source == NestedScrollSource.UserInput) {
-                                    if (available.y < 0f && !listState.canScrollForward && hasNextChapter) {
-                                        pullUpNextPx = (pullUpNextPx + (-available.y)).coerceAtMost(edgeTriggerPx * 2f)
-                                        pullDownPrevPx = 0f
-                                    } else if (available.y > 0f && !listState.canScrollBackward && hasPrevChapter) {
-                                        pullDownPrevPx = (pullDownPrevPx + available.y).coerceAtMost(edgeTriggerPx * 2f)
-                                        pullUpNextPx = 0f
-                                    } else if (consumed.y != 0f) {
-                                        pullUpNextPx = 0f
-                                        pullDownPrevPx = 0f
-                                    }
-                                }
-                                return Offset.Zero
-                            }
+                                        val curItem = listState.firstVisibleItemIndex
+                                        val curOff = listState.firstVisibleItemScrollOffset
+                                        val actuallyScrolled = (curItem != lastFirstItem || curOff != lastFirstOffset)
+                                        lastFirstItem = curItem
+                                        lastFirstOffset = curOff
 
-                            override suspend fun onPreFling(available: Velocity): Velocity {
-                                if (pullUpNextPx >= edgeTriggerPx && hasNextChapter) {
-                                    pullUpNextPx = 0f
-                                    pullDownPrevPx = 0f
+                                        if (actuallyScrolled) {
+                                            upAccum = 0f
+                                            downAccum = 0f
+                                        } else {
+                                            if (dy < 0f && !listState.canScrollForward && hasNextChapter) {
+                                                upAccum = (upAccum + (-dy)).coerceAtMost(edgeTriggerPx * 2f)
+                                                downAccum = 0f
+                                            } else if (dy > 0f && upAccum > 0f) {
+                                                upAccum = (upAccum - dy).coerceAtLeast(0f)
+                                            } else if (dy > 0f && !listState.canScrollBackward && hasPrevChapter) {
+                                                downAccum = (downAccum + dy).coerceAtMost(edgeTriggerPx * 2f)
+                                                upAccum = 0f
+                                            } else if (dy < 0f && downAccum > 0f) {
+                                                downAccum = (downAccum + dy).coerceAtLeast(0f)
+                                            }
+                                        }
+                                        pullUpNextPx = upAccum
+                                        pullDownPrevPx = downAccum
+                                    }
+                                } while (event.changes.any { it.pressed })
+
+                                if (upAccum >= edgeTriggerPx && hasNextChapter) {
                                     viewModel.nextChapter()
-                                } else if (pullDownPrevPx >= edgeTriggerPx && hasPrevChapter) {
-                                    pullUpNextPx = 0f
-                                    pullDownPrevPx = 0f
+                                } else if (downAccum >= edgeTriggerPx && hasPrevChapter) {
                                     viewModel.previousChapter()
-                                } else {
-                                    pullUpNextPx = 0f
-                                    pullDownPrevPx = 0f
                                 }
-                                return Velocity.Zero
-                            }
-
-                            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                                 pullUpNextPx = 0f
                                 pullDownPrevPx = 0f
-                                return Velocity.Zero
                             }
                         }
-                    }
-
-                Box(modifier = Modifier.fillMaxSize()) {
+                ) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .nestedScroll(chapterEdgeScrollConnection)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -1175,41 +1184,9 @@ fun ReaderScreen(
                         }
                     }
 
-                    // End of chapter footer: pull up further or tap to advance to next chapter
+                    // Clean end-of-chapter bottom spacer (next chapter triggered by pulling up at the bottom)
                     item(key = "chapter_footer") {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 24.dp, bottom = 36.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            RebookDivider()
-                            if (hasNextChapter) {
-                                val ready = pullUpNextPx >= edgeTriggerPx
-                                Text(
-                                    text = if (ready) {
-                                        tr("놓으면 다음 장으로 이동합니다 ↑", "Release for Next Chapter ↑")
-                                    } else {
-                                        tr("위로 더 올려서 다음 장으로 이동 ↑", "Pull up to continue to Next Chapter ↑")
-                                    },
-                                    color = if (ready) Color(0xFFD97706) else surfaceColors.mutedInk,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                                ChapterNavButton(
-                                    label = tr("다음 장 →", "Next Chapter →"),
-                                    ink = surfaceColors.ink,
-                                    border = surfaceColors.chromeBorder,
-                                    onClick = { viewModel.nextChapter() }
-                                )
-                            } else {
-                                Text(
-                                    text = tr("책의 마지막 장입니다", "End of Book"),
-                                    color = surfaceColors.mutedInk,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
+                        Spacer(modifier = Modifier.height(24.dp))
                     }
                 }
 
@@ -1992,51 +1969,6 @@ fun ReaderScreen(
                 }
             }
 
-            // Quick jump chip to saved reading line marker when HUD is open
-            val savedLine = readingLineAnn
-            if (showHud && !readingLineMarkMode && savedLine != null) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .navigationBarsPadding()
-                        .padding(end = 14.dp, bottom = 112.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(surfaceColors.chromeSurface.copy(alpha = 0.96f))
-                        .border(1.dp, Color(0xFFD97706), RoundedCornerShape(999.dp))
-                        .clickable {
-                            pendingReadingLineJump = savedLine.chapterIndex to savedLine.paragraphIndex
-                            viewModel.jumpTo(savedLine.chapterIndex, savedLine.paragraphIndex)
-                            showHud = false
-                        }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.LinearScale,
-                        contentDescription = null,
-                        tint = Color(0xFFD97706),
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Text(
-                        text = tr("줄 표식 (Ch ${savedLine.chapterIndex + 1})", "Line Mark (Ch ${savedLine.chapterIndex + 1})"),
-                        color = surfaceColors.ink,
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "Remove line mark",
-                        tint = surfaceColors.mutedInk,
-                        modifier = Modifier
-                            .size(14.dp)
-                            .clickable {
-                                viewModel.clearReadingLine()
-                                Toast.makeText(context, "줄 표식을 삭제했습니다", Toast.LENGTH_SHORT).show()
-                            }
-                    )
-                }
-            }
-
             // Top Rebook HUD (follows App Theme)
             AnimatedVisibility(
                 visible = showHud,
@@ -2096,31 +2028,14 @@ fun ReaderScreen(
                             Icon(Icons.Outlined.Search, contentDescription = "Search", tint = appColors.foreground, modifier = Modifier.size(20.dp))
                         }
                         IconButton(
-                            onClick = {
-                                readingLineMarkMode = !readingLineMarkMode
-                                if (readingLineMarkMode) showHud = false
-                            },
+                            onClick = { showTempMarksSheet = true },
                             modifier = Modifier.size(36.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.LinearScale,
-                                contentDescription = tr("줄 표식", "Reading line marker"),
-                                tint = if (readingLineMarkMode || readingLineAnn != null) Color(0xFFD97706) else appColors.foreground,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                val cur = state.currentChapterIndex to currentPageInChapter
-                                tempBookmarkTarget = if (tempBookmarkTarget == cur) null else cur
-                            },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            val isPinnedHere = tempBookmarkTarget == (state.currentChapterIndex to currentPageInChapter)
+                            val hasAnyTempMark = readingLineAnn != null || tempBookmarks.isNotEmpty() || readingLineMarkMode
                             Icon(
                                 imageVector = Icons.Outlined.PushPin,
-                                contentDescription = tr("임시 북마크", "Temp bookmark"),
-                                tint = if (isPinnedHere) Color(0xFFD97706) else appColors.foreground,
+                                contentDescription = tr("줄 표식 · 임시 북마크", "Line mark & temp bookmarks"),
+                                tint = if (hasAnyTempMark) Color(0xFFD97706) else appColors.foreground,
                                 modifier = Modifier.size(19.dp)
                             )
                         }
@@ -2223,50 +2138,6 @@ fun ReaderScreen(
             }
         }
 
-        // Floating quick return chip when a temporary bookmark is set on another chapter/page
-        val pinnedTarget = tempBookmarkTarget
-        if (pinnedTarget != null && pinnedTarget != (state.currentChapterIndex to currentPageInChapter)) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .navigationBarsPadding()
-                    .padding(start = 14.dp, bottom = if (showHud) 128.dp else 40.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(surfaceColors.chromeSurface.copy(alpha = 0.95f))
-                    .border(1.dp, Color(0xFFD97706), RoundedCornerShape(999.dp))
-                    .clickable {
-                        val (targetCh, targetPg) = pinnedTarget
-                        if (targetCh == state.currentChapterIndex) {
-                            currentPageInChapter = targetPg.coerceIn(0, (totalPagesInChapter - 1).coerceAtLeast(0))
-                        } else {
-                            pendingTempBookmarkPage = targetPg
-                            viewModel.jumpTo(targetCh, 0)
-                        }
-                    }
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(Icons.Outlined.PushPin, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(14.dp))
-                Text(
-                    text = tr(
-                        "임시 북마크 (${pinnedTarget.first + 1}장 ${pinnedTarget.second + 1}쪽)",
-                        "Return (Ch.${pinnedTarget.first + 1} p.${pinnedTarget.second + 1})"
-                    ),
-                    color = surfaceColors.ink,
-                    style = MaterialTheme.typography.labelMedium
-                )
-                Icon(
-                    imageVector = Icons.Outlined.Close,
-                    contentDescription = "Clear pin",
-                    tint = surfaceColors.mutedInk,
-                    modifier = Modifier
-                        .size(14.dp)
-                        .clickable { tempBookmarkTarget = null }
-                )
-            }
-        }
-
         // Warmth / Blue-light filter overlay (non-intercepting)
         if (state.settings.warmthAlpha > 0.005f) {
             Box(
@@ -2275,6 +2146,83 @@ fun ReaderScreen(
                     .background(Color(0xFFFF9800).copy(alpha = state.settings.warmthAlpha))
             )
         }
+    }
+
+    if (showTempMarksSheet) {
+        val isScrollNow = state.settings.readingMode == ReadingMode.SCROLL
+        val currentScrollPara = listState.firstVisibleItemIndex.coerceAtLeast(0)
+        val currentChTitle = state.currentChapter?.title?.ifBlank { "Ch ${state.currentChapterIndex + 1}" }
+            ?: "Ch ${state.currentChapterIndex + 1}"
+        val lineDeletedMsg = tr("줄 표식을 삭제했습니다", "Removed reading line mark")
+        val tempAddedMsg = tr("임시 북마크를 추가했습니다", "Added temporary bookmark")
+        val tempDupMsg = tr("이미 추가된 위치입니다", "Already bookmarked here")
+
+        TempMarksSheet(
+            readingLine = readingLineAnn,
+            tempBookmarks = tempBookmarks,
+            onStartPickReadingLine = {
+                showTempMarksSheet = false
+                showHud = false
+                readingLineMarkMode = true
+            },
+            onJumpReadingLine = { line ->
+                showTempMarksSheet = false
+                showHud = false
+                pendingReadingLineJump = line.chapterIndex to line.paragraphIndex
+                viewModel.jumpTo(line.chapterIndex, line.paragraphIndex)
+            },
+            onClearReadingLine = {
+                viewModel.clearReadingLine()
+                Toast.makeText(context, lineDeletedMsg, Toast.LENGTH_SHORT).show()
+            },
+            onAddCurrentTempBookmark = {
+                val posIdx = if (isScrollNow) currentScrollPara else currentPageInChapter
+                val exists = tempBookmarks.any {
+                    it.chapterIndex == state.currentChapterIndex &&
+                        it.pageOrParagraphIndex == posIdx &&
+                        it.isScrollMode == isScrollNow
+                }
+                if (exists) {
+                    Toast.makeText(context, tempDupMsg, Toast.LENGTH_SHORT).show()
+                } else {
+                    val label = if (isScrollNow) {
+                        "${state.currentChapterIndex + 1}장 · ${currentChTitle} (문단 ${posIdx + 1})"
+                    } else {
+                        "${state.currentChapterIndex + 1}장 · ${posIdx + 1}쪽 (${currentChTitle})"
+                    }
+                    tempBookmarks = tempBookmarks + TempBookmarkItem(
+                        id = System.currentTimeMillis(),
+                        chapterIndex = state.currentChapterIndex,
+                        pageOrParagraphIndex = posIdx,
+                        isScrollMode = isScrollNow,
+                        label = label
+                    )
+                    Toast.makeText(context, tempAddedMsg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onJumpTempBookmark = { item ->
+                showTempMarksSheet = false
+                showHud = false
+                if (item.isScrollMode) {
+                    pendingTempBookmarkScrollPara = item.chapterIndex to item.pageOrParagraphIndex
+                    viewModel.jumpTo(item.chapterIndex, item.pageOrParagraphIndex)
+                } else {
+                    if (item.chapterIndex == state.currentChapterIndex) {
+                        currentPageInChapter = item.pageOrParagraphIndex.coerceIn(0, (totalPagesInChapter - 1).coerceAtLeast(0))
+                    } else {
+                        pendingTempBookmarkPage = item.pageOrParagraphIndex
+                        viewModel.jumpTo(item.chapterIndex, 0)
+                    }
+                }
+            },
+            onDeleteTempBookmark = { id ->
+                tempBookmarks = tempBookmarks.filterNot { it.id == id }
+            },
+            onClearAllTempBookmarks = {
+                tempBookmarks = emptyList()
+            },
+            onDismiss = { showTempMarksSheet = false }
+        )
     }
 
     if (showGoToPageDialog) {
@@ -2748,5 +2696,224 @@ private fun ChapterNavButton(
             .padding(horizontal = 14.dp, vertical = 9.dp)
     ) {
         Text(text = label, color = ink, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+private data class TempBookmarkItem(
+    val id: Long,
+    val chapterIndex: Int,
+    val pageOrParagraphIndex: Int,
+    val isScrollMode: Boolean,
+    val label: String
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TempMarksSheet(
+    readingLine: BookAnnotation?,
+    tempBookmarks: List<TempBookmarkItem>,
+    onStartPickReadingLine: () -> Unit,
+    onJumpReadingLine: (BookAnnotation) -> Unit,
+    onClearReadingLine: () -> Unit,
+    onAddCurrentTempBookmark: () -> Unit,
+    onJumpTempBookmark: (TempBookmarkItem) -> Unit,
+    onDeleteTempBookmark: (Long) -> Unit,
+    onClearAllTempBookmarks: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.foreground
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = tr("줄 표식 · 임시 북마크", "Reading Line & Temp Bookmarks"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.foreground
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = tr("닫기", "Close"),
+                        tint = colors.foregroundMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            // 1. 줄 표식 (Reading Line Marker)
+            RebookSectionHeader(title = tr("줄 표식 (여기까지 읽음)", "Reading Line Marker"))
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (readingLine != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onJumpReadingLine(readingLine) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.LinearScale,
+                                contentDescription = null,
+                                tint = Color(0xFFD97706),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${readingLine.chapterIndex + 1}장 · ${readingLine.chapterTitle}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.foreground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (readingLine.excerpt.isNotBlank()) {
+                                    Text(
+                                        text = "\"${readingLine.excerpt}\"",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.foregroundMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            RebookChip(
+                                label = tr("이동", "Go"),
+                                selected = true,
+                                onClick = { onJumpReadingLine(readingLine) }
+                            )
+                        }
+                        RebookDivider()
+                    } else {
+                        Text(
+                            text = tr("지정된 줄 표식이 없습니다. 원하는 줄을 탭해 어디까지 읽었는지 표시할 수 있습니다.", "No reading line marked yet. Tap any line to mark where you stopped."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.foregroundMuted
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        RebookChip(
+                            label = if (readingLine != null) tr("다른 줄에 다시 찍기", "Move Line Mark") else tr("줄 표식 찍기", "Mark a Line"),
+                            leadingIcon = Icons.Outlined.LinearScale,
+                            selected = true,
+                            onClick = onStartPickReadingLine
+                        )
+                        if (readingLine != null) {
+                            RebookChip(
+                                label = tr("표식 삭제", "Remove"),
+                                leadingIcon = Icons.Outlined.DeleteOutline,
+                                onClick = onClearReadingLine
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. 임시 북마크 (다중 추가 지원)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = tr("임시 북마크 (${tempBookmarks.size})", "Temporary Bookmarks (${tempBookmarks.size})"),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.foregroundMuted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RebookChip(
+                        label = tr("현재 위치 추가", "Add Here"),
+                        leadingIcon = Icons.Outlined.Add,
+                        selected = true,
+                        onClick = onAddCurrentTempBookmark
+                    )
+                    if (tempBookmarks.isNotEmpty()) {
+                        RebookChip(
+                            label = tr("전체 삭제", "Clear All"),
+                            onClick = onClearAllTempBookmarks
+                        )
+                    }
+                }
+            }
+
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (tempBookmarks.isEmpty()) {
+                        Text(
+                            text = tr("추가된 임시 북마크가 없습니다. 여러 위치를 추가해두고 빠르게 오갈 수 있습니다.", "No temporary bookmarks yet. Add multiple spots to jump back and forth quickly."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.foregroundMuted
+                        )
+                    } else {
+                        tempBookmarks.forEachIndexed { idx, item ->
+                            if (idx > 0) RebookDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onJumpTempBookmark(item) }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.PushPin,
+                                    contentDescription = null,
+                                    tint = Color(0xFFD97706),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = item.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.foreground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { onDeleteTempBookmark(item.id) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = tr("삭제", "Remove"),
+                                        tint = colors.foregroundMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+        }
     }
 }
