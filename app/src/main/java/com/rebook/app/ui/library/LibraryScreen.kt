@@ -817,7 +817,8 @@ fun LibraryScreen(
             onDismiss = { showSftpDialog = false },
             onSaveConfig = viewModel::saveSftpConfig,
             onTestConnection = viewModel::testSftpConnection,
-            onSyncNow = viewModel::syncSftpNow
+            onSyncNow = viewModel::syncSftpNow,
+            onRepairRemoteBooks = viewModel::repairSftpCorruptedBooks
         )
     }
 

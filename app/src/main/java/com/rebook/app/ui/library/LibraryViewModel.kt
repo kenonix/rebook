@@ -483,6 +483,19 @@ class LibraryViewModel(
         }
     }
 
+    fun repairSftpCorruptedBooks(config: SftpConfig) {
+        viewModelScope.launch {
+            sftpConfigRepository.saveConfig(config)
+            _sftpTestMessage.value = null
+            val res = sftpSyncManager.repairCorruptedRemoteBooks(config)
+            res.onSuccess { summary ->
+                statusMessageFlow.value = summary
+            }.onFailure { err ->
+                statusMessageFlow.value = err.message ?: "서버 손상 복구 실패"
+            }
+        }
+    }
+
     fun startIntegrityScan() {
         viewModelScope.launch {
             val result = bookIntegrityChecker.scanAllBooks()

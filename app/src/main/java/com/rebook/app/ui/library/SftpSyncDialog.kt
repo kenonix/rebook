@@ -68,7 +68,8 @@ fun SftpSyncDialog(
     onDismiss: () -> Unit,
     onSaveConfig: (SftpConfig) -> Unit,
     onTestConnection: (SftpConfig) -> Unit,
-    onSyncNow: (SftpConfig) -> Unit
+    onSyncNow: (SftpConfig) -> Unit,
+    onRepairRemoteBooks: (SftpConfig) -> Unit = {}
 ) {
     val colors = RebookTokens.colors
     val context = LocalContext.current
@@ -472,8 +473,18 @@ fun SftpSyncDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             RebookChip(
-                                label = tr("손상 목록 파일로 저장 (.txt)", "Save Corrupted List (.txt)"),
+                                label = if (syncStatus.isRunning) tr("복구 중…", "Repairing…") else tr("로컬에서 서버 복구", "Repair on Local"),
                                 selected = true,
+                                onClick = {
+                                    if (!syncStatus.isRunning) {
+                                        val cfg = currentConfig()
+                                        onSaveConfig(cfg)
+                                        onRepairRemoteBooks(cfg)
+                                    }
+                                }
+                            )
+                            RebookChip(
+                                label = tr("목록 저장 (.txt)", "Save List (.txt)"),
                                 onClick = {
                                     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                                     saveCorruptedReportLauncher.launch("rebook_corrupted_$stamp.txt")
@@ -499,13 +510,28 @@ fun SftpSyncDialog(
                         }
                     )
                     RebookChip(
-                        label = if (syncStatus.isRunning) tr("동기화 중…", "Syncing…") else tr("지금 동기화", "Sync Now"),
+                        label = if (syncStatus.isRunning) tr("작업 중…", "Working…") else tr("지금 동기화", "Sync Now"),
                         selected = true,
                         onClick = {
                             if (!syncStatus.isRunning) {
                                 val cfg = currentConfig()
                                 onSaveConfig(cfg)
                                 onSyncNow(cfg)
+                            }
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    RebookChip(
+                        label = if (syncStatus.isRunning) tr("서버 검사·복구 중…", "Scanning & Repairing…") else tr("서버 손상 책 검사·로컬 복구", "Scan & Repair Server Books Locally"),
+                        onClick = {
+                            if (!syncStatus.isRunning) {
+                                val cfg = currentConfig()
+                                onSaveConfig(cfg)
+                                onRepairRemoteBooks(cfg)
                             }
                         }
                     )
