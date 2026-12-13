@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.FolderImportProgress
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.data.repository.RemovedMissingBookEntry
 import com.rebook.app.data.sync.BookIntegrityChecker
 import com.rebook.app.data.sync.IntegrityScanState
 import com.rebook.app.data.sync.SftpConfig
@@ -76,6 +77,12 @@ class LibraryViewModel(
     private val isFolderTreeModeFlow = MutableStateFlow(true)
     private val _removeMissingOnRescan = MutableStateFlow(false)
     val removeMissingOnRescan: StateFlow<Boolean> = _removeMissingOnRescan
+    private val _removedMissingBooks = MutableStateFlow<List<RemovedMissingBookEntry>>(emptyList())
+    val removedMissingBooks: StateFlow<List<RemovedMissingBookEntry>> = _removedMissingBooks
+
+    fun dismissRemovedMissingBooks() {
+        _removedMissingBooks.value = emptyList()
+    }
     private val currentFolderPathFlow = MutableStateFlow("")
     private val searchQueryFlow = MutableStateFlow("")
     private val isImportingFlow = MutableStateFlow(false)
@@ -407,6 +414,9 @@ class LibraryViewModel(
                 if (progress.isFinished) {
                     isImportingFlow.value = false
                     folderImportFlow.value = null
+                    if (progress.removedMissingBooks.isNotEmpty()) {
+                        _removedMissingBooks.value = progress.removedMissingBooks
+                    }
                     val removedPart = if (progress.removedMissingCount > 0) {
                         " · 없는 파일 ${progress.removedMissingCount}권 삭제됨"
                     } else ""

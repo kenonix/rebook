@@ -36,16 +36,40 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
+data class RemovedMissingBookEntry(
+    val title: String,
+    val folderPath: String,
+    val format: String,
+    val sourceUri: String
+)
+
 data class FolderImportProgress(
     val totalDiscovered: Int = 0,
     val processedCount: Int = 0,
     val newlyIndexedCount: Int = 0,
     val skippedDuplicates: Int = 0,
     val removedMissingCount: Int = 0,
+    val removedMissingBooks: List<RemovedMissingBookEntry> = emptyList(),
     val isScanning: Boolean = false,
     val isFinished: Boolean = false,
     val workers: Int = 6
 )
+
+fun buildRemovedMissingReportText(items: List<RemovedMissingBookEntry>): String {
+    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+    val sb = StringBuilder()
+    sb.appendLine("# Rebook 삭제된(원본 없는) 책 목록")
+    sb.appendLine("# 생성 시각: ${sdf.format(java.util.Date())}")
+    sb.appendLine("# 삭제 권수: ${items.size}권")
+    sb.appendLine("------------------------------------------------------------")
+    items.forEachIndexed { idx, item ->
+        val folder = item.folderPath.ifBlank { "루트" }
+        sb.appendLine("${idx + 1}. [${item.format.uppercase(java.util.Locale.US)}] ${item.title}")
+        sb.appendLine("   - 폴더: $folder")
+        sb.appendLine("   - 원본 경로: ${item.sourceUri}")
+    }
+    return sb.toString()
+}
 
 class LibraryRepository(
     private val context: Context,
@@ -352,6 +376,7 @@ class LibraryRepository(
 
         // Optional cleanup: remove books whose underlying file no longer exists on device/SAF
         var removedMissing = 0
+        val removedMissingEntries = mutableListOf<RemovedMissingBookEntry>()
         if (removeMissingFiles) {
             val allBooks = bookDao.getAllBooks()
             val missingIds = mutableListOf<Long>()
@@ -362,6 +387,14 @@ class LibraryRepository(
                 val exists = checkBookSourceExists(src)
                 if (!exists) {
                     missingIds.add(b.id)
+                    removedMissingEntries.add(
+                        RemovedMissingBookEntry(
+                            title = b.title,
+                            folderPath = b.folderPath,
+                            format = b.format,
+                            sourceUri = src
+                        )
+                    )
                 }
             }
             if (missingIds.isNotEmpty()) {
@@ -377,6 +410,7 @@ class LibraryRepository(
                 FolderImportProgress(
                     totalDiscovered = 0,
                     removedMissingCount = removedMissing,
+                    removedMissingBooks = removedMissingEntries,
                     isScanning = false,
                     isFinished = true
                 )
@@ -461,6 +495,7 @@ class LibraryRepository(
                 newlyIndexedCount = newlyIndexed,
                 skippedDuplicates = skipped,
                 removedMissingCount = removedMissing,
+                removedMissingBooks = removedMissingEntries,
                 isScanning = false,
                 isFinished = true,
                 workers = concurrencyLimit

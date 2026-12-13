@@ -77,6 +77,9 @@ data class SftpSyncSummary(
         if (repairedRemoteBooks > 0) {
             parts.add("서버 복구 ${repairedRemoteBooks}권")
         }
+        if (skippedExisting > 0) {
+            parts.add("기존 동일 ${skippedExisting}권")
+        }
         parts.add("진행도 ${updatedProgressCount}건")
         parts.add("노트 ${mergedAnnotationsCount}건")
         if (corruptedFiles.isNotEmpty()) {
@@ -838,9 +841,12 @@ class SftpSyncManager(
                             )
                         }
                     } else {
-                        val existsExact = relLower in remoteByRel
+                        val remoteAtPath = remoteByRel[relLower]
+                        val existsSameAtPath = remoteAtPath != null &&
+                            remoteAtPath.size > 0L &&
+                            (book.fileSizeBytes <= 0L || remoteAtPath.size == book.fileSizeBytes)
                         val existsSame = book.fileSizeBytes > 0L && (fname.lowercase(Locale.US) to book.fileSizeBytes) in remoteByNameSize
-                        if (!existsExact && !existsSame && seenUploadRel.add(relLower)) {
+                        if (!existsSameAtPath && !existsSame && seenUploadRel.add(relLower)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
@@ -867,9 +873,12 @@ class SftpSyncManager(
                         val folder = normalizeUploadFolder(sf.relativeFolderPath)
                         val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
                         val relLower = relPath.lowercase(Locale.US)
-                        val existsExact = relLower in remoteByRel
+                        val remoteAtPath = remoteByRel[relLower]
+                        val existsSameAtPath = remoteAtPath != null &&
+                            remoteAtPath.size > 0L &&
+                            (sf.sizeBytes <= 0L || remoteAtPath.size == sf.sizeBytes)
                         val existsSame = sf.sizeBytes > 0L && (fname.lowercase(Locale.US) to sf.sizeBytes) in remoteByNameSize
-                        if (!existsExact && !existsSame && seenUploadRel.add(relLower)) {
+                        if (!existsSameAtPath && !existsSame && seenUploadRel.add(relLower)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
@@ -987,12 +996,34 @@ class SftpSyncManager(
                                                                     corruptedList.removeAll { it.relPath.equals(repair.relPath, ignoreCase = true) }
                                                                 }
                                                             } else {
-                                                                val alreadyExists = runCatching { activeSftp.lstat(finalRemotePath) }.isSuccess
-                                                                if (!alreadyExists) {
-                                                                    activeSftp.rename(partRemotePath, finalRemotePath)
-                                                                    uploadedCount.incrementAndGet()
-                                                                } else {
-                                                                    runCatching { activeSftp.rm(partRemotePath) }
+                                                                val existingStat = runCatching { activeSftp.lstat(finalRemotePath) }.getOrNull()
+                                                                when {
+                                                                    existingStat == null -> {
+                                                                        activeSftp.rename(partRemotePath, finalRemotePath)
+                                                                        uploadedCount.incrementAndGet()
+                                                                    }
+                                                                    existingStat.size == 0L -> {
+                                                                        // Replace stale 0-byte placeholder file on server
+                                                                        runCatching { activeSftp.rm(finalRemotePath) }
+                                                                        activeSftp.rename(partRemotePath, finalRemotePath)
+                                                                        uploadedCount.incrementAndGet()
+                                                                    }
+                                                                    existingStat.size != expectedSize -> {
+                                                                        // Different size on server: safely back up existing remote file then commit
+                                                                        ensureRemoteDir(activeSftp, backupRoot)
+                                                                        val backupName = "${System.currentTimeMillis()}_${rel.replace('/', '_')}"
+                                                                        val backupPath = joinRemote(backupRoot, backupName)
+                                                                        val backedUp = runCatching { activeSftp.rename(finalRemotePath, backupPath) }.isSuccess
+                                                                        if (!backedUp) {
+                                                                            runCatching { activeSftp.rm(finalRemotePath) }
+                                                                        }
+                                                                        activeSftp.rename(partRemotePath, finalRemotePath)
+                                                                        uploadedCount.incrementAndGet()
+                                                                    }
+                                                                    else -> {
+                                                                        // Identical size already exists on server
+                                                                        runCatching { activeSftp.rm(partRemotePath) }
+                                                                    }
                                                                 }
                                                             }
                                                         } else {
