@@ -492,12 +492,17 @@ class SftpSyncManager(
     private suspend fun importUnregisteredLocalSyncFolder(
         safRoot: DocumentFile?,
         internalRootDir: File,
-        existingBooks: List<BookEntity>
+        existingBooks: List<BookEntity>,
+        normalizeFolder: (String) -> String = { it.trim().trim('/') }
     ): Int {
         val existingUris = existingBooks.mapNotNull { it.sourceUri }.toHashSet()
-        val existingNameSizes = existingBooks.mapNotNull { b ->
+        val existingRelKeys = existingBooks.mapNotNull { b ->
             if (b.sourceUri.isNullOrBlank()) null
-            else resolveBookDisplayFileName(b).lowercase(Locale.US) to b.fileSizeBytes
+            else {
+                val f = normalizeFolder(b.folderPath)
+                val n = resolveBookDisplayFileName(b)
+                normalizeKey(if (f.isEmpty()) n else "$f/$n")
+            }
         }.toHashSet()
 
         var imported = 0
@@ -515,8 +520,8 @@ class SftpSyncManager(
                         val size = child.length()
                         if (ext !in SUPPORTED_EXTS || size <= 0L) continue
                         val uriStr = child.uri.toString()
-                        val key = name.lowercase(Locale.US) to size
-                        if (uriStr in existingUris || key in existingNameSizes) continue
+                        val relKey = normalizeKey(if (relFolder.isEmpty()) name else "$relFolder/$name")
+                        if (uriStr in existingUris || relKey in existingRelKeys) continue
                         val addedId = runCatching {
                             libraryRepository.importSyncedBookUri(
                                 uri = child.uri,
@@ -527,7 +532,7 @@ class SftpSyncManager(
                         }.getOrNull()
                         if (addedId != null) {
                             existingUris.add(uriStr)
-                            existingNameSizes.add(key)
+                            existingRelKeys.add(relKey)
                             imported++
                         }
                     }
@@ -557,8 +562,8 @@ class SftpSyncManager(
                 val uri = Uri.fromFile(file)
                 val uriStr = uri.toString()
                 val size = file.length()
-                val key = name.lowercase(Locale.US) to size
-                if (uriStr in existingUris || key in existingNameSizes) continue
+                val relKey = normalizeKey(if (relFolder.isEmpty()) name else "$relFolder/$name")
+                if (uriStr in existingUris || relKey in existingRelKeys) continue
                 val addedId = runCatching {
                     libraryRepository.importSyncedBookUri(
                         uri = uri,
@@ -569,7 +574,7 @@ class SftpSyncManager(
                 }.getOrNull()
                 if (addedId != null) {
                     existingUris.add(uriStr)
-                    existingNameSizes.add(key)
+                    existingRelKeys.add(relKey)
                     imported++
                 }
             }
@@ -618,22 +623,59 @@ class SftpSyncManager(
             val safDirCache = HashMap<String, DocumentFile>()
             val safLock = Any()
 
+            // Build root-folder prefix stripper shared by Phase 2 (download) and Phase 3 (upload)
+            val knownRootLabels = linkedSetOf<String>()
+            config.localFolderLabel.trim().trim('/').takeIf { it.isNotBlank() }?.let { knownRootLabels.add(it) }
+            safRoot?.name?.trim()?.trim('/')?.takeIf { it.isNotBlank() }?.let { knownRootLabels.add(it) }
+            val persistedTreeUris = runCatching {
+                context.contentResolver.persistedUriPermissions
+                    .filter { it.isReadPermission && it.uri.toString().contains("/tree/") }
+                    .map { it.uri }
+            }.getOrDefault(emptyList())
+            for (tUri in persistedTreeUris) {
+                runCatching { DocumentFile.fromTreeUri(context, tUri)?.name }
+                    .getOrNull()?.trim()?.trim('/')?.takeIf { it.isNotBlank() }
+                    ?.let { knownRootLabels.add(it) }
+            }
+
+            fun normalizeSyncFolder(rawFolder: String): String {
+                val trimmed = rawFolder.trim().trim('/')
+                if (trimmed.isEmpty() ||
+                    trimmed.equals("Inbox", ignoreCase = true) ||
+                    trimmed.equals("Library", ignoreCase = true)
+                ) return ""
+                for (rootLabel in knownRootLabels) {
+                    if (trimmed.equals(rootLabel, ignoreCase = true)) return ""
+                    if (trimmed.startsWith("$rootLabel/", ignoreCase = true)) {
+                        return trimmed.substring(rootLabel.length + 1).trim('/')
+                    }
+                }
+                return trimmed
+            }
+
             // Auto-deduplicate any previously double-registered entries and register newly dropped local files
             _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 확인 중…")
             val dedupedCount = runCatching { libraryRepository.deduplicateLibraryBooks() }.getOrDefault(0)
             var localBooks = libraryRepository.getAllBooksSnapshot()
-            val autoImported = importUnregisteredLocalSyncFolder(safRoot, internalRootDir, localBooks)
+            val autoImported = importUnregisteredLocalSyncFolder(
+                safRoot = safRoot,
+                internalRootDir = internalRootDir,
+                existingBooks = localBooks,
+                normalizeFolder = ::normalizeSyncFolder
+            )
             if (autoImported > 0) {
                 localBooks = libraryRepository.getAllBooksSnapshot()
             }
+            val localRelSet = ConcurrentHashMap.newKeySet<String>()
             val localNameSet = ConcurrentHashMap.newKeySet<String>()
-            val localNameSizeSet = ConcurrentHashMap.newKeySet<Pair<String, Long>>()
             localBooks.forEach { b ->
                 if (!b.sourceUri.isNullOrBlank()) {
-                    val normName = normalizeKey(resolveBookDisplayFileName(b))
-                    localNameSet.add(normName)
-                    if (b.fileSizeBytes > 0L) {
-                        localNameSizeSet.add(normName to b.fileSizeBytes)
+                    val fname = resolveBookDisplayFileName(b)
+                    val folder = normalizeSyncFolder(b.folderPath)
+                    val rel = if (folder.isEmpty()) fname else "$folder/$fname"
+                    localRelSet.add(normalizeKey(rel))
+                    if (folder.isEmpty()) {
+                        localNameSet.add(normalizeKey(fname))
                     }
                 }
             }
@@ -647,11 +689,13 @@ class SftpSyncManager(
             val corruptedRemoteByName = ConcurrentHashMap<String, RemoteFileEntry>()
             val workers = config.parallelWorkers.coerceIn(1, 6)
 
-            // Phase 2: Download ONLY books that do NOT exist locally (same filename locally -> never re-download)
+            // Phase 2: Download ONLY books that do NOT exist locally (folder-aware: same relative path locally -> never re-download)
             if (config.syncDownload && remoteBooks.isNotEmpty()) {
                 val toDownload = remoteBooks.filter { r ->
+                    val normRel = normalizeKey(r.relPath)
                     val normName = normalizeKey(r.fileName)
-                    val alreadyHasLocally = normName in localNameSet
+                    val alreadyHasLocally = normRel in localRelSet ||
+                        (r.folderPath.isBlank() && normName in localNameSet)
                     val alreadyOnInternal = safRoot == null &&
                         File(internalRootDir, r.relPath).let { it.isFile && it.length() > 0L }
 
@@ -765,7 +809,7 @@ class SftpSyncManager(
                                                     )
                                                     if (importedId != null) {
                                                         downloadedCount.incrementAndGet()
-                                                        localNameSizeSet.add(remote.fileName.lowercase(Locale.US) to remote.size)
+                                                        localRelSet.add(normalizeKey(remote.relPath))
                                                     }
                                                 }
                                             }
@@ -776,7 +820,7 @@ class SftpSyncManager(
                                                     fileName = remote.fileName,
                                                     expectedSize = remote.size,
                                                     actualSize = stageFile.length(),
-                                                    reason = "다운로드 오류: ${t.message ?: t.javaClass.simpleName}"
+                                                    reason = "[서버] 다운로드 오류: ${t.message ?: t.javaClass.simpleName}"
                                                 )
                                             )
                                         } finally {
@@ -803,27 +847,11 @@ class SftpSyncManager(
             // Refresh local books snapshot after parallel downloads
             localBooks = libraryRepository.getAllBooksSnapshot()
 
-            // Phase 3: Parallel Multi-Worker Safe Atomic Upload (upload everything missing on server + auto-repair corrupted remote copies)
+            // Phase 3: Parallel Multi-Worker Safe Atomic Upload (folder-aware: upload everything missing on server + auto-repair corrupted remote copies)
             if (config.syncUpload) {
                 val remoteByRel = remoteBooks.associateBy { normalizeKey(it.relPath) }
-                val remoteByName = remoteBooks.associateBy { normalizeKey(it.fileName) }
-                val remoteByNameSize = remoteBooks.map { normalizeKey(it.fileName) to it.size }.toHashSet()
-                val localRootLabel = config.localFolderLabel.trim().trim('/')
-
-                fun normalizeUploadFolder(rawFolder: String): String {
-                    val trimmed = rawFolder.trim().trim('/')
-                    if (trimmed.isEmpty() ||
-                        trimmed.equals("Inbox", ignoreCase = true) ||
-                        trimmed.equals("Library", ignoreCase = true)
-                    ) return ""
-                    if (localRootLabel.isNotBlank()) {
-                        if (trimmed.equals(localRootLabel, ignoreCase = true)) return ""
-                        if (trimmed.startsWith("$localRootLabel/", ignoreCase = true)) {
-                            return trimmed.substring(localRootLabel.length + 1).trim('/')
-                        }
-                    }
-                    return trimmed
-                }
+                val remoteRootByName = remoteBooks.filter { it.folderPath.isBlank() }
+                    .associateBy { normalizeKey(it.fileName) }
 
                 data class UploadTask(
                     val sourceUri: String,
@@ -843,12 +871,12 @@ class SftpSyncManager(
                     val ext = fname.substringAfterLast('.', "").lowercase(Locale.US)
                     if (ext !in SUPPORTED_EXTS) continue
 
-                    val folder = normalizeUploadFolder(book.folderPath)
+                    val folder = normalizeSyncFolder(book.folderPath)
                     val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
                     val relNorm = normalizeKey(relPath)
                     val nameNorm = normalizeKey(fname)
                     val corruptedTarget = corruptedRemoteByRel[relNorm]
-                        ?: corruptedRemoteByName[nameNorm]
+                        ?: if (folder.isEmpty()) corruptedRemoteByName[nameNorm] else null
 
                     if (corruptedTarget != null) {
                         if (seenUploadRel.add(normalizeKey(corruptedTarget.relPath))) {
@@ -863,12 +891,12 @@ class SftpSyncManager(
                             )
                         }
                     } else {
-                        val remoteMatch = remoteByRel[relNorm] ?: remoteByName[nameNorm]
+                        val remoteMatch = remoteByRel[relNorm]
+                            ?: if (folder.isEmpty()) remoteRootByName[nameNorm] else null
                         val existsHealthyOnServer = remoteMatch != null &&
                             remoteMatch.size > 0L &&
                             (book.fileSizeBytes <= 0L || remoteMatch.size == book.fileSizeBytes)
-                        val existsSame = book.fileSizeBytes > 0L && (nameNorm to book.fileSizeBytes) in remoteByNameSize
-                        if (!existsHealthyOnServer && !existsSame && seenUploadRel.add(relNorm)) {
+                        if (!existsHealthyOnServer && seenUploadRel.add(relNorm)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
@@ -883,25 +911,31 @@ class SftpSyncManager(
                     }
                 }
 
-                // Also scan configured local SAF sync folder directly so newly added local files upload even before manual rescan
+                // Also scan configured local SAF sync folder + all persisted library folders directly
+                // so newly added local files upload even before a manual rescan
+                val scanTreeUris = linkedSetOf<Uri>()
                 if (config.localTreeUri.isNotBlank()) {
+                    runCatching { scanTreeUris.add(Uri.parse(config.localTreeUri)) }
+                }
+                scanTreeUris.addAll(persistedTreeUris)
+                for (treeUri in scanTreeUris) {
                     val scannedLocal = runCatching {
-                        com.rebook.app.data.parser.SafFolderScanner.scanTree(context, Uri.parse(config.localTreeUri))
+                        com.rebook.app.data.parser.SafFolderScanner.scanTree(context, treeUri)
                     }.getOrDefault(emptyList())
                     for (sf in scannedLocal) {
                         val fname = sf.displayName.trim()
                         val ext = fname.substringAfterLast('.', "").lowercase(Locale.US)
                         if (ext !in SUPPORTED_EXTS) continue
-                        val folder = normalizeUploadFolder(sf.relativeFolderPath)
+                        val folder = normalizeSyncFolder(sf.relativeFolderPath)
                         val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
                         val relNorm = normalizeKey(relPath)
                         val nameNorm = normalizeKey(fname)
-                        val remoteMatch = remoteByRel[relNorm] ?: remoteByName[nameNorm]
+                        val remoteMatch = remoteByRel[relNorm]
+                            ?: if (folder.isEmpty()) remoteRootByName[nameNorm] else null
                         val existsHealthyOnServer = remoteMatch != null &&
                             remoteMatch.size > 0L &&
                             (sf.sizeBytes <= 0L || remoteMatch.size == sf.sizeBytes)
-                        val existsSame = sf.sizeBytes > 0L && (nameNorm to sf.sizeBytes) in remoteByNameSize
-                        if (!existsHealthyOnServer && !existsSame && seenUploadRel.add(relNorm)) {
+                        if (!existsHealthyOnServer && seenUploadRel.add(relNorm)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
@@ -1057,11 +1091,21 @@ class SftpSyncManager(
                                                                     fileName = fname,
                                                                     expectedSize = expectedSize,
                                                                     actualSize = remoteStatSize.coerceAtLeast(0L),
-                                                                    reason = "업로드 크기 검증 불일치 (기대 ${expectedSize}B / 서버 ${remoteStatSize}B)"
+                                                                    reason = "[서버] 업로드 크기 검증 불일치 (기대 ${expectedSize}B / 서버 ${remoteStatSize}B)"
                                                                 )
                                                             )
                                                         }
                                                     }
+                                                } else {
+                                                    corruptedList.add(
+                                                        CorruptedBookEntry(
+                                                            relPath = rel,
+                                                            fileName = fname,
+                                                            expectedSize = 0L,
+                                                            actualSize = 0L,
+                                                            reason = "[로컬] 빈 파일(0 바이트) - 업로드 건너뜀"
+                                                        )
+                                                    )
                                                 }
                                             }
                                         } catch (t: Throwable) {
@@ -1072,7 +1116,7 @@ class SftpSyncManager(
                                                     fileName = fname,
                                                     expectedSize = tmpUpload.length(),
                                                     actualSize = 0L,
-                                                    reason = "업로드 오류: ${t.message ?: t.javaClass.simpleName}"
+                                                    reason = "[서버] 업로드 오류: ${t.message ?: t.javaClass.simpleName}"
                                                 )
                                             )
                                         } finally {

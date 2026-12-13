@@ -85,34 +85,76 @@ class LibraryRepository(
     private fun normalizeFileNameKey(raw: String): String =
         java.text.Normalizer.normalize(raw.trim(), java.text.Normalizer.Form.NFC).lowercase(java.util.Locale.US)
 
+    private fun canonicalSourceUriKey(sourceUri: String?): String? {
+        if (sourceUri.isNullOrBlank()) return null
+        return when {
+            sourceUri.startsWith("content://") -> {
+                val parsed = runCatching { Uri.parse(sourceUri) }.getOrNull() ?: return null
+                val docId = runCatching { android.provider.DocumentsContract.getDocumentId(parsed) }.getOrNull()
+                if (!docId.isNullOrBlank()) {
+                    "doc::${normalizeFileNameKey(docId)}"
+                } else {
+                    "uri::${normalizeFileNameKey(Uri.decode(sourceUri))}"
+                }
+            }
+            sourceUri.startsWith("file://") -> {
+                val path = runCatching { Uri.parse(sourceUri).path }.getOrNull()
+                if (!path.isNullOrBlank()) "file::${normalizeFileNameKey(path)}" else null
+            }
+            else -> "raw::${normalizeFileNameKey(sourceUri)}"
+        }
+    }
+
     /**
-     * Removes duplicate library rows pointing to the same physical file (same sourceUri or same
-     * NFC-normalized filename + format), always keeping the entry with the highest reading progress.
+     * Removes duplicate library rows pointing to the same physical file:
+     * 1) Exact same canonical document/file URI (even if folderPath label differed), or
+     * 2) Same folderPath + same NFC-normalized filename + format.
+     * Books with the same filename in DIFFERENT folders are never merged.
+     * Always keeps the entry with the highest reading progress.
      */
     suspend fun deduplicateLibraryBooks(): Int = withContext(Dispatchers.IO) {
         val all = bookDao.getAllBooks()
         if (all.size <= 1) return@withContext 0
-        val toDelete = mutableListOf<Long>()
-        val groups = all.groupBy { b ->
+        val toDelete = linkedSetOf<Long>()
+        val keeperComparator = compareBy<BookEntity>(
+            { it.progress },
+            { it.lastReadAt },
+            { it.folderPath.length },
+            { it.fileSizeBytes },
+            { -it.id }
+        )
+
+        // Pass 1: Deduplicate identical physical files by canonical URI / SAF documentId
+        val byUri = all.mapNotNull { b -> canonicalSourceUriKey(b.sourceUri)?.let { it to b } }
+            .groupBy({ it.first }, { it.second })
+        for ((_, group) in byUri) {
+            if (group.size <= 1) continue
+            val keeper = group.maxWithOrNull(keeperComparator) ?: continue
+            group.forEach { b ->
+                if (b.id != keeper.id) toDelete.add(b.id)
+            }
+        }
+
+        // Pass 2: Deduplicate same folder + same filename + same format among remaining rows
+        val remaining = all.filter { it.id !in toDelete }
+        val byFolderAndName = remaining.groupBy { b ->
             val fname = b.sourceUri?.takeIf { it.isNotBlank() }?.let {
                 runCatching { extractDisplayFileName(Uri.parse(it)) }.getOrNull()
             }?.takeIf { it.isNotBlank() }
                 ?: "${b.title}.${b.format}"
-            "${normalizeFileNameKey(fname)}::${b.format.lowercase(java.util.Locale.US)}"
+            val folderKey = normalizeFileNameKey(b.folderPath.trim('/'))
+            "$folderKey/${normalizeFileNameKey(fname)}::${b.format.lowercase(java.util.Locale.US)}"
         }
-        for ((_, group) in groups) {
+        for ((_, group) in byFolderAndName) {
             if (group.size <= 1) continue
-            val keeper = group.maxWithOrNull(
-                compareBy<BookEntity>({ it.progress }, { it.lastReadAt }, { it.fileSizeBytes }, { -it.id })
-            ) ?: continue
+            val keeper = group.maxWithOrNull(keeperComparator) ?: continue
             group.forEach { b ->
-                if (b.id != keeper.id) {
-                    toDelete.add(b.id)
-                }
+                if (b.id != keeper.id) toDelete.add(b.id)
             }
         }
+
         if (toDelete.isNotEmpty()) {
-            toDelete.chunked(200).forEach { batch -> bookDao.deleteBooks(batch) }
+            toDelete.toList().chunked(200).forEach { batch -> bookDao.deleteBooks(batch) }
         }
         toDelete.size
     }
@@ -950,12 +992,29 @@ class LibraryRepository(
     ): Long? = withContext(Dispatchers.IO) {
         if (fileSizeBytes <= 0L) return@withContext null
         val uriStr = uri.toString()
+        val incomingCanonUri = canonicalSourceUriKey(uriStr)
         val incomingNorm = normalizeFileNameKey(fileName)
+        val cleanFolder = folderPath.trim('/')
+        val incomingFolderNorm = normalizeFileNameKey(cleanFolder)
+
+        fun isSameFolder(existingFolder: String): Boolean {
+            val ef = normalizeFileNameKey(existingFolder.trim('/'))
+            if (ef == incomingFolderNorm) return true
+            // Also match when existingFolder has a single root prefix (e.g. "Books/C#" vs "C#")
+            if (incomingFolderNorm.isNotEmpty() && ef.endsWith("/$incomingFolderNorm")) return true
+            if (ef.isNotEmpty() && incomingFolderNorm.endsWith("/$ef")) return true
+            return false
+        }
 
         val preBooks = bookDao.getAllBooks()
         val preDup = preBooks.firstOrNull { b ->
             b.sourceUri == uriStr ||
-                (b.sourceUri != null && normalizeFileNameKey(extractDisplayFileName(Uri.parse(b.sourceUri))) == incomingNorm)
+                (incomingCanonUri != null && canonicalSourceUriKey(b.sourceUri) == incomingCanonUri) ||
+                (
+                    isSameFolder(b.folderPath) &&
+                        b.sourceUri != null &&
+                        normalizeFileNameKey(extractDisplayFileName(Uri.parse(b.sourceUri))) == incomingNorm
+                    )
         }
         if (preDup != null) {
             if (preDup.fileSizeBytes != fileSizeBytes || preDup.sourceUri != uriStr) {
@@ -972,9 +1031,15 @@ class LibraryRepository(
             val existingBooks = bookDao.getAllBooks()
             val sameExisting = existingBooks.firstOrNull { b ->
                 b.sourceUri == uriStr ||
-                    (b.sourceUri != null && normalizeFileNameKey(extractDisplayFileName(Uri.parse(b.sourceUri))) == incomingNorm) ||
+                    (incomingCanonUri != null && canonicalSourceUriKey(b.sourceUri) == incomingCanonUri) ||
                     (
-                        b.format.equals(parsed.format.name, ignoreCase = true) &&
+                        isSameFolder(b.folderPath) &&
+                            b.sourceUri != null &&
+                            normalizeFileNameKey(extractDisplayFileName(Uri.parse(b.sourceUri))) == incomingNorm
+                        ) ||
+                    (
+                        isSameFolder(b.folderPath) &&
+                            b.format.equals(parsed.format.name, ignoreCase = true) &&
                             b.fileSizeBytes == fileSizeBytes &&
                             b.title.trim().equals(parsed.title.trim(), ignoreCase = true)
                         )
@@ -986,7 +1051,6 @@ class LibraryRepository(
                 return@withLock null
             }
 
-            val cleanFolder = folderPath.trim('/')
             val collectionName = if (cleanFolder.isEmpty()) "Library" else cleanFolder.substringBefore('/')
             val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
             val chosenAccent = accents[parsed.title.hashCode().and(0x7fffffff) % accents.size]
