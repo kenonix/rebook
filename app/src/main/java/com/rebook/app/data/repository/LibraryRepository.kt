@@ -32,7 +32,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
@@ -77,6 +79,42 @@ class LibraryRepository(
     private val annotationDao: AnnotationDao,
     private val sessionDao: ReadingSessionDao
 ) {
+    private val syncImportMutex = Mutex()
+
+    private fun normalizeFileNameKey(raw: String): String =
+        java.text.Normalizer.normalize(raw.trim(), java.text.Normalizer.Form.NFC).lowercase(java.util.Locale.US)
+
+    /**
+     * Removes duplicate library rows pointing to the same physical file (same sourceUri or same
+     * NFC-normalized filename + format), always keeping the entry with the highest reading progress.
+     */
+    suspend fun deduplicateLibraryBooks(): Int = withContext(Dispatchers.IO) {
+        val all = bookDao.getAllBooks()
+        if (all.size <= 1) return@withContext 0
+        val toDelete = mutableListOf<Long>()
+        val groups = all.groupBy { b ->
+            val fname = b.sourceUri?.takeIf { it.isNotBlank() }?.let {
+                runCatching { extractDisplayFileName(Uri.parse(it)) }.getOrNull()
+            }?.takeIf { it.isNotBlank() }
+                ?: "${b.title}.${b.format}"
+            "${normalizeFileNameKey(fname)}::${b.format.lowercase(java.util.Locale.US)}"
+        }
+        for ((_, group) in groups) {
+            if (group.size <= 1) continue
+            val keeper = group.maxWithOrNull(
+                compareBy<BookEntity>({ it.progress }, { it.lastReadAt }, { it.fileSizeBytes }, { -it.id })
+            ) ?: continue
+            group.forEach { b ->
+                if (b.id != keeper.id) {
+                    toDelete.add(b.id)
+                }
+            }
+        }
+        if (toDelete.isNotEmpty()) {
+            toDelete.chunked(200).forEach { batch -> bookDao.deleteBooks(batch) }
+        }
+        toDelete.size
+    }
     val booksFlow: Flow<List<Book>> = bookDao.observeAllBooks().map { list -> list.map { it.toDomain() } }
     val folderSettingsFlow: Flow<Map<String, PageTurnDirection>> =
         bookDao.observeAllFolderSettings().map { list ->
@@ -906,69 +944,84 @@ class LibraryRepository(
     ): Long? = withContext(Dispatchers.IO) {
         if (fileSizeBytes <= 0L) return@withContext null
         val uriStr = uri.toString()
-        val existingBooks = bookDao.getAllBooks()
+        val incomingNorm = normalizeFileNameKey(fileName)
 
-        if (existingBooks.any { it.sourceUri == uriStr }) {
+        val preBooks = bookDao.getAllBooks()
+        val preDup = preBooks.firstOrNull { b ->
+            b.sourceUri == uriStr ||
+                (b.sourceUri != null && normalizeFileNameKey(extractDisplayFileName(Uri.parse(b.sourceUri))) == incomingNorm)
+        }
+        if (preDup != null) {
+            if (preDup.fileSizeBytes != fileSizeBytes || preDup.sourceUri != uriStr) {
+                bookDao.updateBook(preDup.copy(fileSizeBytes = fileSizeBytes, sourceUri = uriStr))
+            }
             return@withContext null
         }
 
         val parsed = runCatching { BookImportDispatcher.parseFromUri(context, uri) }.getOrNull()
             ?: return@withContext null
 
-        val incomingName = fileName.lowercase()
-        val sameExisting = existingBooks.firstOrNull { b ->
-            b.format.equals(parsed.format.name, ignoreCase = true) &&
-                b.fileSizeBytes == fileSizeBytes &&
-                (
-                    b.title.trim().equals(parsed.title.trim(), ignoreCase = true) ||
-                        (b.sourceUri != null && extractDisplayFileName(Uri.parse(b.sourceUri)).equals(incomingName, ignoreCase = true))
-                    )
-        }
-        if (sameExisting != null) {
-            return@withContext null
-        }
-
-        val cleanFolder = folderPath.trim('/')
-        val collectionName = if (cleanFolder.isEmpty()) "Library" else cleanFolder.substringBefore('/')
-        val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
-        val chosenAccent = accents[parsed.title.hashCode().and(0x7fffffff) % accents.size]
-
-        val bookEntity = BookEntity(
-            title = parsed.title,
-            author = parsed.author,
-            format = parsed.format.name,
-            collection = collectionName,
-            folderPath = cleanFolder,
-            coverPath = parsed.coverPath,
-            accentHex = chosenAccent,
-            totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
-            totalWords = parsed.totalWords,
-            fileSizeBytes = fileSizeBytes,
-            currentChapterIndex = 0,
-            currentParagraphIndex = 0,
-            progress = 0f,
-            isFavorite = false,
-            isCompleted = false,
-            isContentParsed = parsed.chapters.isNotEmpty(),
-            addedAt = System.currentTimeMillis(),
-            lastReadAt = 0L,
-            sourceUri = uriStr
-        )
-
-        if (parsed.chapters.isEmpty()) {
-            bookDao.insertBook(bookEntity)
-        } else {
-            val chapterEntities = parsed.chapters.map { ch ->
-                ChapterEntity(
-                    bookId = 0,
-                    chapterIndex = ch.index,
-                    title = ch.title,
-                    content = ch.content,
-                    wordCount = ch.wordCount,
-                    depth = ch.depth
-                )
+        // Serialize final dedupe check + insert so parallel SFTP workers never insert the same book twice
+        syncImportMutex.withLock {
+            val existingBooks = bookDao.getAllBooks()
+            val sameExisting = existingBooks.firstOrNull { b ->
+                b.sourceUri == uriStr ||
+                    (b.sourceUri != null && normalizeFileNameKey(extractDisplayFileName(Uri.parse(b.sourceUri))) == incomingNorm) ||
+                    (
+                        b.format.equals(parsed.format.name, ignoreCase = true) &&
+                            b.fileSizeBytes == fileSizeBytes &&
+                            b.title.trim().equals(parsed.title.trim(), ignoreCase = true)
+                        )
             }
-            bookDao.insertBookWithChapters(bookEntity, chapterEntities)
+            if (sameExisting != null) {
+                if (sameExisting.fileSizeBytes != fileSizeBytes || sameExisting.sourceUri != uriStr) {
+                    bookDao.updateBook(sameExisting.copy(fileSizeBytes = fileSizeBytes, sourceUri = uriStr))
+                }
+                return@withLock null
+            }
+
+            val cleanFolder = folderPath.trim('/')
+            val collectionName = if (cleanFolder.isEmpty()) "Library" else cleanFolder.substringBefore('/')
+            val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
+            val chosenAccent = accents[parsed.title.hashCode().and(0x7fffffff) % accents.size]
+
+            val bookEntity = BookEntity(
+                title = parsed.title,
+                author = parsed.author,
+                format = parsed.format.name,
+                collection = collectionName,
+                folderPath = cleanFolder,
+                coverPath = parsed.coverPath,
+                accentHex = chosenAccent,
+                totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
+                totalWords = parsed.totalWords,
+                fileSizeBytes = fileSizeBytes,
+                currentChapterIndex = 0,
+                currentParagraphIndex = 0,
+                progress = 0f,
+                isFavorite = false,
+                isCompleted = false,
+                isContentParsed = parsed.chapters.isNotEmpty(),
+                addedAt = System.currentTimeMillis(),
+                lastReadAt = 0L,
+                sourceUri = uriStr
+            )
+
+            if (parsed.chapters.isEmpty()) {
+                bookDao.insertBook(bookEntity)
+            } else {
+                val chapterEntities = parsed.chapters.map { ch ->
+                    ChapterEntity(
+                        bookId = 0,
+                        chapterIndex = ch.index,
+                        title = ch.title,
+                        content = ch.content,
+                        wordCount = ch.wordCount,
+                        depth = ch.depth
+                    )
+                }
+                bookDao.insertBookWithChapters(bookEntity, chapterEntities)
+            }
         }
     }
 

@@ -68,6 +68,9 @@ data class SftpSyncSummary(
     val updatedProgressCount: Int = 0,
     val mergedAnnotationsCount: Int = 0,
     val skippedExisting: Int = 0,
+    val localTotalBooks: Int = 0,
+    val remoteTotalBooks: Int = 0,
+    val dedupedLocalBooks: Int = 0,
     val corruptedFiles: List<CorruptedBookEntry> = emptyList()
 ) {
     fun toKoreanSummary(): String {
@@ -80,6 +83,12 @@ data class SftpSyncSummary(
         }
         if (skippedExisting > 0) {
             parts.add("기존 동일 ${skippedExisting}권")
+        }
+        if (dedupedLocalBooks > 0) {
+            parts.add("중복 정리 ${dedupedLocalBooks}권")
+        }
+        if (localTotalBooks > 0 || remoteTotalBooks > 0) {
+            parts.add("로컬 ${localTotalBooks}권/서버 ${remoteTotalBooks}권")
         }
         parts.add("진행도 ${updatedProgressCount}건")
         parts.add("노트 ${mergedAnnotationsCount}건")
@@ -609,8 +618,9 @@ class SftpSyncManager(
             val safDirCache = HashMap<String, DocumentFile>()
             val safLock = Any()
 
-            // Auto-register any book files dropped directly into the local/SD sync folder without manual scan
+            // Auto-deduplicate any previously double-registered entries and register newly dropped local files
             _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 확인 중…")
+            val dedupedCount = runCatching { libraryRepository.deduplicateLibraryBooks() }.getOrDefault(0)
             var localBooks = libraryRepository.getAllBooksSnapshot()
             val autoImported = importUnregisteredLocalSyncFolder(safRoot, internalRootDir, localBooks)
             if (autoImported > 0) {
@@ -628,12 +638,6 @@ class SftpSyncManager(
                 }
             }
 
-            // Remember previously detected corrupted remote files (same path & same byte size)
-            // so normal sync does not waste time re-downloading the exact same broken remote file every time.
-            val prevCorruptedByKey = _status.value.corruptedFiles.associateBy {
-                normalizeKey(it.relPath) to it.expectedSize
-            }
-
             val downloadedCount = AtomicInteger(0)
             val uploadedCount = AtomicInteger(0)
             val repairedRemoteCount = AtomicInteger(0)
@@ -643,29 +647,19 @@ class SftpSyncManager(
             val corruptedRemoteByName = ConcurrentHashMap<String, RemoteFileEntry>()
             val workers = config.parallelWorkers.coerceIn(1, 6)
 
-            // Phase 2: Download ONLY books that do NOT exist locally (never re-download healthy local books or already-known corrupted remote files)
+            // Phase 2: Download ONLY books that do NOT exist locally (same filename locally -> never re-download)
             if (config.syncDownload && remoteBooks.isNotEmpty()) {
                 val toDownload = remoteBooks.filter { r ->
                     val normName = normalizeKey(r.fileName)
-                    val normRel = normalizeKey(r.relPath)
                     val alreadyHasLocally = normName in localNameSet
                     val alreadyOnInternal = safRoot == null &&
                         File(internalRootDir, r.relPath).let { it.isFile && it.length() > 0L }
-                    val knownCorrupted = prevCorruptedByKey[normRel to r.size]
 
-                    when {
-                        alreadyHasLocally && (safRoot != null || alreadyOnInternal) -> {
-                            skippedCount++
-                            false
-                        }
-                        knownCorrupted != null -> {
-                            // Keep in corrupted list without re-downloading broken remote bytes
-                            corruptedRemoteByRel[normRel] = r
-                            corruptedRemoteByName[normName] = r
-                            corruptedList.add(knownCorrupted)
-                            false
-                        }
-                        else -> true
+                    if (alreadyHasLocally && (safRoot != null || alreadyOnInternal)) {
+                        skippedCount++
+                        false
+                    } else {
+                        true
                     }
                 }
 
@@ -719,7 +713,7 @@ class SftpSyncManager(
                                                         fileName = remote.fileName,
                                                         expectedSize = remote.size,
                                                         actualSize = stageFile.length(),
-                                                        reason = corruptReason
+                                                        reason = "[서버] $corruptReason"
                                                     )
                                                 )
                                             } else {
@@ -976,7 +970,7 @@ class SftpSyncManager(
                                                         fileName = fname,
                                                         expectedSize = 0L,
                                                         actualSize = 0L,
-                                                        reason = "로컬 파일 열기 실패 (권한 만료 또는 파일 없음)"
+                                                        reason = "[로컬] 파일 열기 실패 (권한 만료 또는 파일 없음)"
                                                     )
                                                 )
                                             } else {
@@ -999,7 +993,7 @@ class SftpSyncManager(
                                                                 fileName = fname,
                                                                 expectedSize = expectedSize,
                                                                 actualSize = expectedSize,
-                                                                reason = "로컬 파일 손상(업로드 건너뜀): $corruptReason"
+                                                                reason = "[로컬] 파일 손상(업로드 건너뜀): $corruptReason"
                                                             )
                                                         )
                                                     } else {
@@ -1294,6 +1288,9 @@ class SftpSyncManager(
                 updatedProgressCount = updatedProgress,
                 mergedAnnotationsCount = mergedAnnotations,
                 skippedExisting = skippedCount,
+                localTotalBooks = localBooks.size,
+                remoteTotalBooks = remoteBooks.size,
+                dedupedLocalBooks = dedupedCount,
                 corruptedFiles = finalCorrupted
             )
             val summaryText = summary.toKoreanSummary()
