@@ -122,22 +122,23 @@ fun LibraryScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val removeMissingOnRescan by viewModel.removeMissingOnRescan.collectAsStateWithLifecycle()
     val removedMissingBooks by viewModel.removedMissingBooks.collectAsStateWithLifecycle()
+    val exportContext = LocalContext.current
     val saveRemovedMissingReportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain")
     ) { outUri ->
         if (outUri != null && removedMissingBooks.isNotEmpty()) {
             runCatching {
                 val report = com.rebook.app.data.repository.buildRemovedMissingReportText(removedMissingBooks)
-                context.contentResolver.openOutputStream(outUri, "wt")?.use { os ->
+                exportContext.contentResolver.openOutputStream(outUri, "wt")?.use { os ->
                     os.write(report.toByteArray(Charsets.UTF_8))
                 }
                 Toast.makeText(
-                    context,
+                    exportContext,
                     "삭제된 책 목록을 저장했습니다 (${removedMissingBooks.size}권)",
                     Toast.LENGTH_SHORT
                 ).show()
             }.onFailure { err ->
-                Toast.makeText(context, "목록 저장 실패: ${err.message}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(exportContext, "목록 저장 실패: ${err.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
