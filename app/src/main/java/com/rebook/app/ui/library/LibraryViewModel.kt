@@ -420,15 +420,18 @@ class LibraryViewModel(
                     val removedPart = if (progress.removedMissingCount > 0) {
                         " · 없는 파일 ${progress.removedMissingCount}권 삭제됨"
                     } else ""
+                    val dedupPart = if (progress.dedupedCount > 0) {
+                        " · 중복 ${progress.dedupedCount}권 정리됨"
+                    } else ""
                     statusMessageFlow.value = when {
-                        progress.totalDiscovered == 0 && progress.removedMissingCount > 0 ->
-                            "재스캔 완료: 없는 파일 ${progress.removedMissingCount}권을 목록에서 삭제했습니다"
+                        progress.totalDiscovered == 0 && (progress.removedMissingCount > 0 || progress.dedupedCount > 0) ->
+                            "재스캔 완료$removedPart$dedupPart"
                         progress.totalDiscovered == 0 ->
                             "등록된 기존 폴더가 없거나 책 파일을 찾지 못했습니다"
                         progress.newlyIndexedCount == 0 ->
-                            "기존 폴더 스캔 완료: 총 ${progress.totalDiscovered}권 (새 책 없음)$removedPart"
+                            "기존 폴더 스캔 완료: 총 ${progress.totalDiscovered}권 (새 책 없음)$removedPart$dedupPart"
                         else ->
-                            "기존 폴더 스캔 완료: ${progress.newlyIndexedCount}권 새로 추가됨$removedPart"
+                            "기존 폴더 스캔 완료: ${progress.newlyIndexedCount}권 새로 추가됨$removedPart$dedupPart"
                     }
                 }
             }

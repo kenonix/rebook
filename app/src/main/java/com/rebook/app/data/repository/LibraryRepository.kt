@@ -52,6 +52,7 @@ data class FolderImportProgress(
     val skippedDuplicates: Int = 0,
     val removedMissingCount: Int = 0,
     val removedMissingBooks: List<RemovedMissingBookEntry> = emptyList(),
+    val dedupedCount: Int = 0,
     val isScanning: Boolean = false,
     val isFinished: Boolean = false,
     val workers: Int = 6
@@ -443,12 +444,16 @@ class LibraryRepository(
             }
         }
 
+        // Auto-deduplicate any duplicate entries pointing to the same physical file
+        val deduped = deduplicateLibraryBooks()
+
         if (discovered.isEmpty()) {
             emit(
                 FolderImportProgress(
                     totalDiscovered = 0,
                     removedMissingCount = removedMissing,
                     removedMissingBooks = removedMissingEntries,
+                    dedupedCount = deduped,
                     isScanning = false,
                     isFinished = true
                 )
@@ -534,6 +539,7 @@ class LibraryRepository(
                 skippedDuplicates = skipped,
                 removedMissingCount = removedMissing,
                 removedMissingBooks = removedMissingEntries,
+                dedupedCount = deduped,
                 isScanning = false,
                 isFinished = true,
                 workers = concurrencyLimit
