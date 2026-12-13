@@ -74,6 +74,8 @@ class LibraryViewModel(
     private val layoutFlow = MutableStateFlow(LibraryLayout.LIST)
     private val densityFlow = MutableStateFlow(ViewDensity.MEDIUM)
     private val isFolderTreeModeFlow = MutableStateFlow(true)
+    private val _removeMissingOnRescan = MutableStateFlow(false)
+    val removeMissingOnRescan: StateFlow<Boolean> = _removeMissingOnRescan
     private val currentFolderPathFlow = MutableStateFlow("")
     private val searchQueryFlow = MutableStateFlow("")
     private val isImportingFlow = MutableStateFlow(false)
@@ -96,6 +98,7 @@ class LibraryViewModel(
                 densityFlow.value = s.libraryDensity
                 sortFlow.value = s.librarySort
                 isFolderTreeModeFlow.value = s.libraryFolderTreeMode
+                _removeMissingOnRescan.value = s.removeMissingOnRescan
             }
         }
     }
@@ -380,21 +383,42 @@ class LibraryViewModel(
         }
     }
 
+    fun toggleRemoveMissingOnRescan() {
+        val next = !_removeMissingOnRescan.value
+        _removeMissingOnRescan.value = next
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(removeMissingOnRescan = next) }
+        }
+    }
+
     fun rescanLoadedFolders() {
         viewModelScope.launch {
             if (isImportingFlow.value) return@launch
             isImportingFlow.value = true
-            statusMessageFlow.value = "기존 폴더 다시 스캔 중…"
+            val removeMissing = _removeMissingOnRescan.value
+            statusMessageFlow.value = if (removeMissing) {
+                "기존 폴더 다시 스캔 및 없는 파일 정리 중…"
+            } else {
+                "기존 폴더 다시 스캔 중…"
+            }
             val savedUris = preferences.getImportedFolderUris()
-            repository.rescanLoadedFolders(savedUris).collect { progress ->
+            repository.rescanLoadedFolders(savedUris, removeMissingFiles = removeMissing).collect { progress ->
                 folderImportFlow.value = progress
                 if (progress.isFinished) {
                     isImportingFlow.value = false
                     folderImportFlow.value = null
+                    val removedPart = if (progress.removedMissingCount > 0) {
+                        " · 없는 파일 ${progress.removedMissingCount}권 삭제됨"
+                    } else ""
                     statusMessageFlow.value = when {
-                        progress.totalDiscovered == 0 -> "등록된 기존 폴더가 없거나 책 파일을 찾지 못했습니다"
-                        progress.newlyIndexedCount == 0 -> "기존 폴더 스캔 완료: 총 ${progress.totalDiscovered}권 (새 책 없음)"
-                        else -> "기존 폴더 스캔 완료: ${progress.newlyIndexedCount}권 새로 추가됨"
+                        progress.totalDiscovered == 0 && progress.removedMissingCount > 0 ->
+                            "재스캔 완료: 없는 파일 ${progress.removedMissingCount}권을 목록에서 삭제했습니다"
+                        progress.totalDiscovered == 0 ->
+                            "등록된 기존 폴더가 없거나 책 파일을 찾지 못했습니다"
+                        progress.newlyIndexedCount == 0 ->
+                            "기존 폴더 스캔 완료: 총 ${progress.totalDiscovered}권 (새 책 없음)$removedPart"
+                        else ->
+                            "기존 폴더 스캔 완료: ${progress.newlyIndexedCount}권 새로 추가됨$removedPart"
                     }
                 }
             }

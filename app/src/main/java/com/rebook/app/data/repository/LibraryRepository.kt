@@ -41,6 +41,7 @@ data class FolderImportProgress(
     val processedCount: Int = 0,
     val newlyIndexedCount: Int = 0,
     val skippedDuplicates: Int = 0,
+    val removedMissingCount: Int = 0,
     val isScanning: Boolean = false,
     val isFinished: Boolean = false,
     val workers: Int = 6
@@ -321,7 +322,10 @@ class LibraryRepository(
      * Re-scans all previously loaded SAF folders (both persisted in DataStore and
      * Android's persistedUriPermissions) to pick up newly added books without duplicating existing ones.
      */
-    fun rescanLoadedFolders(savedFolderUris: Set<String>): Flow<FolderImportProgress> = flow {
+    fun rescanLoadedFolders(
+        savedFolderUris: Set<String>,
+        removeMissingFiles: Boolean = false
+    ): Flow<FolderImportProgress> = flow {
         val persistedTreeUris = context.contentResolver.persistedUriPermissions
             .filter { it.isReadPermission }
             .map { it.uri }
@@ -332,11 +336,6 @@ class LibraryRepository(
         val combinedUris = linkedSetOf<Uri>()
         savedFolderUris.forEach { runCatching { combinedUris.add(Uri.parse(it)) } }
         combinedUris.addAll(persistedTreeUris)
-
-        if (combinedUris.isEmpty()) {
-            emit(FolderImportProgress(totalDiscovered = 0, isScanning = false, isFinished = true))
-            return@flow
-        }
 
         emit(FolderImportProgress(isScanning = true))
         val discovered = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
@@ -351,8 +350,37 @@ class LibraryRepository(
             }
         }
 
+        // Optional cleanup: remove books whose underlying file no longer exists on device/SAF
+        var removedMissing = 0
+        if (removeMissingFiles) {
+            val allBooks = bookDao.getAllBooks()
+            val missingIds = mutableListOf<Long>()
+            for (b in allBooks) {
+                val src = b.sourceUri.orEmpty()
+                if (src.isBlank()) continue
+                if (src in seenUris) continue
+                val exists = checkBookSourceExists(src)
+                if (!exists) {
+                    missingIds.add(b.id)
+                }
+            }
+            if (missingIds.isNotEmpty()) {
+                missingIds.chunked(200).forEach { batch ->
+                    bookDao.deleteBooks(batch)
+                }
+                removedMissing = missingIds.size
+            }
+        }
+
         if (discovered.isEmpty()) {
-            emit(FolderImportProgress(totalDiscovered = 0, isScanning = false, isFinished = true))
+            emit(
+                FolderImportProgress(
+                    totalDiscovered = 0,
+                    removedMissingCount = removedMissing,
+                    isScanning = false,
+                    isFinished = true
+                )
+            )
             return@flow
         }
 
@@ -432,12 +460,28 @@ class LibraryRepository(
                 processedCount = discovered.size,
                 newlyIndexedCount = newlyIndexed,
                 skippedDuplicates = skipped,
+                removedMissingCount = removedMissing,
                 isScanning = false,
                 isFinished = true,
                 workers = concurrencyLimit
             )
         )
     }.flowOn(Dispatchers.IO)
+
+    private fun checkBookSourceExists(sourceUri: String): Boolean {
+        return runCatching {
+            when {
+                sourceUri.startsWith("content://") -> {
+                    context.contentResolver.openFileDescriptor(Uri.parse(sourceUri), "r")?.use { true } ?: false
+                }
+                sourceUri.startsWith("file://") -> {
+                    val path = Uri.parse(sourceUri).path
+                    !path.isNullOrBlank() && java.io.File(path).isFile
+                }
+                else -> java.io.File(sourceUri).isFile
+            }
+        }.getOrDefault(false)
+    }
 
     /**
      * Re-scans and regenerates cover thumbnails for all books in the library that have a sourceUri.

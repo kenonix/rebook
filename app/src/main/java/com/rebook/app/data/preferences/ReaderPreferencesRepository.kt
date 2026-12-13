@@ -98,6 +98,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val LIBRARY_DENSITY = stringPreferencesKey("library_density")
         val LIBRARY_SORT = stringPreferencesKey("library_sort")
         val LIBRARY_FOLDER_TREE_MODE = booleanPreferencesKey("library_folder_tree_mode")
+        val REMOVE_MISSING_ON_RESCAN = booleanPreferencesKey("remove_missing_on_rescan")
         val IMPORTED_FOLDER_URIS = stringSetPreferencesKey("imported_folder_uris")
     }
 
@@ -230,7 +231,8 @@ class ReaderPreferencesRepository(private val context: Context) {
                 ?: ViewDensity.MEDIUM,
             librarySort = prefs[Keys.LIBRARY_SORT]?.let { runCatching { LibrarySort.valueOf(it) }.getOrNull() }
                 ?: LibrarySort.RECENT,
-            libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true
+            libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true,
+            removeMissingOnRescan = prefs[Keys.REMOVE_MISSING_ON_RESCAN] ?: false
         )
     }
 
@@ -309,7 +311,8 @@ class ReaderPreferencesRepository(private val context: Context) {
                     ?: ViewDensity.MEDIUM,
                 librarySort = prefs[Keys.LIBRARY_SORT]?.let { runCatching { LibrarySort.valueOf(it) }.getOrNull() }
                     ?: LibrarySort.RECENT,
-                libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true
+                libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true,
+            removeMissingOnRescan = prefs[Keys.REMOVE_MISSING_ON_RESCAN] ?: false
             )
             val updated = transform(current)
             prefs[Keys.APP_THEME_MODE] = updated.appThemeMode.name
@@ -379,6 +382,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.LIBRARY_DENSITY] = updated.libraryDensity.name
             prefs[Keys.LIBRARY_SORT] = updated.librarySort.name
             prefs[Keys.LIBRARY_FOLDER_TREE_MODE] = updated.libraryFolderTreeMode
+            prefs[Keys.REMOVE_MISSING_ON_RESCAN] = updated.removeMissingOnRescan
         }
     }
 }

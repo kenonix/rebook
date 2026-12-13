@@ -38,6 +38,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -351,6 +352,32 @@ fun StatsScreen(
                                     )
                                 }
                             }
+                        }
+                        RebookDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text(
+                                    text = tr("재스캔 시 없는 파일 자동 삭제", "Remove Missing Files on Rescan"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.foreground
+                                )
+                                Text(
+                                    text = tr(
+                                        "폴더 다시 스캔 시 기기에서 삭제된 책은 서재 목록에서도 자동으로 제거합니다",
+                                        "Automatically remove books whose source files no longer exist when rescanning"
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.foregroundSubtle
+                                )
+                            }
+                            Switch(
+                                checked = state.removeMissingOnRescan,
+                                onCheckedChange = { viewModel.setRemoveMissingOnRescan(it) }
+                            )
                         }
                     }
                 }

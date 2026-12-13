@@ -39,7 +39,8 @@ data class StatsUiState(
     val activeCustomAppThemeId: String? = null,
     val customAppThemes: List<CustomThemePreset> = emptyList(),
     val appLanguage: AppLanguage = AppLanguage.KO,
-    val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR
+    val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR,
+    val removeMissingOnRescan: Boolean = false
 )
 
 class StatsViewModel(
@@ -93,7 +94,8 @@ class StatsViewModel(
             activeCustomAppThemeId = settings.activeCustomAppThemeId,
             customAppThemes = customAppThemes,
             appLanguage = settings.appLanguage,
-            pageTurnDirection = settings.pageTurnDirection
+            pageTurnDirection = settings.pageTurnDirection,
+            removeMissingOnRescan = settings.removeMissingOnRescan
         )
     }.stateIn(
         scope = viewModelScope,
@@ -148,6 +150,12 @@ class StatsViewModel(
     fun setPageTurnDirection(direction: PageTurnDirection) {
         viewModelScope.launch {
             preferences.updateSettings { it.copy(pageTurnDirection = direction) }
+        }
+    }
+
+    fun setRemoveMissingOnRescan(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.updateSettings { it.copy(removeMissingOnRescan = enabled) }
         }
     }
 

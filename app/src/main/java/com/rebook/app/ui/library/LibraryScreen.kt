@@ -66,6 +66,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -116,6 +117,7 @@ fun LibraryScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val removeMissingOnRescan by viewModel.removeMissingOnRescan.collectAsStateWithLifecycle()
     val sftpConfig by viewModel.sftpConfigFlow.collectAsStateWithLifecycle()
     val sftpSyncStatus by viewModel.sftpSyncStatus.collectAsStateWithLifecycle()
     val sftpTestMessage by viewModel.sftpTestMessage.collectAsStateWithLifecycle()
@@ -333,6 +335,21 @@ fun LibraryScreen(
                                 scanMenuExpanded = false
                                 viewModel.rescanLoadedFolders()
                             }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = tr("재스캔 시 없는 파일 삭제", "Remove Missing on Rescan"),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            trailingIcon = {
+                                Switch(
+                                    checked = removeMissingOnRescan,
+                                    onCheckedChange = { viewModel.toggleRemoveMissingOnRescan() }
+                                )
+                            },
+                            onClick = { viewModel.toggleRemoveMissingOnRescan() }
                         )
                         DropdownMenuItem(
                             text = { Text(tr("책 표지 다시 스캔", "Rescan All Book Covers")) },

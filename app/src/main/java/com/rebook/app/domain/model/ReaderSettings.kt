@@ -109,5 +109,6 @@ data class ReaderSettings(
     val libraryLayout: LibraryLayout = LibraryLayout.LIST,
     val libraryDensity: ViewDensity = ViewDensity.MEDIUM,
     val librarySort: LibrarySort = LibrarySort.RECENT,
-    val libraryFolderTreeMode: Boolean = true
+    val libraryFolderTreeMode: Boolean = true,
+    val removeMissingOnRescan: Boolean = false
 )
