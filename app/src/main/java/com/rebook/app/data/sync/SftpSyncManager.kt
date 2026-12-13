@@ -31,6 +31,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -167,6 +168,9 @@ class SftpSyncManager(
         channel.connect(CONNECT_TIMEOUT_MS)
         return session to channel
     }
+
+    private fun normalizeKey(raw: String): String =
+        Normalizer.normalize(raw.trim(), Normalizer.Form.NFC).lowercase(Locale.US)
 
     private fun normalizeRemoteRoot(raw: String): String {
         val trimmed = raw.trim().replace('\\', '/')
@@ -612,12 +616,22 @@ class SftpSyncManager(
             if (autoImported > 0) {
                 localBooks = libraryRepository.getAllBooksSnapshot()
             }
-            val localNameSizeSet = ConcurrentHashMap.newKeySet<Pair<String, Long>>().apply {
-                localBooks.forEach { b ->
-                    if (!b.sourceUri.isNullOrBlank()) {
-                        add(resolveBookDisplayFileName(b).lowercase(Locale.US) to b.fileSizeBytes)
+            val localNameSet = ConcurrentHashMap.newKeySet<String>()
+            val localNameSizeSet = ConcurrentHashMap.newKeySet<Pair<String, Long>>()
+            localBooks.forEach { b ->
+                if (!b.sourceUri.isNullOrBlank()) {
+                    val normName = normalizeKey(resolveBookDisplayFileName(b))
+                    localNameSet.add(normName)
+                    if (b.fileSizeBytes > 0L) {
+                        localNameSizeSet.add(normName to b.fileSizeBytes)
                     }
                 }
+            }
+
+            // Remember previously detected corrupted remote files (same path & same byte size)
+            // so normal sync does not waste time re-downloading the exact same broken remote file every time.
+            val prevCorruptedByKey = _status.value.corruptedFiles.associateBy {
+                normalizeKey(it.relPath) to it.expectedSize
             }
 
             val downloadedCount = AtomicInteger(0)
@@ -629,17 +643,29 @@ class SftpSyncManager(
             val corruptedRemoteByName = ConcurrentHashMap<String, RemoteFileEntry>()
             val workers = config.parallelWorkers.coerceIn(1, 6)
 
-            // Phase 2: Parallel Multi-Worker Download + Integrity Check + Parallel Rust Indexing
+            // Phase 2: Download ONLY books that do NOT exist locally (never re-download healthy local books or already-known corrupted remote files)
             if (config.syncDownload && remoteBooks.isNotEmpty()) {
                 val toDownload = remoteBooks.filter { r ->
-                    val alreadyInDb = (r.fileName.lowercase(Locale.US) to r.size) in localNameSizeSet
+                    val normName = normalizeKey(r.fileName)
+                    val normRel = normalizeKey(r.relPath)
+                    val alreadyHasLocally = normName in localNameSet
                     val alreadyOnInternal = safRoot == null &&
-                        File(internalRootDir, r.relPath).let { it.isFile && it.length() == r.size }
-                    if (alreadyInDb && (safRoot != null || alreadyOnInternal)) {
-                        skippedCount++
-                        false
-                    } else {
-                        true
+                        File(internalRootDir, r.relPath).let { it.isFile && it.length() > 0L }
+                    val knownCorrupted = prevCorruptedByKey[normRel to r.size]
+
+                    when {
+                        alreadyHasLocally && (safRoot != null || alreadyOnInternal) -> {
+                            skippedCount++
+                            false
+                        }
+                        knownCorrupted != null -> {
+                            // Keep in corrupted list without re-downloading broken remote bytes
+                            corruptedRemoteByRel[normRel] = r
+                            corruptedRemoteByName[normName] = r
+                            corruptedList.add(knownCorrupted)
+                            false
+                        }
+                        else -> true
                     }
                 }
 
@@ -685,8 +711,8 @@ class SftpSyncManager(
                                             } else null
 
                                             if (corruptReason != null) {
-                                                corruptedRemoteByRel[remote.relPath.lowercase(Locale.US)] = remote
-                                                corruptedRemoteByName[remote.fileName.lowercase(Locale.US)] = remote
+                                                corruptedRemoteByRel[normalizeKey(remote.relPath)] = remote
+                                                corruptedRemoteByName[normalizeKey(remote.fileName)] = remote
                                                 corruptedList.add(
                                                     CorruptedBookEntry(
                                                         relPath = remote.relPath,
@@ -783,10 +809,11 @@ class SftpSyncManager(
             // Refresh local books snapshot after parallel downloads
             localBooks = libraryRepository.getAllBooksSnapshot()
 
-            // Phase 3: Parallel Multi-Worker Safe Atomic Upload & Corrupted Remote Auto-Repair
+            // Phase 3: Parallel Multi-Worker Safe Atomic Upload (upload everything missing on server + auto-repair corrupted remote copies)
             if (config.syncUpload) {
-                val remoteByRel = remoteBooks.associateBy { it.relPath.lowercase(Locale.US) }
-                val remoteByNameSize = remoteBooks.map { it.fileName.lowercase(Locale.US) to it.size }.toHashSet()
+                val remoteByRel = remoteBooks.associateBy { normalizeKey(it.relPath) }
+                val remoteByName = remoteBooks.associateBy { normalizeKey(it.fileName) }
+                val remoteByNameSize = remoteBooks.map { normalizeKey(it.fileName) to it.size }.toHashSet()
                 val localRootLabel = config.localFolderLabel.trim().trim('/')
 
                 fun normalizeUploadFolder(rawFolder: String): String {
@@ -824,12 +851,13 @@ class SftpSyncManager(
 
                     val folder = normalizeUploadFolder(book.folderPath)
                     val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
-                    val relLower = relPath.lowercase(Locale.US)
-                    val corruptedTarget = corruptedRemoteByRel[relLower]
-                        ?: corruptedRemoteByName[fname.lowercase(Locale.US)]
+                    val relNorm = normalizeKey(relPath)
+                    val nameNorm = normalizeKey(fname)
+                    val corruptedTarget = corruptedRemoteByRel[relNorm]
+                        ?: corruptedRemoteByName[nameNorm]
 
                     if (corruptedTarget != null) {
-                        if (seenUploadRel.add(corruptedTarget.relPath.lowercase(Locale.US))) {
+                        if (seenUploadRel.add(normalizeKey(corruptedTarget.relPath))) {
                             uploadTasks.add(
                                 UploadTask(
                                     sourceUri = src,
@@ -841,12 +869,12 @@ class SftpSyncManager(
                             )
                         }
                     } else {
-                        val remoteAtPath = remoteByRel[relLower]
-                        val existsSameAtPath = remoteAtPath != null &&
-                            remoteAtPath.size > 0L &&
-                            (book.fileSizeBytes <= 0L || remoteAtPath.size == book.fileSizeBytes)
-                        val existsSame = book.fileSizeBytes > 0L && (fname.lowercase(Locale.US) to book.fileSizeBytes) in remoteByNameSize
-                        if (!existsSameAtPath && !existsSame && seenUploadRel.add(relLower)) {
+                        val remoteMatch = remoteByRel[relNorm] ?: remoteByName[nameNorm]
+                        val existsHealthyOnServer = remoteMatch != null &&
+                            remoteMatch.size > 0L &&
+                            (book.fileSizeBytes <= 0L || remoteMatch.size == book.fileSizeBytes)
+                        val existsSame = book.fileSizeBytes > 0L && (nameNorm to book.fileSizeBytes) in remoteByNameSize
+                        if (!existsHealthyOnServer && !existsSame && seenUploadRel.add(relNorm)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
@@ -872,13 +900,14 @@ class SftpSyncManager(
                         if (ext !in SUPPORTED_EXTS) continue
                         val folder = normalizeUploadFolder(sf.relativeFolderPath)
                         val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
-                        val relLower = relPath.lowercase(Locale.US)
-                        val remoteAtPath = remoteByRel[relLower]
-                        val existsSameAtPath = remoteAtPath != null &&
-                            remoteAtPath.size > 0L &&
-                            (sf.sizeBytes <= 0L || remoteAtPath.size == sf.sizeBytes)
-                        val existsSame = sf.sizeBytes > 0L && (fname.lowercase(Locale.US) to sf.sizeBytes) in remoteByNameSize
-                        if (!existsSameAtPath && !existsSame && seenUploadRel.add(relLower)) {
+                        val relNorm = normalizeKey(relPath)
+                        val nameNorm = normalizeKey(fname)
+                        val remoteMatch = remoteByRel[relNorm] ?: remoteByName[nameNorm]
+                        val existsHealthyOnServer = remoteMatch != null &&
+                            remoteMatch.size > 0L &&
+                            (sf.sizeBytes <= 0L || remoteMatch.size == sf.sizeBytes)
+                        val existsSame = sf.sizeBytes > 0L && (nameNorm to sf.sizeBytes) in remoteByNameSize
+                        if (!existsHealthyOnServer && !existsSame && seenUploadRel.add(relNorm)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
