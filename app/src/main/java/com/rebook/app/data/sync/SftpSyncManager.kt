@@ -473,6 +473,94 @@ class SftpSyncManager(
         }
     }
 
+    private suspend fun importUnregisteredLocalSyncFolder(
+        safRoot: DocumentFile?,
+        internalRootDir: File,
+        existingBooks: List<BookEntity>
+    ): Int {
+        val existingUris = existingBooks.mapNotNull { it.sourceUri }.toHashSet()
+        val existingNameSizes = existingBooks.mapNotNull { b ->
+            if (b.sourceUri.isNullOrBlank()) null
+            else resolveBookDisplayFileName(b).lowercase(Locale.US) to b.fileSizeBytes
+        }.toHashSet()
+
+        var imported = 0
+        if (safRoot != null) {
+            suspend fun walkSaf(dir: DocumentFile, relFolder: String) {
+                val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+                for (child in children) {
+                    val name = child.name ?: continue
+                    if (name.startsWith(".") || name.endsWith(".part") || name.endsWith(".tmp")) continue
+                    if (child.isDirectory) {
+                        val nextFolder = if (relFolder.isEmpty()) name else "$relFolder/$name"
+                        walkSaf(child, nextFolder)
+                    } else if (child.isFile) {
+                        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+                        val size = child.length()
+                        if (ext !in SUPPORTED_EXTS || size <= 0L) continue
+                        val uriStr = child.uri.toString()
+                        val key = name.lowercase(Locale.US) to size
+                        if (uriStr in existingUris || key in existingNameSizes) continue
+                        val addedId = runCatching {
+                            libraryRepository.importSyncedBookUri(
+                                uri = child.uri,
+                                fileName = name,
+                                fileSizeBytes = size,
+                                folderPath = relFolder
+                            )
+                        }.getOrNull()
+                        if (addedId != null) {
+                            existingUris.add(uriStr)
+                            existingNameSizes.add(key)
+                            imported++
+                        }
+                    }
+                }
+            }
+            walkSaf(safRoot, "")
+        } else if (internalRootDir.exists()) {
+            fun walkLocal(dir: File, relFolder: String, out: MutableList<Triple<File, String, String>>) {
+                val children = dir.listFiles() ?: return
+                for (child in children) {
+                    val name = child.name
+                    if (name.startsWith(".") || name.endsWith(".part") || name.endsWith(".tmp")) continue
+                    if (child.isDirectory) {
+                        val nextFolder = if (relFolder.isEmpty()) name else "$relFolder/$name"
+                        walkLocal(child, nextFolder, out)
+                    } else if (child.isFile) {
+                        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+                        if (ext in SUPPORTED_EXTS && child.length() > 0L) {
+                            out.add(Triple(child, name, relFolder))
+                        }
+                    }
+                }
+            }
+            val found = mutableListOf<Triple<File, String, String>>()
+            walkLocal(internalRootDir, "", found)
+            for ((file, name, relFolder) in found) {
+                val uri = Uri.fromFile(file)
+                val uriStr = uri.toString()
+                val size = file.length()
+                val key = name.lowercase(Locale.US) to size
+                if (uriStr in existingUris || key in existingNameSizes) continue
+                val addedId = runCatching {
+                    libraryRepository.importSyncedBookUri(
+                        uri = uri,
+                        fileName = name,
+                        fileSizeBytes = size,
+                        folderPath = relFolder
+                    )
+                }.getOrNull()
+                if (addedId != null) {
+                    existingUris.add(uriStr)
+                    existingNameSizes.add(key)
+                    imported++
+                }
+            }
+        }
+        return imported
+    }
+
     suspend fun syncNow(configOverride: SftpConfig? = null): Result<SftpSyncSummary> = withContext(Dispatchers.IO) {
         if (!syncMutex.tryLock()) {
             return@withContext Result.failure(IllegalStateException("이미 동기화가 진행 중입니다."))
@@ -482,7 +570,7 @@ class SftpSyncManager(
         try {
             val config = configOverride ?: configRepository.getConfig()
             if (!config.isConfigured) {
-                return@withContext Result.failure(IllegalArgumentException("SFTP 서버 설정이 완료되지 않았습니다."))
+                error("SFTP 서버 설정이 완료되지 않았습니다.")
             }
 
             _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "SFTP 서버 연결 중…")
@@ -507,16 +595,20 @@ class SftpSyncManager(
             } else null
 
             if (config.localTreeUri.isNotBlank() && safRoot == null) {
-                return@withContext Result.failure(
-                    IllegalStateException("선택한 SD카드/로컬 폴더에 쓰기 권한이 없습니다. 폴더를 다시 선택해 주세요.")
-                )
+                error("선택한 SD카드/로컬 폴더에 쓰기 권한이 없습니다. 폴더를 다시 선택해 주세요.")
             }
 
             val internalRootDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
             val safDirCache = HashMap<String, DocumentFile>()
             val safLock = Any()
 
+            // Auto-register any book files dropped directly into the local/SD sync folder without manual scan
+            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 확인 중…")
             var localBooks = libraryRepository.getAllBooksSnapshot()
+            val autoImported = importUnregisteredLocalSyncFolder(safRoot, internalRootDir, localBooks)
+            if (autoImported > 0) {
+                localBooks = libraryRepository.getAllBooksSnapshot()
+            }
             val localNameSizeSet = ConcurrentHashMap.newKeySet<Pair<String, Long>>().apply {
                 localBooks.forEach { b ->
                     if (!b.sourceUri.isNullOrBlank()) {
@@ -1223,7 +1315,9 @@ class SftpSyncManager(
      */
     suspend fun repairCorruptedRemoteBooks(config: SftpConfig): Result<String> = withContext(Dispatchers.IO) {
         if (!config.isConfigured) {
-            return@withContext Result.failure(IllegalArgumentException("SFTP 호스트와 사용자명을 먼저 입력해주세요."))
+            val msg = "SFTP 호스트와 사용자명을 먼저 입력해주세요."
+            _status.value = _status.value.copy(isRunning = false, lastError = msg)
+            return@withContext Result.failure(IllegalArgumentException(msg))
         }
         if (!syncMutex.tryLock()) {
             return@withContext Result.failure(IllegalStateException("이미 동기화 또는 복구 작업이 진행 중입니다."))
@@ -1272,22 +1366,25 @@ class SftpSyncManager(
                 return@withContext Result.success(msg)
             }
 
-            // Index local library books by lowercase filename for fast healthy-local-copy lookup
-            val localBooks = libraryRepository.getAllBooksSnapshot()
+            val safRoot = config.localTreeUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
+                runCatching { DocumentFile.fromTreeUri(context, Uri.parse(uriStr)) }.getOrNull()
+                    ?.takeIf { it.exists() && it.canWrite() }
+            }
+            val internalRootDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
+            val safDirCache = HashMap<String, DocumentFile>()
+            val safLock = Any()
+
+            // Also auto-detect any unregistered books in the local/SD sync folder so healthy local copies are found
+            var localBooks = libraryRepository.getAllBooksSnapshot()
+            if (importUnregisteredLocalSyncFolder(safRoot, internalRootDir, localBooks) > 0) {
+                localBooks = libraryRepository.getAllBooksSnapshot()
+            }
             val localByName = HashMap<String, BookEntity>()
             localBooks.forEach { b ->
                 if (!b.sourceUri.isNullOrBlank()) {
                     localByName.putIfAbsent(resolveBookDisplayFileName(b).lowercase(Locale.US), b)
                 }
             }
-
-            val safRoot = config.localTreeUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
-                runCatching { DocumentFile.fromTreeUri(context, Uri.parse(uriStr)) }.getOrNull()
-                    ?.takeIf { it.exists() && it.canWrite() }
-            }
-            val internalRootDir = File(context.filesDir, "sftp_synced_books").apply { mkdirs() }
-            val safDirCache = HashMap<String, DocumentFile>()
-            val safLock = Any()
 
             val workers = config.parallelWorkers.coerceIn(1, 6)
             val total = targets.size
