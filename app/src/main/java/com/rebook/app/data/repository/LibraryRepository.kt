@@ -340,8 +340,24 @@ class LibraryRepository(
             return@flow
         }
 
-        val existingUris = bookDao.getAllSourceUris().toHashSet()
-        val toIndex = discovered.filter { it.uri.toString() !in existingUris }
+        val existingBooks = bookDao.getAllBooks()
+        val existingUris = existingBooks.mapNotNull { it.sourceUri }.toHashSet()
+        val existingCanonKeys = existingBooks.mapNotNull { canonicalSourceUriKey(it.sourceUri) }.toHashSet()
+        val existingFolderNameKeys = existingBooks.map { b ->
+            val fname = b.sourceUri?.takeIf { it.isNotBlank() }?.let {
+                runCatching { extractDisplayFileName(Uri.parse(it)) }.getOrNull()
+            }?.takeIf { it.isNotBlank() } ?: "${b.title}.${b.format}"
+            "${normalizeFileNameKey(b.folderPath.trim('/'))}/${normalizeFileNameKey(fname)}::${b.format.lowercase(java.util.Locale.US)}"
+        }.toHashSet()
+
+        val toIndex = discovered.filter { file ->
+            val uriStr = file.uri.toString()
+            val canonKey = canonicalSourceUriKey(uriStr)
+            val folderNameKey = "${normalizeFileNameKey(file.relativeFolderPath.trim('/'))}/${normalizeFileNameKey(file.displayName)}::${file.format.name.lowercase(java.util.Locale.US)}"
+            uriStr !in existingUris &&
+                (canonKey == null || canonKey !in existingCanonKeys) &&
+                folderNameKey !in existingFolderNameKeys
+        }
         val skipped = discovered.size - toIndex.size
 
         emit(
@@ -445,11 +461,16 @@ class LibraryRepository(
         emit(FolderImportProgress(isScanning = true))
         val discovered = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
         val seenUris = hashSetOf<String>()
+        val seenCanonKeys = hashSetOf<String>()
         for (treeUri in combinedUris) {
             runCatching {
                 SafFolderScanner.scanTree(context, treeUri)
             }.getOrDefault(emptyList()).forEach { file ->
-                if (seenUris.add(file.uri.toString())) {
+                val uriStr = file.uri.toString()
+                val canonKey = canonicalSourceUriKey(uriStr)
+                val isNewUri = seenUris.add(uriStr)
+                val isNewCanon = canonKey == null || seenCanonKeys.add(canonKey)
+                if (isNewUri && isNewCanon) {
                     discovered.add(file)
                 }
             }
@@ -465,6 +486,8 @@ class LibraryRepository(
                 val src = b.sourceUri.orEmpty()
                 if (src.isBlank()) continue
                 if (src in seenUris) continue
+                val canon = canonicalSourceUriKey(src)
+                if (canon != null && canon in seenCanonKeys) continue
                 val exists = checkBookSourceExists(src)
                 if (!exists) {
                     missingIds.add(b.id)
@@ -503,8 +526,24 @@ class LibraryRepository(
             return@flow
         }
 
-        val existingUris = bookDao.getAllSourceUris().toHashSet()
-        val toIndex = discovered.filter { it.uri.toString() !in existingUris }
+        val existingBooks = bookDao.getAllBooks()
+        val existingUris = existingBooks.mapNotNull { it.sourceUri }.toHashSet()
+        val existingCanonKeys = existingBooks.mapNotNull { canonicalSourceUriKey(it.sourceUri) }.toHashSet()
+        val existingFolderNameKeys = existingBooks.map { b ->
+            val fname = b.sourceUri?.takeIf { it.isNotBlank() }?.let {
+                runCatching { extractDisplayFileName(Uri.parse(it)) }.getOrNull()
+            }?.takeIf { it.isNotBlank() } ?: "${b.title}.${b.format}"
+            "${normalizeFileNameKey(b.folderPath.trim('/'))}/${normalizeFileNameKey(fname)}::${b.format.lowercase(java.util.Locale.US)}"
+        }.toHashSet()
+
+        val toIndex = discovered.filter { file ->
+            val uriStr = file.uri.toString()
+            val canonKey = canonicalSourceUriKey(uriStr)
+            val folderNameKey = "${normalizeFileNameKey(file.relativeFolderPath.trim('/'))}/${normalizeFileNameKey(file.displayName)}::${file.format.name.lowercase(java.util.Locale.US)}"
+            uriStr !in existingUris &&
+                (canonKey == null || canonKey !in existingCanonKeys) &&
+                folderNameKey !in existingFolderNameKeys
+        }
         val skipped = discovered.size - toIndex.size
 
         emit(
