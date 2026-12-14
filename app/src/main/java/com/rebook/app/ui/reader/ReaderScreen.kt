@@ -210,6 +210,7 @@ fun ReaderScreen(
             onUpdateSettings = viewModel::updateSettings,
             onTogglePageTurnDirection = viewModel::toggleBookPageTurnDirection,
             onAddPdfUnderline = viewModel::addPdfUnderlineRegion,
+            onToggleBookmark = viewModel::togglePdfBookmark,
             onAddPostIt = { pageIdx, text, tone ->
                 viewModel.addPostItNote(pageIdx, 0, "Page ${pageIdx + 1}", text, tone)
             },

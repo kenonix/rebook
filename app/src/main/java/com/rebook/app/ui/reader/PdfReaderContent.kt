@@ -41,6 +41,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.BorderColor
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -124,6 +127,12 @@ private val INVERT_COLOR_MATRIX = ColorMatrix(
  * - Drag-to-underline block highlight mode + Post-it sticky notes (keyboard & handwriting)
  * - Configurable per-book / per-folder LTR & RTL page turn direction
  */
+private data class PdfTempBookmarkItem(
+    val id: Long,
+    val pageIndex: Int,
+    val label: String
+)
+
 @Composable
 fun PdfReaderContent(
     book: Book,
@@ -134,6 +143,7 @@ fun PdfReaderContent(
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
     onTogglePageTurnDirection: () -> Unit,
     onAddPdfUnderline: (pageIndex: Int, x1: Float, y1: Float, x2: Float, y2: Float, tone: HighlightTone) -> Unit,
+    onToggleBookmark: (pageIndex: Int) -> Unit,
     onAddPostIt: (pageIndex: Int, text: String, tone: HighlightTone) -> Unit,
     onUpdateAnnotation: (BookAnnotation) -> Unit,
     onDeleteAnnotation: (Long) -> Unit,
@@ -177,7 +187,8 @@ fun PdfReaderContent(
 
     var showNewPostItDialog by remember { mutableStateOf(false) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
-    var tempBookmarkPage by remember(book.id) { mutableStateOf<Int?>(null) }
+    var tempBookmarks by remember(book.id) { mutableStateOf<List<PdfTempBookmarkItem>>(emptyList()) }
+    var showBookmarksSheet by remember { mutableStateOf(false) }
     var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
     var editingPdfBlock by remember { mutableStateOf<BookAnnotation?>(null) }
 
@@ -193,6 +204,14 @@ fun PdfReaderContent(
     val effectiveTwoPage = isTwoPageSpread && !showCoverAlone && currentPage + 1 < pageCount
     val pageStep = if (effectiveTwoPage) 2 else 1
 
+    val pdfBookmarks = remember(annotations) {
+        annotations
+            .filter { it.type == AnnotationType.BOOKMARK }
+            .sortedBy { it.chapterIndex }
+    }
+    val isCurrentPageBookmarked = remember(pdfBookmarks, currentPage) {
+        pdfBookmarks.any { it.chapterIndex == currentPage }
+    }
     val pagePostIts = remember(annotations, currentPage) {
         annotations.filter { it.type == AnnotationType.POST_IT && it.chapterIndex == currentPage }
     }
@@ -702,9 +721,9 @@ fun PdfReaderContent(
             }
         }
 
-        // Floating quick return chip when a temporary bookmark is set on another page
-        val pinnedPage = tempBookmarkPage
-        if (pinnedPage != null && pinnedPage != currentPage) {
+        // Floating quick return chip when temporary bookmark(s) exist on another page
+        val latestOtherTemp = tempBookmarks.lastOrNull { it.pageIndex != currentPage }
+        if (latestOtherTemp != null) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -713,24 +732,40 @@ fun PdfReaderContent(
                     .clip(RoundedCornerShape(999.dp))
                     .background(surfaceColors.chromeSurface.copy(alpha = 0.95f))
                     .border(1.dp, Color(0xFFD97706), RoundedCornerShape(999.dp))
-                    .clickable { jumpToPage(pinnedPage) }
+                    .clickable {
+                        if (tempBookmarks.size == 1) {
+                            jumpToPage(latestOtherTemp.pageIndex)
+                        } else {
+                            showBookmarksSheet = true
+                        }
+                    }
                     .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(Icons.Outlined.PushPin, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(14.dp))
                 Text(
-                    text = tr("임시 북마크 (p.${pinnedPage + 1})", "Return to p.${pinnedPage + 1}"),
+                    text = if (tempBookmarks.size == 1) {
+                        tr("임시 북마크 (p.${latestOtherTemp.pageIndex + 1})", "Return to p.${latestOtherTemp.pageIndex + 1}")
+                    } else {
+                        tr("임시 북마크 ${tempBookmarks.size}개", "${tempBookmarks.size} Temp Pins")
+                    },
                     color = surfaceColors.ink,
                     style = MaterialTheme.typography.labelMedium
                 )
                 Icon(
                     imageVector = Icons.Outlined.Close,
-                    contentDescription = "Clear pin",
+                    contentDescription = "Clear pins",
                     tint = surfaceColors.mutedInk,
                     modifier = Modifier
                         .size(14.dp)
-                        .clickable { tempBookmarkPage = null }
+                        .clickable {
+                            if (tempBookmarks.size == 1) {
+                                tempBookmarks = emptyList()
+                            } else {
+                                showBookmarksSheet = true
+                            }
+                        }
                 )
             }
         }
@@ -817,19 +852,29 @@ fun PdfReaderContent(
                         )
                     }
                     IconButton(
-                        onClick = {
-                            tempBookmarkPage = if (tempBookmarkPage == currentPage) null else currentPage
-                        },
-                        modifier = Modifier.size(36.dp)
+                        onClick = { showBookmarksSheet = true },
+                        modifier = Modifier.size(34.dp)
                     ) {
+                        val hasAnyPin = tempBookmarks.isNotEmpty()
                         Icon(
                             Icons.Outlined.PushPin,
-                            contentDescription = tr("임시 북마크", "Temp bookmark"),
-                            tint = if (tempBookmarkPage == currentPage) Color(0xFFD97706) else appColors.foreground,
+                            contentDescription = tr("북마크 · 임시 북마크", "Bookmarks & Temp Pins"),
+                            tint = if (hasAnyPin) Color(0xFFD97706) else appColors.foreground,
                             modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { underlinePenMode = !underlinePenMode }, modifier = Modifier.size(36.dp)) {
+                    IconButton(
+                        onClick = { onToggleBookmark(currentPage) },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isCurrentPageBookmarked) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
+                            contentDescription = tr("북마크", "Bookmark"),
+                            tint = if (isCurrentPageBookmarked) Color(0xFFD97706) else appColors.foreground,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(onClick = { underlinePenMode = !underlinePenMode }, modifier = Modifier.size(34.dp)) {
                         Icon(
                             Icons.Outlined.BorderColor,
                             contentDescription = tr("밑줄 블록", "Underline block"),
@@ -837,7 +882,7 @@ fun PdfReaderContent(
                             modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(34.dp)) {
                         Icon(
                             Icons.Outlined.StickyNote2,
                             contentDescription = tr("포스트잇", "Post-it note"),
@@ -845,7 +890,7 @@ fun PdfReaderContent(
                             modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { showPdfSettingsSheet = true }, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = { showPdfSettingsSheet = true }, modifier = Modifier.size(34.dp)) {
                         Icon(
                             Icons.Outlined.Tune,
                             contentDescription = tr("PDF 설정", "PDF Settings"),
@@ -1012,6 +1057,40 @@ fun PdfReaderContent(
             onUpdate = onUpdateAnnotation,
             onDelete = onDeleteAnnotation,
             onDismiss = { editingPdfBlock = null }
+        )
+    }
+
+    if (showBookmarksSheet) {
+        val currentPageLabel = "Page ${currentPage + 1} / $pageCount"
+        PdfBookmarksSheet(
+            currentPage = currentPage,
+            pageCount = pageCount,
+            isCurrentPageBookmarked = isCurrentPageBookmarked,
+            bookmarks = pdfBookmarks,
+            tempBookmarks = tempBookmarks,
+            onToggleCurrentBookmark = { onToggleBookmark(currentPage) },
+            onJumpToPage = { pageIdx ->
+                showBookmarksSheet = false
+                jumpToPage(pageIdx)
+            },
+            onDeleteBookmark = onDeleteAnnotation,
+            onAddCurrentTempBookmark = {
+                val exists = tempBookmarks.any { it.pageIndex == currentPage }
+                if (!exists) {
+                    tempBookmarks = tempBookmarks + PdfTempBookmarkItem(
+                        id = System.nanoTime(),
+                        pageIndex = currentPage,
+                        label = currentPageLabel
+                    )
+                }
+            },
+            onDeleteTempBookmark = { id ->
+                tempBookmarks = tempBookmarks.filterNot { it.id == id }
+            },
+            onClearAllTempBookmarks = {
+                tempBookmarks = emptyList()
+            },
+            onDismiss = { showBookmarksSheet = false }
         )
     }
 
@@ -1463,6 +1542,224 @@ private fun FastPdfPageView(
                 color = surfaceColors.mutedInk,
                 style = MaterialTheme.typography.labelMedium
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PdfBookmarksSheet(
+    currentPage: Int,
+    pageCount: Int,
+    isCurrentPageBookmarked: Boolean,
+    bookmarks: List<BookAnnotation>,
+    tempBookmarks: List<PdfTempBookmarkItem>,
+    onToggleCurrentBookmark: () -> Unit,
+    onJumpToPage: (Int) -> Unit,
+    onDeleteBookmark: (Long) -> Unit,
+    onAddCurrentTempBookmark: () -> Unit,
+    onDeleteTempBookmark: (Long) -> Unit,
+    onClearAllTempBookmarks: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RebookTokens.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.foreground
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = tr("북마크 · 임시 북마크", "Bookmarks & Temp Pins"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.foreground
+                )
+                Text(
+                    text = "p.${currentPage + 1} / $pageCount",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.foregroundMuted
+                )
+            }
+
+            // 1. 영구 북마크 (DB 저장 · SFTP 동기화 지원)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = tr("북마크 (${bookmarks.size})", "Bookmarks (${bookmarks.size})"),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.foregroundMuted
+                )
+                RebookChip(
+                    label = if (isCurrentPageBookmarked) {
+                        tr("현재 페이지 해제", "Remove Here")
+                    } else {
+                        tr("현재 페이지 북마크", "Bookmark Here")
+                    },
+                    leadingIcon = if (isCurrentPageBookmarked) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
+                    selected = isCurrentPageBookmarked,
+                    onClick = onToggleCurrentBookmark
+                )
+            }
+
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (bookmarks.isEmpty()) {
+                        Text(
+                            text = tr(
+                                "저장된 북마크가 없습니다. 현재 페이지를 북마크해두면 앱을 닫아도 계속 유지됩니다.",
+                                "No saved bookmarks yet. Bookmarks stay saved even after closing the app."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.foregroundMuted
+                        )
+                    } else {
+                        bookmarks.forEachIndexed { idx, bm ->
+                            if (idx > 0) RebookDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onJumpToPage(bm.chapterIndex) }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Bookmark,
+                                    contentDescription = null,
+                                    tint = if (bm.chapterIndex == currentPage) Color(0xFFD97706) else colors.foreground,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = bm.chapterTitle.ifBlank { "Page ${bm.chapterIndex + 1}" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.foreground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { onDeleteBookmark(bm.id) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = tr("삭제", "Remove"),
+                                        tint = colors.foregroundMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. 임시 북마크 (다중 추가 지원)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = tr("임시 북마크 (${tempBookmarks.size})", "Temporary Bookmarks (${tempBookmarks.size})"),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.foregroundMuted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RebookChip(
+                        label = tr("현재 위치 추가", "Add Here"),
+                        leadingIcon = Icons.Outlined.Add,
+                        selected = true,
+                        onClick = onAddCurrentTempBookmark
+                    )
+                    if (tempBookmarks.isNotEmpty()) {
+                        RebookChip(
+                            label = tr("전체 삭제", "Clear All"),
+                            onClick = onClearAllTempBookmarks
+                        )
+                    }
+                }
+            }
+
+            RebookCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (tempBookmarks.isEmpty()) {
+                        Text(
+                            text = tr(
+                                "추가된 임시 북마크가 없습니다. 여러 페이지를 추가해두고 빠르게 오갈 수 있습니다.",
+                                "No temporary bookmarks yet. Add multiple pages to jump back and forth quickly."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.foregroundMuted
+                        )
+                    } else {
+                        tempBookmarks.forEachIndexed { idx, item ->
+                            if (idx > 0) RebookDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onJumpToPage(item.pageIndex) }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.PushPin,
+                                    contentDescription = null,
+                                    tint = Color(0xFFD97706),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = item.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.foreground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { onDeleteTempBookmark(item.id) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = tr("삭제", "Remove"),
+                                        tint = colors.foregroundMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
         }
     }
 }

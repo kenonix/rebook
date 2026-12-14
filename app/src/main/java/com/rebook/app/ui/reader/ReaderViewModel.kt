@@ -265,6 +265,34 @@ class ReaderViewModel(
         }
     }
 
+    fun togglePdfBookmark(pageIndex: Int) {
+        val state = uiState.value
+        val book = state.book ?: return
+        val existing = state.annotations.firstOrNull {
+            it.type == AnnotationType.BOOKMARK && it.chapterIndex == pageIndex
+        }
+        viewModelScope.launch {
+            if (existing != null) {
+                repository.deleteAnnotation(existing.id)
+            } else {
+                repository.addAnnotation(
+                    BookAnnotation(
+                        bookId = book.id,
+                        bookTitle = book.title,
+                        chapterIndex = pageIndex,
+                        chapterTitle = "Page ${pageIndex + 1}",
+                        paragraphIndex = 0,
+                        type = AnnotationType.BOOKMARK,
+                        excerpt = "${book.title} · Page ${pageIndex + 1}",
+                        note = "",
+                        tone = HighlightTone.AMBER,
+                        createdAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
     fun addHighlightOrNote(
         paragraphIndex: Int,
         excerpt: String,
