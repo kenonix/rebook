@@ -1,6 +1,7 @@
 package com.rebook.app.ui.reader
 
 import android.content.Context
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Toast
@@ -1051,6 +1052,17 @@ fun PdfNoteMemoEditorDialog(
             val latestCanvasScale by rememberUpdatedState(canvasScale)
             val latestCanvasOffset by rememberUpdatedState(canvasOffset)
 
+            fun pointToSegmentDist(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                if (lenSq <= 0.0001f) return hypot(px - ax, py - ay)
+                val t = (((px - ax) * dx + (py - ay) * dy) / lenSq).coerceIn(0f, 1f)
+                val projX = ax + t * dx
+                val projY = ay + t * dy
+                return hypot(px - projX, py - projY)
+            }
+
             fun eraseAtScreen(screenPos: Offset) {
                 val scale = latestCanvasScale
                 val off = latestCanvasOffset
@@ -1058,10 +1070,21 @@ fun PdfNoteMemoEditorDialog(
                     (screenPos.x - off.x) / scale,
                     (screenPos.y - off.y) / scale
                 )
-                val hitRadius = (26f / scale).coerceAtLeast(16f)
+                val hitRadius = (28f / scale).coerceAtLeast(18f)
                 val idxToRemove = strokes.indexOfLast { st ->
-                    st.points.any { pt ->
-                        hypot(pt.x - world.x, pt.y - world.y) <= hitRadius + st.baseWidth
+                    val pts = st.points
+                    val threshold = hitRadius + st.baseWidth
+                    if (pts.size == 1) {
+                        hypot(pts[0].x - world.x, pts[0].y - world.y) <= threshold
+                    } else {
+                        var hit = false
+                        for (i in 1 until pts.size) {
+                            if (pointToSegmentDist(world.x, world.y, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y) <= threshold) {
+                                hit = true
+                                break
+                            }
+                        }
+                        hit
                     }
                 }
                 if (idxToRemove >= 0) {
@@ -1145,8 +1168,9 @@ fun PdfNoteMemoEditorDialog(
                             private var lastMultiSpan = 0f
                             private var lastSinglePos = Offset.Zero
                             private var gestureTool = NoteCanvasTool.PEN
-                            private var hoverStylusButtonDown = false
-                            private var hoverStylusButtonAtMs = 0L
+                            // Android 13 S-Pen sends BUTTON_STYLUS_PRIMARY during hover and may clear buttonState
+                            // right before ACTION_DOWN; latch timestamp so hover->down always triggers eraser cleanly.
+                            private var lastStylusButtonSeenMs = 0L
 
                             init {
                                 isClickable = true
@@ -1159,19 +1183,25 @@ fun PdfNoteMemoEditorDialog(
 
                             private fun isStylusButtonPressed(ev: MotionEvent): Boolean {
                                 val bs = ev.buttonState
+                                val ab = ev.actionButton
                                 return (bs and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
                                     (bs and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0 ||
                                     (bs and MotionEvent.BUTTON_SECONDARY) != 0 ||
-                                    (bs and MotionEvent.BUTTON_TERTIARY) != 0
+                                    (bs and MotionEvent.BUTTON_TERTIARY) != 0 ||
+                                    ab == MotionEvent.BUTTON_STYLUS_PRIMARY ||
+                                    ab == MotionEvent.BUTTON_STYLUS_SECONDARY
                             }
 
-                            private fun isEraserEvent(ev: MotionEvent): Boolean {
+                            private fun isEraserEvent(ev: MotionEvent, allowHoverLatch: Boolean): Boolean {
                                 val tool0 = if (ev.pointerCount > 0) ev.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
                                 if (tool0 == MotionEvent.TOOL_TYPE_ERASER) return true
-                                if (isStylusButtonPressed(ev)) return true
-                                if (tool0 == MotionEvent.TOOL_TYPE_STYLUS &&
-                                    hoverStylusButtonDown &&
-                                    (System.currentTimeMillis() - hoverStylusButtonAtMs) < 350L
+                                if (isStylusButtonPressed(ev)) {
+                                    lastStylusButtonSeenMs = SystemClock.uptimeMillis()
+                                    return true
+                                }
+                                if (allowHoverLatch &&
+                                    tool0 == MotionEvent.TOOL_TYPE_STYLUS &&
+                                    (SystemClock.uptimeMillis() - lastStylusButtonSeenMs) <= 650L
                                 ) {
                                     return true
                                 }
@@ -1182,32 +1212,32 @@ fun PdfNoteMemoEditorDialog(
                                 when (event.actionMasked) {
                                     MotionEvent.ACTION_BUTTON_PRESS -> {
                                         if (isStylusButtonPressed(event)) {
-                                            hoverStylusButtonDown = true
-                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                            lastStylusButtonSeenMs = SystemClock.uptimeMillis()
                                             eraserCursorScreen = Offset(event.x, event.y)
                                             return true
                                         }
                                     }
                                     MotionEvent.ACTION_BUTTON_RELEASE -> {
-                                        hoverStylusButtonDown = false
-                                        eraserCursorScreen = null
+                                        // Do NOT clear lastStylusButtonSeenMs here: Android 13 fires BUTTON_RELEASE
+                                        // right as the stylus tip touches down onto the screen.
                                         return true
                                     }
                                     MotionEvent.ACTION_HOVER_ENTER,
                                     MotionEvent.ACTION_HOVER_MOVE -> {
                                         if (isStylusButtonPressed(event)) {
-                                            hoverStylusButtonDown = true
-                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                            lastStylusButtonSeenMs = SystemClock.uptimeMillis()
                                             eraserCursorScreen = Offset(event.x, event.y)
                                             return true
-                                        } else if (hoverStylusButtonDown) {
-                                            hoverStylusButtonDown = false
-                                            eraserCursorScreen = null
+                                        } else {
+                                            // Only clear cursor if stylus hovered without button for > 180ms
+                                            if (SystemClock.uptimeMillis() - lastStylusButtonSeenMs > 180L) {
+                                                eraserCursorScreen = null
+                                            }
                                         }
                                     }
                                     MotionEvent.ACTION_HOVER_EXIT -> {
-                                        // Keep hoverStylusButtonDown briefly for hover->down transition
-                                        eraserCursorScreen = null
+                                        // Keep latch alive for immediate hover -> ACTION_DOWN transition
+                                        return true
                                     }
                                 }
                                 return super.onGenericMotionEvent(event)
@@ -1218,21 +1248,17 @@ fun PdfNoteMemoEditorDialog(
                                     MotionEvent.ACTION_HOVER_ENTER,
                                     MotionEvent.ACTION_HOVER_MOVE -> {
                                         if (isStylusButtonPressed(event)) {
-                                            hoverStylusButtonDown = true
-                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                            lastStylusButtonSeenMs = SystemClock.uptimeMillis()
                                             eraserCursorScreen = Offset(event.x, event.y)
                                             return true
-                                        } else {
-                                            hoverStylusButtonDown = false
+                                        } else if (SystemClock.uptimeMillis() - lastStylusButtonSeenMs > 180L) {
                                             eraserCursorScreen = null
                                         }
                                     }
                                     MotionEvent.ACTION_HOVER_EXIT -> {
                                         if (isStylusButtonPressed(event)) {
-                                            hoverStylusButtonDown = true
-                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                            lastStylusButtonSeenMs = SystemClock.uptimeMillis()
                                         }
-                                        eraserCursorScreen = null
                                         return true
                                     }
                                 }
@@ -1248,11 +1274,12 @@ fun PdfNoteMemoEditorDialog(
                                     MotionEvent.ACTION_DOWN -> {
                                         isMultiTouch = false
                                         lastSinglePos = Offset(event.x, event.y)
-                                        val spenEraser = isEraserEvent(event)
+                                        val spenEraser = isEraserEvent(event, allowHoverLatch = true)
                                         gestureTool = if (spenEraser) NoteCanvasTool.ERASER else latestTool
 
                                         when (gestureTool) {
                                             NoteCanvasTool.PEN -> {
+                                                eraserCursorScreen = null
                                                 val scale = latestCanvasScale
                                                 val off = latestCanvasOffset
                                                 val worldX = (event.x - off.x) / scale
@@ -1264,7 +1291,9 @@ fun PdfNoteMemoEditorDialog(
                                                 eraserCursorScreen = lastSinglePos
                                                 eraseAtScreen(lastSinglePos)
                                             }
-                                            NoteCanvasTool.PAN -> Unit
+                                            NoteCanvasTool.PAN -> {
+                                                eraserCursorScreen = null
+                                            }
                                         }
                                         return true
                                     }
@@ -1319,7 +1348,7 @@ fun PdfNoteMemoEditorDialog(
                                         if (isMultiTouch) return true
 
                                         // Check live S-Pen barrel button press during stroke
-                                        if (isEraserEvent(event) && gestureTool != NoteCanvasTool.ERASER) {
+                                        if (isEraserEvent(event, allowHoverLatch = false) && gestureTool != NoteCanvasTool.ERASER) {
                                             gestureTool = NoteCanvasTool.ERASER
                                             activeStrokePoints = emptyList()
                                         }
@@ -1386,7 +1415,7 @@ fun PdfNoteMemoEditorDialog(
                                         activeStrokePoints = emptyList()
                                         eraserCursorScreen = null
                                         isMultiTouch = false
-                                        hoverStylusButtonDown = false
+                                        lastStylusButtonSeenMs = 0L
                                         return true
                                     }
                                 }
