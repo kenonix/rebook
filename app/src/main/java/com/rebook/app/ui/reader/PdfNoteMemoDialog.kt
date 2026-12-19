@@ -81,6 +81,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -589,6 +591,7 @@ fun PdfNoteMemoEditorDialog(
         mutableStateListOf<NoteStroke>()
     }
     var activeStrokePoints by remember { mutableStateOf<List<NoteStrokePoint>>(emptyList()) }
+    var eraserCursorScreen by remember { mutableStateOf<Offset?>(null) }
 
     // Infinite canvas viewport transform (world -> screen: screen = world * scale + offset)
     var canvasScale by remember { mutableFloatStateOf(1f) }
@@ -1037,10 +1040,28 @@ fun PdfNoteMemoEditorDialog(
                         pressureSensitive
                     ) {
                         awaitEachGesture {
+                            fun eraseAt(screenPos: Offset) {
+                                val world = Offset(
+                                    (screenPos.x - canvasOffset.x) / canvasScale,
+                                    (screenPos.y - canvasOffset.y) / canvasScale
+                                )
+                                val hitRadius = (24f / canvasScale).coerceAtLeast(14f)
+                                val idxToRemove = strokes.indexOfLast { st ->
+                                    st.points.any { pt ->
+                                        hypot(pt.x - world.x, pt.y - world.y) <= hitRadius + st.baseWidth
+                                    }
+                                }
+                                if (idxToRemove >= 0) {
+                                    val removed = strokes.removeAt(idxToRemove)
+                                    redoStack.add(removed)
+                                }
+                            }
+
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
-                            val firstType = firstDown.type
-                            val isStylusEraser = firstType == PointerType.Eraser
-                            val effectiveTool = when {
+                            val initialStylusBtn = currentEvent.buttons.isSecondaryPressed ||
+                                currentEvent.buttons.isTertiaryPressed
+                            val isStylusEraser = firstDown.type == PointerType.Eraser || initialStylusBtn
+                            var effectiveTool = when {
                                 isStylusEraser -> NoteCanvasTool.ERASER
                                 else -> activeTool
                             }
@@ -1048,13 +1069,20 @@ fun PdfNoteMemoEditorDialog(
                             var isMultiTouch = false
                             var lastSinglePos = firstDown.position
 
-                            if (effectiveTool == NoteCanvasTool.PEN) {
-                                val world = Offset(
-                                    (firstDown.position.x - canvasOffset.x) / canvasScale,
-                                    (firstDown.position.y - canvasOffset.y) / canvasScale
-                                )
-                                val p = firstDown.pressure.takeIf { it > 0f } ?: 0.5f
-                                activeStrokePoints = listOf(NoteStrokePoint(world.x, world.y, p))
+                            when (effectiveTool) {
+                                NoteCanvasTool.PEN -> {
+                                    val world = Offset(
+                                        (firstDown.position.x - canvasOffset.x) / canvasScale,
+                                        (firstDown.position.y - canvasOffset.y) / canvasScale
+                                    )
+                                    val p = firstDown.pressure.takeIf { it > 0f } ?: 0.5f
+                                    activeStrokePoints = listOf(NoteStrokePoint(world.x, world.y, p))
+                                }
+                                NoteCanvasTool.ERASER -> {
+                                    eraserCursorScreen = firstDown.position
+                                    eraseAt(firstDown.position)
+                                }
+                                NoteCanvasTool.PAN -> Unit
                             }
 
                             while (true) {
@@ -1067,6 +1095,7 @@ fun PdfNoteMemoEditorDialog(
                                     if (!isMultiTouch) {
                                         isMultiTouch = true
                                         activeStrokePoints = emptyList()
+                                        eraserCursorScreen = null
                                     }
                                     if (infiniteCanvas) {
                                         val zoom = event.calculateZoom()
@@ -1094,6 +1123,15 @@ fun PdfNoteMemoEditorDialog(
                                 val pos = ch.position
                                 ch.consume()
 
+                                // Support holding S-Pen barrel button at any moment to erase
+                                val liveStylusEraser = ch.type == PointerType.Eraser ||
+                                    event.buttons.isSecondaryPressed ||
+                                    event.buttons.isTertiaryPressed
+                                if (liveStylusEraser && effectiveTool != NoteCanvasTool.ERASER) {
+                                    effectiveTool = NoteCanvasTool.ERASER
+                                    activeStrokePoints = emptyList()
+                                }
+
                                 when (effectiveTool) {
                                     NoteCanvasTool.PAN -> {
                                         if (infiniteCanvas) {
@@ -1104,20 +1142,8 @@ fun PdfNoteMemoEditorDialog(
                                     }
 
                                     NoteCanvasTool.ERASER -> {
-                                        val world = Offset(
-                                            (pos.x - canvasOffset.x) / canvasScale,
-                                            (pos.y - canvasOffset.y) / canvasScale
-                                        )
-                                        val hitRadius = (24f / canvasScale).coerceAtLeast(14f)
-                                        val idxToRemove = strokes.indexOfLast { st ->
-                                            st.points.any { pt ->
-                                                hypot(pt.x - world.x, pt.y - world.y) <= hitRadius + st.baseWidth
-                                            }
-                                        }
-                                        if (idxToRemove >= 0) {
-                                            val removed = strokes.removeAt(idxToRemove)
-                                            redoStack.add(removed)
-                                        }
+                                        eraserCursorScreen = pos
+                                        eraseAt(pos)
                                         lastSinglePos = pos
                                     }
 
@@ -1151,6 +1177,7 @@ fun PdfNoteMemoEditorDialog(
                                 redoStack.clear()
                             }
                             activeStrokePoints = emptyList()
+                            eraserCursorScreen = null
                         }
                     }
             ) {
@@ -1192,6 +1219,22 @@ fun PdfNoteMemoEditorDialog(
                                 )
                             )
                         }
+                    }
+
+                    // Visual eraser ring when erasing (including while holding S-Pen side button)
+                    eraserCursorScreen?.let { cursor ->
+                        val ringColor = if (isBgDark) Color.White.copy(alpha = 0.7f) else Color(0xFFDC2626).copy(alpha = 0.7f)
+                        drawCircle(
+                            color = ringColor.copy(alpha = 0.14f),
+                            radius = 24f,
+                            center = cursor
+                        )
+                        drawCircle(
+                            color = ringColor,
+                            radius = 24f,
+                            center = cursor,
+                            style = Stroke(width = 2f)
+                        )
                     }
                 }
 
