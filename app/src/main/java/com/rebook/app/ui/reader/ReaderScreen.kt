@@ -232,9 +232,20 @@ fun ReaderScreen(
     var showTtsSheet by remember { mutableStateOf(false) }
     var showContentsSheet by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
+    var showMemoMenuSheet by remember { mutableStateOf(false) }
+    var openNoteMemoTarget by remember { mutableStateOf<Pair<BookAnnotation?, Boolean>?>(null) }
     var showNewPostItDialog by remember { mutableStateOf(false) }
     var viewingPostIt by remember { mutableStateOf<BookAnnotation?>(null) }
     var editingBlockAnnotation by remember { mutableStateOf<BookAnnotation?>(null) }
+    val epubChapterPostIts = remember(state.annotations, state.currentChapterIndex) {
+        state.annotations.filter { it.type == AnnotationType.POST_IT && it.chapterIndex == state.currentChapterIndex }
+    }
+    val epubChapterNoteMemos = remember(state.annotations, state.currentChapterIndex) {
+        state.annotations.filter { it.type == AnnotationType.NOTE_MEMO && it.chapterIndex == state.currentChapterIndex }
+    }
+    val epubBookNoteMemos = remember(state.annotations) {
+        state.annotations.filter { it.type == AnnotationType.NOTE_MEMO && it.chapterIndex < 0 }
+    }
 
     // Inline native cursor selection state (supports dragging handles across multiple paragraphs)
     var selectionParagraphIndex by remember { mutableIntStateOf(-1) }
@@ -1008,7 +1019,8 @@ fun ReaderScreen(
                             it.paragraphIndex == idx &&
                                 it.type != AnnotationType.BOOKMARK &&
                                 it.type != AnnotationType.POST_IT &&
-                                it.type != AnnotationType.READING_LINE
+                                it.type != AnnotationType.READING_LINE &&
+                                it.type != AnnotationType.NOTE_MEMO
                         }
                         val paraReadingLineOffset = readingLineAnn
                             ?.takeIf { it.chapterIndex == chapter.index && it.paragraphIndex == idx }
@@ -1559,7 +1571,8 @@ fun ReaderScreen(
                                                 it.paragraphIndex == slice.originalParagraphIndex &&
                                                     it.type != AnnotationType.BOOKMARK &&
                                                     it.type != AnnotationType.POST_IT &&
-                                                    it.type != AnnotationType.READING_LINE
+                                                    it.type != AnnotationType.READING_LINE &&
+                                                    it.type != AnnotationType.NOTE_MEMO
                                             }
                                             val fullParagraphForSlice = paragraphs.getOrNull(slice.originalParagraphIndex) ?: slice.text
                                             val paraReadingLineAbsOffset = readingLineAnn
@@ -2039,8 +2052,14 @@ fun ReaderScreen(
                                 .padding(end = 2.dp)
                                 .clickable(onClick = viewModel::toggleBookPageTurnDirection)
                         )
-                        IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Outlined.StickyNote2, contentDescription = "Post-it", tint = appColors.foreground, modifier = Modifier.size(20.dp))
+                        IconButton(onClick = { showMemoMenuSheet = true }, modifier = Modifier.size(36.dp)) {
+                            val hasAnyEpubMemo = epubChapterPostIts.isNotEmpty() || epubChapterNoteMemos.isNotEmpty() || epubBookNoteMemos.isNotEmpty()
+                            Icon(
+                                Icons.Outlined.StickyNote2,
+                                contentDescription = tr("메모 (포스트잇 · 노트 메모)", "Memos (Post-it & Note Memo)"),
+                                tint = if (hasAnyEpubMemo) Color(0xFF2563EB) else appColors.foreground,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                         IconButton(onClick = { showSearchDialog = true }, modifier = Modifier.size(36.dp)) {
                             Icon(Icons.Outlined.Search, contentDescription = "Search", tint = appColors.foreground, modifier = Modifier.size(20.dp))
@@ -2154,6 +2173,19 @@ fun ReaderScreen(
                     }
                 }
             }
+        }
+
+        openNoteMemoTarget?.let { (existingMemo, initialBookScoped) ->
+            PdfNoteMemoEditorDialog(
+                bookTitle = state.book?.title.orEmpty(),
+                currentPage = state.currentChapterIndex,
+                existingAnnotation = existingMemo,
+                initialBookScoped = initialBookScoped,
+                onSave = viewModel::savePdfNoteMemo,
+                onDelete = viewModel::deleteAnnotation,
+                onDismiss = { openNoteMemoTarget = null },
+                isChapterScopedUnit = true
+            )
         }
 
         // Warmth / Blue-light filter overlay (non-intercepting)
@@ -2362,6 +2394,28 @@ fun ReaderScreen(
             onUpdate = viewModel::updateAnnotation,
             onDelete = viewModel::deleteAnnotation,
             onDismiss = { editingBlockAnnotation = null }
+        )
+    }
+
+    if (showMemoMenuSheet) {
+        PdfMemoMenuSheet(
+            currentPage = state.currentChapterIndex,
+            pagePostIts = epubChapterPostIts,
+            pageNoteMemos = epubChapterNoteMemos,
+            bookNoteMemos = epubBookNoteMemos,
+            onNewPostIt = { showNewPostItDialog = true },
+            onNewNoteMemo = { bookScoped ->
+                showHud = false
+                openNoteMemoTarget = null to bookScoped
+            },
+            onOpenPostIt = { postIt -> viewingPostIt = postIt },
+            onOpenNoteMemo = { memo ->
+                showHud = false
+                openNoteMemoTarget = memo to (memo.chapterIndex < 0)
+            },
+            onDeleteAnnotation = viewModel::deleteAnnotation,
+            onDismiss = { showMemoMenuSheet = false },
+            isChapterScopedUnit = true
         )
     }
 

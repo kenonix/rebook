@@ -245,10 +245,15 @@ fun PdfMemoMenuSheet(
     onOpenPostIt: (BookAnnotation) -> Unit,
     onOpenNoteMemo: (BookAnnotation) -> Unit,
     onDeleteAnnotation: (Long) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    isChapterScopedUnit: Boolean = false
 ) {
     val colors = RebookTokens.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val unitHeader = if (isChapterScopedUnit) "Ch ${currentPage + 1}" else "Page ${currentPage + 1}"
+    val unitShort = if (isChapterScopedUnit) "Ch.${currentPage + 1}" else "p.${currentPage + 1}"
+    val unitKo = if (isChapterScopedUnit) "챕터" else "페이지"
+    val unitEn = if (isChapterScopedUnit) "Chapter" else "Page"
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -271,12 +276,12 @@ fun PdfMemoMenuSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = tr("PDF 메모", "PDF Memos"),
+                    text = tr("메모", "Memos"),
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.foreground
                 )
                 Text(
-                    text = "Page ${currentPage + 1}",
+                    text = unitHeader,
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.foregroundMuted
                 )
@@ -362,7 +367,7 @@ fun PdfMemoMenuSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 RebookChip(
-                    label = tr("페이지 노트 메모 (p.${currentPage + 1})", "Page Note (p.${currentPage + 1})"),
+                    label = tr("$unitKo 노트 메모 ($unitShort)", "$unitEn Note ($unitShort)"),
                     leadingIcon = Icons.Outlined.Description,
                     selected = true,
                     onClick = {
@@ -380,10 +385,10 @@ fun PdfMemoMenuSheet(
                 )
             }
 
-            // 2. 현재 페이지 노트 메모 목록
+            // 2. 현재 페이지/챕터 노트 메모 목록
             if (pageNoteMemos.isNotEmpty()) {
                 Text(
-                    text = tr("이 페이지의 노트 메모 (${pageNoteMemos.size})", "Page Note Memos (${pageNoteMemos.size})"),
+                    text = tr("이 ${unitKo}의 노트 메모 (${pageNoteMemos.size})", "$unitEn Note Memos (${pageNoteMemos.size})"),
                     style = MaterialTheme.typography.labelLarge,
                     color = colors.foregroundMuted
                 )
@@ -394,11 +399,12 @@ fun PdfMemoMenuSheet(
                     ) {
                         pageNoteMemos.forEachIndexed { idx, memo ->
                             if (idx > 0) RebookDivider()
+                            val memoShort = if (isChapterScopedUnit) "Ch.${memo.chapterIndex + 1}" else "p.${memo.chapterIndex + 1}"
                             MemoListRow(
                                 icon = Icons.Outlined.Draw,
                                 iconTint = Color(0xFF2563EB),
-                                title = memo.excerpt.ifBlank { "Page ${currentPage + 1} 노트 메모" },
-                                subtitle = tr("페이지 종속 · p.${memo.chapterIndex + 1}", "Page-scoped · p.${memo.chapterIndex + 1}"),
+                                title = memo.excerpt.ifBlank { "$unitHeader 노트 메모" },
+                                subtitle = tr("$unitKo 종속 · $memoShort", "$unitEn-scoped · $memoShort"),
                                 onClick = {
                                     onDismiss()
                                     onOpenNoteMemo(memo)
@@ -543,12 +549,14 @@ fun PdfNoteMemoEditorDialog(
     initialBookScoped: Boolean,
     onSave: (existingId: Long?, pageIndex: Int?, title: String, payloadJson: String) -> Unit,
     onDelete: ((Long) -> Unit)? = null,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    isChapterScopedUnit: Boolean = false
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val appColors = RebookTokens.colors
-    val defaultPageTitle = tr("Page ${currentPage + 1} 노트 메모", "Page ${currentPage + 1} Note")
+    val unitTitlePrefix = if (isChapterScopedUnit) "Ch ${currentPage + 1}" else "Page ${currentPage + 1}"
+    val defaultPageTitle = tr("$unitTitlePrefix 노트 메모", "$unitTitlePrefix Note")
     val defaultBookTitle = tr("책 노트 메모", "Book Note")
     val savedToastMsg = tr("노트 메모를 저장했습니다.", "Note memo saved.")
 
@@ -729,6 +737,8 @@ fun PdfNoteMemoEditorDialog(
                     Text(
                         text = (if (isBookScoped) {
                             tr("책 종속", "Book-scoped")
+                        } else if (isChapterScopedUnit) {
+                            tr("Ch.${targetPageIndex + 1} 종속", "Ch.${targetPageIndex + 1}")
                         } else {
                             tr("p.${targetPageIndex + 1} 종속", "p.${targetPageIndex + 1}")
                         }) + if (!isMaximized) tr(" · 드래그 이동", " · Drag") else " · $bookTitle",
@@ -877,7 +887,9 @@ fun PdfNoteMemoEditorDialog(
                     }
                 )
                 RebookChip(
-                    label = if (isBookScoped) tr("책 종속", "Book") else tr("p.${targetPageIndex + 1} 종속", "p.${targetPageIndex + 1}"),
+                    label = if (isBookScoped) tr("책 종속", "Book")
+                    else if (isChapterScopedUnit) tr("Ch.${targetPageIndex + 1} 종속", "Ch.${targetPageIndex + 1}")
+                    else tr("p.${targetPageIndex + 1} 종속", "p.${targetPageIndex + 1}"),
                     leadingIcon = if (isBookScoped) Icons.Outlined.MenuBook else Icons.Outlined.Description,
                     selected = isBookScoped,
                     onClick = { isBookScoped = !isBookScoped }

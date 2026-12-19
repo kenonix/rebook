@@ -250,7 +250,7 @@ fun EpubOriginalCssReader(
     fun buildAnnotationsJson(anns: List<BookAnnotation>, isDark: Boolean): String {
         val arr = JSONArray()
         for (ann in anns) {
-            if (ann.type == AnnotationType.BOOKMARK || ann.type == AnnotationType.POST_IT || ann.type == AnnotationType.READING_LINE) continue
+            if (ann.type == AnnotationType.BOOKMARK || ann.type == AnnotationType.POST_IT || ann.type == AnnotationType.READING_LINE || ann.type == AnnotationType.NOTE_MEMO) continue
             val ex = ann.excerpt.trim()
             if (ex.isEmpty()) continue
             val obj = JSONObject()
