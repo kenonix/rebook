@@ -1056,6 +1056,18 @@ fun PdfReaderContent(
             )
         }
 
+        openNoteMemoTarget?.let { (existingMemo, initialBookScoped) ->
+            PdfNoteMemoEditorDialog(
+                bookTitle = book.title,
+                currentPage = currentPage,
+                existingAnnotation = existingMemo,
+                initialBookScoped = initialBookScoped,
+                onSave = onSaveNoteMemo,
+                onDelete = onDeleteAnnotation,
+                onDismiss = { openNoteMemoTarget = null }
+            )
+        }
+
         if (warmthAlpha > 0.005f) {
             Box(
                 modifier = Modifier
@@ -1072,23 +1084,17 @@ fun PdfReaderContent(
             pageNoteMemos = pageNoteMemos,
             bookNoteMemos = bookNoteMemos,
             onNewPostIt = { showNewPostItDialog = true },
-            onNewNoteMemo = { bookScoped -> openNoteMemoTarget = null to bookScoped },
+            onNewNoteMemo = { bookScoped ->
+                showHud = false
+                openNoteMemoTarget = null to bookScoped
+            },
             onOpenPostIt = { postIt -> viewingPostIt = postIt },
-            onOpenNoteMemo = { memo -> openNoteMemoTarget = memo to (memo.chapterIndex < 0) },
+            onOpenNoteMemo = { memo ->
+                showHud = false
+                openNoteMemoTarget = memo to (memo.chapterIndex < 0)
+            },
             onDeleteAnnotation = onDeleteAnnotation,
             onDismiss = { showMemoMenuSheet = false }
-        )
-    }
-
-    openNoteMemoTarget?.let { (existingMemo, initialBookScoped) ->
-        PdfNoteMemoEditorDialog(
-            bookTitle = book.title,
-            currentPage = currentPage,
-            existingAnnotation = existingMemo,
-            initialBookScoped = initialBookScoped,
-            onSave = onSaveNoteMemo,
-            onDelete = onDeleteAnnotation,
-            onDismiss = { openNoteMemoTarget = null }
         )
     }
 

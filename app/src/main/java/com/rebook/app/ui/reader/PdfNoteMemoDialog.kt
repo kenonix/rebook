@@ -1,5 +1,6 @@
 package com.rebook.app.ui.reader
 
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -9,9 +10,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -32,11 +36,13 @@ import androidx.compose.material.icons.outlined.AllInclusive
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloseFullscreen
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Redo
@@ -65,6 +71,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -75,10 +82,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.ui.components.RebookCard
 import com.rebook.app.ui.components.RebookChip
@@ -512,12 +520,13 @@ private fun MemoListRow(
 }
 
 /**
- * Full-screen Digitizer Note Memo Canvas:
- * - Supports Stylus pressure-sensitive variable stroke width (toggleable)
- * - Supports Stylus eraser tip + stroke-based eraser tool
- * - Supports Fixed or Infinite Canvas (toggleable) with 2-finger pinch zoom & pan + Pan tool
- * - Supports switching scope between Page-scoped (current page) and Book-scoped (entire book)
- * - Supports Pen color, Background color, Stroke thickness, Undo/Redo, and persistent JSON save
+ * Floating Non-Modal Digitizer Note Memo Popup Overlay:
+ * - Floats over the PDF reader so the user can read/flip/zoom the book while taking notes!
+ * - Portrait default: bottom half popup; Landscape default: right half popup
+ * - Draggable header to reposition anywhere on screen + bottom resize bar for height adjustment
+ * - Maximize / Restore button + Save button + Close button (auto-saves strokes on close)
+ * - Supports Stylus pressure-sensitive variable stroke width (toggleable), eraser tip,
+ *   Fixed/Infinite Canvas (toggleable), Page/Book scope toggle, Pen & BG colors, Undo/Redo.
  */
 @Composable
 fun PdfNoteMemoEditorDialog(
@@ -529,9 +538,12 @@ fun PdfNoteMemoEditorDialog(
     onDelete: ((Long) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
     val appColors = RebookTokens.colors
     val defaultPageTitle = tr("Page ${currentPage + 1} 노트 메모", "Page ${currentPage + 1} Note")
     val defaultBookTitle = tr("책 노트 메모", "Book Note")
+    val savedToastMsg = tr("노트 메모를 저장했습니다.", "Note memo saved.")
 
     val initialPayload = remember(existingAnnotation?.id) {
         if (existingAnnotation != null) {
@@ -551,7 +563,7 @@ fun PdfNoteMemoEditorDialog(
             if (existingAnnotation != null) existingAnnotation.chapterIndex < 0 else initialBookScoped
         )
     }
-    val targetPageIndex = remember(existingAnnotation?.id, currentPage) {
+    val targetPageIndex = remember(existingAnnotation?.id) {
         if (existingAnnotation != null && existingAnnotation.chapterIndex >= 0) {
             existingAnnotation.chapterIndex
         } else {
@@ -559,6 +571,7 @@ fun PdfNoteMemoEditorDialog(
         }
     }
 
+    var isMaximized by remember { mutableStateOf(false) }
     var penColorHex by remember { mutableLongStateOf(0xFF18181BL) }
     var bgColorHex by remember(existingAnnotation?.id) { mutableLongStateOf(initialPayload.bgColorHex) }
     var baseWidth by remember { mutableFloatStateOf(4.5f) }
@@ -581,11 +594,15 @@ fun PdfNoteMemoEditorDialog(
     var canvasScale by remember { mutableFloatStateOf(1f) }
     var canvasOffset by remember { mutableStateOf(Offset.Zero) }
 
+    // Floating popup position & height adjustment (px)
+    var popupOffsetPx by remember { mutableStateOf<Offset?>(null) }
+    var popupExtraHeightPx by remember { mutableFloatStateOf(0f) }
+
     val bgColor = Color(bgColorHex)
     val isBgDark = (0.299f * bgColor.red + 0.587f * bgColor.green + 0.114f * bgColor.blue) < 0.45f
     val gridColor = if (isBgDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.07f)
 
-    fun saveAndClose() {
+    fun saveNow() {
         val payload = PdfNoteMemoPayload(
             title = noteTitle.trim(),
             bgColorHex = bgColorHex,
@@ -599,39 +616,100 @@ fun PdfNoteMemoEditorDialog(
             noteTitle.trim(),
             payload.toJson()
         )
+    }
+
+    fun closePopup() {
+        if (existingAnnotation != null || strokes.isNotEmpty()) {
+            saveNow()
+        }
         onDismiss()
     }
 
-    Dialog(
-        onDismissRequest = { saveAndClose() },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnClickOutside = false
-        )
-    ) {
-        Column(
-            modifier = Modifier
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val containerW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val isLandscape = containerW > containerH
+
+        val defaultPopupW = with(density) {
+            if (isLandscape) (maxWidth * 0.48f).coerceIn(300.dp, 620.dp).toPx()
+            else (maxWidth - 16.dp).coerceAtLeast(260.dp).toPx()
+        }
+        val basePopupH = with(density) {
+            if (isLandscape) (maxHeight - 36.dp).coerceAtLeast(260.dp).toPx()
+            else (maxHeight * 0.47f).coerceIn(260.dp, 540.dp).toPx()
+        }
+        val minPopupH = with(density) { 220.dp.toPx() }
+        val maxPopupH = (containerH - with(density) { 40.dp.toPx() }).coerceAtLeast(minPopupH)
+        val popupH = (basePopupH + popupExtraHeightPx).coerceIn(minPopupH, maxPopupH)
+
+        val defaultOffset = remember(containerW, containerH, isLandscape) {
+            if (isLandscape) {
+                Offset((containerW - defaultPopupW - 12f).coerceAtLeast(0f), 18f)
+            } else {
+                Offset(((containerW - defaultPopupW) / 2f).coerceAtLeast(0f), (containerH - basePopupH - 18f).coerceAtLeast(0f))
+            }
+        }
+        val currentOffset = (popupOffsetPx ?: defaultOffset).let { off ->
+            Offset(
+                x = off.x.coerceIn(0f, (containerW - defaultPopupW).coerceAtLeast(0f)),
+                y = off.y.coerceIn(0f, (containerH - popupH).coerceAtLeast(0f))
+            )
+        }
+
+        val popupShape = RoundedCornerShape(if (isMaximized) 0.dp else 16.dp)
+        val containerModifier = if (isMaximized) {
+            Modifier
                 .fillMaxSize()
                 .background(appColors.surface)
                 .statusBarsPadding()
                 .navigationBarsPadding()
+        } else {
+            Modifier
+                .offset { IntOffset(currentOffset.x.roundToInt(), currentOffset.y.roundToInt()) }
+                .width(with(density) { defaultPopupW.toDp() })
+                .height(with(density) { popupH.toDp() })
+                .shadow(14.dp, popupShape)
+                .clip(popupShape)
+                .background(appColors.surface)
+                .border(1.2.dp, appColors.borderStrong, popupShape)
+        }
+
+        Column(
+            modifier = containerModifier
+                // Consume stray background touches inside the popup so they don't leak to the PDF behind
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                    }
+                }
         ) {
-            // Top bar: Close, Title, Scope toggle, Undo/Redo, Delete, Save
+            // Top bar (Draggable in popup mode): Title, Undo/Redo, Delete, Save, Maximize/Restore, Close
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(appColors.surface)
+                    .then(
+                        if (!isMaximized) {
+                            Modifier.pointerInput(containerW, containerH, defaultPopupW, popupH) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    val base = popupOffsetPx ?: defaultOffset
+                                    popupOffsetPx = Offset(
+                                        x = (base.x + dragAmount.x).coerceIn(0f, (containerW - defaultPopupW).coerceAtLeast(0f)),
+                                        y = (base.y + dragAmount.y).coerceIn(0f, (containerH - popupH).coerceAtLeast(0f))
+                                    )
+                                }
+                            }
+                        } else Modifier
+                    )
                     .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Outlined.Close, contentDescription = tr("닫기", "Close"), tint = appColors.foreground)
-                }
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .clickable { showTitleDialog = true }
-                        .padding(horizontal = 4.dp)
+                        .padding(start = 6.dp, end = 4.dp)
                 ) {
                     Text(
                         text = noteTitle.ifBlank { tr("노트 메모", "Note Memo") },
@@ -641,11 +719,11 @@ fun PdfNoteMemoEditorDialog(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "$bookTitle · " + if (isBookScoped) {
+                        text = (if (isBookScoped) {
                             tr("책 종속", "Book-scoped")
                         } else {
-                            tr("페이지 종속 (p.${targetPageIndex + 1})", "Page-scoped (p.${targetPageIndex + 1})")
-                        },
+                            tr("p.${targetPageIndex + 1} 종속", "p.${targetPageIndex + 1}")
+                        }) + if (!isMaximized) tr(" · 드래그 이동", " · Drag") else " · $bookTitle",
                         style = MaterialTheme.typography.labelSmall,
                         color = appColors.foregroundMuted,
                         maxLines = 1,
@@ -660,13 +738,13 @@ fun PdfNoteMemoEditorDialog(
                         }
                     },
                     enabled = strokes.isNotEmpty(),
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
                         Icons.Outlined.Undo,
                         contentDescription = tr("실행 취소", "Undo"),
                         tint = if (strokes.isNotEmpty()) appColors.foreground else appColors.foregroundSubtle,
-                        modifier = Modifier.size(19.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 IconButton(
@@ -677,13 +755,13 @@ fun PdfNoteMemoEditorDialog(
                         }
                     },
                     enabled = redoStack.isNotEmpty(),
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
                         Icons.Outlined.Redo,
                         contentDescription = tr("다시 실행", "Redo"),
                         tint = if (redoStack.isNotEmpty()) appColors.foreground else appColors.foregroundSubtle,
-                        modifier = Modifier.size(19.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 if (existingAnnotation != null && onDelete != null) {
@@ -692,22 +770,50 @@ fun PdfNoteMemoEditorDialog(
                             onDelete(existingAnnotation.id)
                             onDismiss()
                         },
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(32.dp)
                     ) {
                         Icon(
                             Icons.Outlined.DeleteOutline,
                             contentDescription = tr("삭제", "Delete"),
                             tint = Color(0xFFDC2626),
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
-                IconButton(onClick = { saveAndClose() }, modifier = Modifier.size(36.dp)) {
+                IconButton(
+                    onClick = {
+                        saveNow()
+                        Toast.makeText(context, savedToastMsg, Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.size(32.dp)
+                ) {
                     Icon(
                         Icons.Outlined.Check,
                         contentDescription = tr("저장", "Save"),
                         tint = Color(0xFF0F766E),
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { isMaximized = !isMaximized },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isMaximized) Icons.Outlined.CloseFullscreen else Icons.Outlined.OpenInFull,
+                        contentDescription = if (isMaximized) tr("팝업 크기로", "Restore popup") else tr("최대화", "Maximize"),
+                        tint = appColors.foreground,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { closePopup() },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.Close,
+                        contentDescription = tr("닫기", "Close"),
+                        tint = appColors.foreground,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -1119,6 +1225,32 @@ fun PdfNoteMemoEditorDialog(
                             color = appColors.foreground
                         )
                     }
+                }
+            }
+
+            // Bottom drag handle to resize popup height when not maximized
+            if (!isMaximized) {
+                RebookDivider()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(18.dp)
+                        .background(appColors.surface)
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                popupExtraHeightPx += dragAmount.y
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(42.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(appColors.borderStrong)
+                    )
                 }
             }
         }
