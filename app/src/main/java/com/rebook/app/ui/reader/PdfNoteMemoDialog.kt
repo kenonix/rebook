@@ -691,6 +691,12 @@ fun PdfNoteMemoEditorDialog(
                 .border(1.2.dp, appColors.borderStrong, popupShape)
         }
 
+        val latestContainerW by rememberUpdatedState(containerW)
+        val latestContainerH by rememberUpdatedState(containerH)
+        val latestDefaultPopupW by rememberUpdatedState(defaultPopupW)
+        val latestPopupH by rememberUpdatedState(popupH)
+        val latestDefaultOffset by rememberUpdatedState(defaultOffset)
+
         Column(
             modifier = containerModifier
                 // Consume stray background touches inside the popup so they don't leak to the PDF behind
@@ -700,32 +706,47 @@ fun PdfNoteMemoEditorDialog(
                     }
                 }
         ) {
-            // Top bar (Draggable in popup mode): Title, Undo/Redo, Delete, Save, Maximize/Restore, Close
+            // Top bar (Draggable in popup mode): Title (tap to rename, drag to move), Undo/Redo, Delete, Save, Maximize/Restore, Close
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(appColors.surface)
-                    .then(
-                        if (!isMaximized) {
-                            Modifier.pointerInput(containerW, containerH, defaultPopupW, popupH) {
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    val base = popupOffsetPx ?: defaultOffset
-                                    popupOffsetPx = Offset(
-                                        x = (base.x + dragAmount.x).coerceIn(0f, (containerW - defaultPopupW).coerceAtLeast(0f)),
-                                        y = (base.y + dragAmount.y).coerceIn(0f, (containerH - popupH).coerceAtLeast(0f))
-                                    )
-                                }
-                            }
-                        } else Modifier
-                    )
                     .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .clickable { showTitleDialog = true }
+                        .pointerInput(isMaximized) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var totalDrag = 0f
+                                var dragging = false
+                                var lastPos = down.position
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val ch = event.changes.firstOrNull() ?: break
+                                    if (!ch.pressed) {
+                                        if (!dragging) {
+                                            showTitleDialog = true
+                                        }
+                                        break
+                                    }
+                                    val delta = ch.position - lastPos
+                                    lastPos = ch.position
+                                    totalDrag += hypot(delta.x, delta.y)
+                                    if (!isMaximized && (dragging || totalDrag > viewConfiguration.touchSlop)) {
+                                        dragging = true
+                                        ch.consume()
+                                        val base = popupOffsetPx ?: latestDefaultOffset
+                                        popupOffsetPx = Offset(
+                                            x = (base.x + delta.x).coerceIn(0f, (latestContainerW - latestDefaultPopupW).coerceAtLeast(0f)),
+                                            y = (base.y + delta.y).coerceIn(0f, (latestContainerH - latestPopupH).coerceAtLeast(0f))
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         .padding(start = 6.dp, end = 4.dp)
                 ) {
                     Text(
