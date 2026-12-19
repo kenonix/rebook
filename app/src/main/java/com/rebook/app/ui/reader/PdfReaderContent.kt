@@ -47,6 +47,7 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.BorderColor
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.Tune
@@ -145,6 +146,7 @@ fun PdfReaderContent(
     onAddPdfUnderline: (pageIndex: Int, x1: Float, y1: Float, x2: Float, y2: Float, tone: HighlightTone) -> Unit,
     onToggleBookmark: (pageIndex: Int) -> Unit,
     onAddPostIt: (pageIndex: Int, text: String, tone: HighlightTone) -> Unit,
+    onSaveNoteMemo: (existingId: Long?, pageIndex: Int?, title: String, payloadJson: String) -> Unit,
     onUpdateAnnotation: (BookAnnotation) -> Unit,
     onDeleteAnnotation: (Long) -> Unit,
     onPageChanged: (pageIndex: Int, totalPages: Int) -> Unit,
@@ -186,6 +188,8 @@ fun PdfReaderContent(
     var dragEndNorm by remember { mutableStateOf<Offset?>(null) }
 
     var showNewPostItDialog by remember { mutableStateOf(false) }
+    var showMemoMenuSheet by remember { mutableStateOf(false) }
+    var openNoteMemoTarget by remember { mutableStateOf<Pair<BookAnnotation?, Boolean>?>(null) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
     var tempBookmarks by remember(book.id) { mutableStateOf<List<PdfTempBookmarkItem>>(emptyList()) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
@@ -214,6 +218,12 @@ fun PdfReaderContent(
     }
     val pagePostIts = remember(annotations, currentPage) {
         annotations.filter { it.type == AnnotationType.POST_IT && it.chapterIndex == currentPage }
+    }
+    val pageNoteMemos = remember(annotations, currentPage) {
+        annotations.filter { it.type == AnnotationType.NOTE_MEMO && it.chapterIndex == currentPage }
+    }
+    val bookNoteMemos = remember(annotations) {
+        annotations.filter { it.type == AnnotationType.NOTE_MEMO && it.chapterIndex < 0 }
     }
     val pageUnderlines = remember(annotations, currentPage) {
         annotations.filter { it.type == AnnotationType.PDF_UNDERLINE && it.chapterIndex == currentPage }
@@ -660,15 +670,41 @@ fun PdfReaderContent(
             }
         }
 
-        // Floating Post-it sticky note pins on current PDF page
-        if (pagePostIts.isNotEmpty()) {
+        // Floating Post-it & Note Memo pins on current PDF page
+        if (pagePostIts.isNotEmpty() || pageNoteMemos.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(top = if (showHud) 68.dp else 14.dp, end = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.End
             ) {
+                pageNoteMemos.forEach { memo ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFDBEAFE).copy(alpha = 0.94f))
+                            .border(1.dp, Color(0xFF2563EB).copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .clickable { openNoteMemoTarget = memo to false }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Draw,
+                            contentDescription = "Note Memo",
+                            tint = Color(0xFF1D4ED8),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = memo.excerpt.ifBlank { tr("노트 메모", "Note Memo") }.take(18),
+                            color = Color(0xFF1E3A8A),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    }
+                }
                 pagePostIts.forEach { postIt ->
                     Row(
                         modifier = Modifier
@@ -882,11 +918,12 @@ fun PdfReaderContent(
                             modifier = Modifier.size(19.dp)
                         )
                     }
-                    IconButton(onClick = { showNewPostItDialog = true }, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = { showMemoMenuSheet = true }, modifier = Modifier.size(34.dp)) {
+                        val hasAnyMemo = pagePostIts.isNotEmpty() || pageNoteMemos.isNotEmpty() || bookNoteMemos.isNotEmpty()
                         Icon(
                             Icons.Outlined.StickyNote2,
-                            contentDescription = tr("포스트잇", "Post-it note"),
-                            tint = appColors.foreground,
+                            contentDescription = tr("메모 (포스트잇 · 노트 메모)", "Memos (Post-it & Note Memo)"),
+                            tint = if (hasAnyMemo) Color(0xFF2563EB) else appColors.foreground,
                             modifier = Modifier.size(19.dp)
                         )
                     }
@@ -1026,6 +1063,33 @@ fun PdfReaderContent(
                     .background(Color(0xFFFF9800).copy(alpha = warmthAlpha))
             )
         }
+    }
+
+    if (showMemoMenuSheet) {
+        PdfMemoMenuSheet(
+            currentPage = currentPage,
+            pagePostIts = pagePostIts,
+            pageNoteMemos = pageNoteMemos,
+            bookNoteMemos = bookNoteMemos,
+            onNewPostIt = { showNewPostItDialog = true },
+            onNewNoteMemo = { bookScoped -> openNoteMemoTarget = null to bookScoped },
+            onOpenPostIt = { postIt -> viewingPostIt = postIt },
+            onOpenNoteMemo = { memo -> openNoteMemoTarget = memo to (memo.chapterIndex < 0) },
+            onDeleteAnnotation = onDeleteAnnotation,
+            onDismiss = { showMemoMenuSheet = false }
+        )
+    }
+
+    openNoteMemoTarget?.let { (existingMemo, initialBookScoped) ->
+        PdfNoteMemoEditorDialog(
+            bookTitle = book.title,
+            currentPage = currentPage,
+            existingAnnotation = existingMemo,
+            initialBookScoped = initialBookScoped,
+            onSave = onSaveNoteMemo,
+            onDelete = onDeleteAnnotation,
+            onDismiss = { openNoteMemoTarget = null }
+        )
     }
 
     if (showNewPostItDialog) {

@@ -214,6 +214,7 @@ fun ReaderScreen(
             onAddPostIt = { pageIdx, text, tone ->
                 viewModel.addPostItNote(pageIdx, 0, "Page ${pageIdx + 1}", text, tone)
             },
+            onSaveNoteMemo = viewModel::savePdfNoteMemo,
             onUpdateAnnotation = viewModel::updateAnnotation,
             onDeleteAnnotation = viewModel::deleteAnnotation,
             onPageChanged = viewModel::onPdfPageChanged,

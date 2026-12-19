@@ -380,6 +380,55 @@ class ReaderViewModel(
         }
     }
 
+    /**
+     * Creates or updates a PDF Note Memo (digitizer drawing/handwriting canvas).
+     * @param pageIndex null for book-scoped note (chapterIndex = -1), or 0-based page index for page-scoped note.
+     */
+    fun savePdfNoteMemo(
+        existingId: Long?,
+        pageIndex: Int?,
+        title: String,
+        payloadJson: String
+    ) {
+        val book = uiState.value.book ?: return
+        val chapterIdx = pageIndex ?: -1
+        val locationLabel = if (pageIndex == null) "책 전체" else "Page ${pageIndex + 1}"
+        val cleanTitle = title.trim().ifBlank {
+            if (pageIndex == null) "책 노트 메모" else "Page ${pageIndex + 1} 노트 메모"
+        }
+        viewModelScope.launch {
+            val existing = existingId?.let { id ->
+                uiState.value.annotations.firstOrNull { it.id == id }
+            }
+            if (existing != null) {
+                repository.updateAnnotation(
+                    existing.copy(
+                        chapterIndex = chapterIdx,
+                        chapterTitle = locationLabel,
+                        type = AnnotationType.NOTE_MEMO,
+                        excerpt = cleanTitle.take(120),
+                        note = payloadJson
+                    )
+                )
+            } else {
+                repository.addAnnotation(
+                    BookAnnotation(
+                        bookId = book.id,
+                        bookTitle = book.title,
+                        chapterIndex = chapterIdx,
+                        chapterTitle = locationLabel,
+                        paragraphIndex = 0,
+                        type = AnnotationType.NOTE_MEMO,
+                        excerpt = cleanTitle.take(120),
+                        note = payloadJson,
+                        tone = HighlightTone.SKY,
+                        createdAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
     fun toggleBookPageTurnDirection() {
         val currentEffective = uiState.value.effectivePageTurnDirection
         val next = if (currentEffective == PageTurnDirection.LTR) PageTurnDirection.RTL else PageTurnDirection.LTR

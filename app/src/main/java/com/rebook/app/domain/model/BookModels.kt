@@ -14,7 +14,8 @@ enum class AnnotationType {
     NOTE,
     POST_IT,
     PDF_UNDERLINE,
-    READING_LINE
+    READING_LINE,
+    NOTE_MEMO
 }
 
 enum class HighlightTone(
