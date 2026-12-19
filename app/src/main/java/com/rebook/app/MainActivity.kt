@@ -3,7 +3,9 @@ package com.rebook.app
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,6 +17,11 @@ import com.rebook.app.ui.navigation.RebookNavHost
 import com.rebook.app.ui.theme.RebookTheme
 
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        @Volatile
+        var lastSamsungPenActionMs: Long = 0L
+    }
 
     private var volumeKeyHandler: ((isVolumeDown: Boolean) -> Boolean)? = null
     private val incomingUriState = mutableStateOf<Uri?>(null)
@@ -51,6 +58,30 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleViewIntent(intent)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // Samsung One UI sends custom action codes 211..214 (ACTION_PEN_DOWN/UP/MOVE/CANCEL)
+        // when touching/dragging while holding the S-Pen side button. Compose's AndroidComposeView
+        // ignores unknown action codes, so remap them to standard touch actions here.
+        val mappedAction = when (ev.action) {
+            211 -> MotionEvent.ACTION_DOWN
+            212 -> MotionEvent.ACTION_UP
+            213 -> MotionEvent.ACTION_MOVE
+            214 -> MotionEvent.ACTION_CANCEL
+            else -> -1
+        }
+        if (mappedAction != -1) {
+            if (ev.action == 211 || ev.action == 213) {
+                lastSamsungPenActionMs = SystemClock.uptimeMillis()
+            }
+            val copy = MotionEvent.obtain(ev)
+            copy.action = mappedAction
+            val handled = super.dispatchTouchEvent(copy)
+            copy.recycle()
+            return handled
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

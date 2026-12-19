@@ -1260,25 +1260,65 @@ fun PdfNoteMemoEditorDialog(
                             private fun isEraserEvent(ev: MotionEvent, ptrIdx: Int, allowHoverLatch: Boolean): Boolean {
                                 val tool = if (ptrIdx in 0 until ev.pointerCount) ev.getToolType(ptrIdx) else MotionEvent.TOOL_TYPE_UNKNOWN
                                 if (tool == MotionEvent.TOOL_TYPE_ERASER) return true
+                                val now = SystemClock.uptimeMillis()
+                                if (now - com.rebook.app.MainActivity.lastSamsungPenActionMs <= 120L) {
+                                    lastStylusButtonSeenMs = now
+                                    return true
+                                }
                                 if (isStylusButtonPressed(ev)) {
-                                    lastStylusButtonSeenMs = SystemClock.uptimeMillis()
+                                    lastStylusButtonSeenMs = now
                                     return true
                                 }
                                 if (allowHoverLatch &&
                                     tool == MotionEvent.TOOL_TYPE_STYLUS &&
-                                    (SystemClock.uptimeMillis() - lastStylusButtonSeenMs) <= 650L
+                                    (now - lastStylusButtonSeenMs) <= 650L
                                 ) {
                                     return true
                                 }
                                 return false
                             }
 
+                            // Samsung One UI S-Pen side-button touch events use dedicated action codes (211..214)
+                            private val ACTION_PEN_DOWN = 211
+                            private val ACTION_PEN_UP = 212
+                            private val ACTION_PEN_MOVE = 213
+                            private val ACTION_PEN_CANCEL = 214
+
+                            private fun isSamsungPenAction(action: Int): Boolean =
+                                action == ACTION_PEN_DOWN ||
+                                    action == ACTION_PEN_UP ||
+                                    action == ACTION_PEN_MOVE ||
+                                    action == ACTION_PEN_CANCEL
+
+                            private fun normalizeAction(event: MotionEvent): Int {
+                                val raw = event.action
+                                return when (raw) {
+                                    ACTION_PEN_DOWN -> MotionEvent.ACTION_DOWN
+                                    ACTION_PEN_UP -> MotionEvent.ACTION_UP
+                                    ACTION_PEN_MOVE -> MotionEvent.ACTION_MOVE
+                                    ACTION_PEN_CANCEL -> MotionEvent.ACTION_CANCEL
+                                    else -> when (event.actionMasked) {
+                                        ACTION_PEN_DOWN -> MotionEvent.ACTION_DOWN
+                                        ACTION_PEN_UP -> MotionEvent.ACTION_UP
+                                        ACTION_PEN_MOVE -> MotionEvent.ACTION_MOVE
+                                        ACTION_PEN_CANCEL -> MotionEvent.ACTION_CANCEL
+                                        else -> event.actionMasked
+                                    }
+                                }
+                            }
+
                             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                                 parent?.requestDisallowInterceptTouchEvent(true)
+                                if (isSamsungPenAction(event.action) || isSamsungPenAction(event.actionMasked)) {
+                                    return onTouchEvent(event)
+                                }
                                 return super.dispatchTouchEvent(event)
                             }
 
                             override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+                                if (isSamsungPenAction(event.action) || isSamsungPenAction(event.actionMasked)) {
+                                    return onTouchEvent(event)
+                                }
                                 when (event.actionMasked) {
                                     MotionEvent.ACTION_BUTTON_PRESS -> {
                                         if (isStylusButtonPressed(event)) {
@@ -1338,7 +1378,8 @@ fun PdfNoteMemoEditorDialog(
                                 val stylusIdx = findStylusPointerIndex(event)
                                 val hasStylus = stylusIdx >= 0
                                 val primaryIdx = if (hasStylus) stylusIdx else 0
-                                val action = event.actionMasked
+                                val samsungPenBtnTouch = isSamsungPenAction(event.action) || isSamsungPenAction(event.actionMasked)
+                                val action = normalizeAction(event)
 
                                 when (action) {
                                     MotionEvent.ACTION_DOWN -> {
@@ -1347,7 +1388,7 @@ fun PdfNoteMemoEditorDialog(
                                         val sx = event.getX(primaryIdx)
                                         val sy = event.getY(primaryIdx)
                                         lastSinglePos = Offset(sx, sy)
-                                        val spenEraser = isEraserEvent(event, primaryIdx, allowHoverLatch = true)
+                                        val spenEraser = samsungPenBtnTouch || isEraserEvent(event, primaryIdx, allowHoverLatch = true)
                                         gestureTool = if (spenEraser) NoteCanvasTool.ERASER else latestTool
 
                                         when (gestureTool) {
@@ -1423,7 +1464,9 @@ fun PdfNoteMemoEditorDialog(
                                         if (isMultiTouch && !hasStylus) return true
 
                                         // Check live S-Pen barrel button press during stroke
-                                        if (isEraserEvent(event, primaryIdx, allowHoverLatch = false) && gestureTool != NoteCanvasTool.ERASER) {
+                                        if ((samsungPenBtnTouch || isEraserEvent(event, primaryIdx, allowHoverLatch = false)) &&
+                                            gestureTool != NoteCanvasTool.ERASER
+                                        ) {
                                             gestureTool = NoteCanvasTool.ERASER
                                             activeStrokePoints = emptyList()
                                         }
