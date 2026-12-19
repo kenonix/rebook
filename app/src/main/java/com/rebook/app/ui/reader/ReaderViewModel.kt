@@ -401,7 +401,7 @@ class ReaderViewModel(
                 uiState.value.annotations.firstOrNull { it.id == id }
             }
             if (existing != null) {
-                repository.updateAnnotation(
+                repository.addAnnotation(
                     existing.copy(
                         chapterIndex = chapterIdx,
                         chapterTitle = locationLabel,
