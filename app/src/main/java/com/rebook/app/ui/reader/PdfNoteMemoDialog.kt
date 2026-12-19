@@ -1,5 +1,8 @@
 package com.rebook.app.ui.reader
 
+import android.content.Context
+import android.view.MotionEvent
+import android.view.View
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -66,6 +69,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,6 +93,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.ui.components.RebookCard
 import com.rebook.app.ui.components.RebookChip
@@ -1025,161 +1030,40 @@ fun PdfNoteMemoEditorDialog(
 
             RebookDivider()
 
-            // Main Drawing Canvas
+            // Main Drawing Canvas (backed by native Android View input for direct S-Pen button / hover / unbuffered stylus handling)
+            val latestTool by rememberUpdatedState(activeTool)
+            val latestInfinite by rememberUpdatedState(infiniteCanvas)
+            val latestPenColor by rememberUpdatedState(penColorHex)
+            val latestBaseWidth by rememberUpdatedState(baseWidth)
+            val latestPressureSens by rememberUpdatedState(pressureSensitive)
+            val latestCanvasScale by rememberUpdatedState(canvasScale)
+            val latestCanvasOffset by rememberUpdatedState(canvasOffset)
+
+            fun eraseAtScreen(screenPos: Offset) {
+                val scale = latestCanvasScale
+                val off = latestCanvasOffset
+                val world = Offset(
+                    (screenPos.x - off.x) / scale,
+                    (screenPos.y - off.y) / scale
+                )
+                val hitRadius = (26f / scale).coerceAtLeast(16f)
+                val idxToRemove = strokes.indexOfLast { st ->
+                    st.points.any { pt ->
+                        hypot(pt.x - world.x, pt.y - world.y) <= hitRadius + st.baseWidth
+                    }
+                }
+                if (idxToRemove >= 0) {
+                    val removed = strokes.removeAt(idxToRemove)
+                    redoStack.add(removed)
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
                     .background(bgColor)
                     .clipToBounds()
-                    .pointerInput(
-                        activeTool,
-                        infiniteCanvas,
-                        penColorHex,
-                        baseWidth,
-                        pressureSensitive
-                    ) {
-                        awaitEachGesture {
-                            fun eraseAt(screenPos: Offset) {
-                                val world = Offset(
-                                    (screenPos.x - canvasOffset.x) / canvasScale,
-                                    (screenPos.y - canvasOffset.y) / canvasScale
-                                )
-                                val hitRadius = (24f / canvasScale).coerceAtLeast(14f)
-                                val idxToRemove = strokes.indexOfLast { st ->
-                                    st.points.any { pt ->
-                                        hypot(pt.x - world.x, pt.y - world.y) <= hitRadius + st.baseWidth
-                                    }
-                                }
-                                if (idxToRemove >= 0) {
-                                    val removed = strokes.removeAt(idxToRemove)
-                                    redoStack.add(removed)
-                                }
-                            }
-
-                            val firstDown = awaitFirstDown(requireUnconsumed = false)
-                            val initialStylusBtn = currentEvent.buttons.isSecondaryPressed ||
-                                currentEvent.buttons.isTertiaryPressed
-                            val isStylusEraser = firstDown.type == PointerType.Eraser || initialStylusBtn
-                            var effectiveTool = when {
-                                isStylusEraser -> NoteCanvasTool.ERASER
-                                else -> activeTool
-                            }
-
-                            var isMultiTouch = false
-                            var lastSinglePos = firstDown.position
-
-                            when (effectiveTool) {
-                                NoteCanvasTool.PEN -> {
-                                    val world = Offset(
-                                        (firstDown.position.x - canvasOffset.x) / canvasScale,
-                                        (firstDown.position.y - canvasOffset.y) / canvasScale
-                                    )
-                                    val p = firstDown.pressure.takeIf { it > 0f } ?: 0.5f
-                                    activeStrokePoints = listOf(NoteStrokePoint(world.x, world.y, p))
-                                }
-                                NoteCanvasTool.ERASER -> {
-                                    eraserCursorScreen = firstDown.position
-                                    eraseAt(firstDown.position)
-                                }
-                                NoteCanvasTool.PAN -> Unit
-                            }
-
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) break
-
-                                if (pressed.size >= 2) {
-                                    // Multi-touch: cancel active stroke & pan/zoom in infinite canvas mode
-                                    if (!isMultiTouch) {
-                                        isMultiTouch = true
-                                        activeStrokePoints = emptyList()
-                                        eraserCursorScreen = null
-                                    }
-                                    if (infiniteCanvas) {
-                                        val zoom = event.calculateZoom()
-                                        val pan = event.calculatePan()
-                                        val centroid = event.calculateCentroid(useCurrent = true)
-                                        val oldScale = canvasScale
-                                        val newScale = (oldScale * zoom).coerceIn(0.35f, 3.0f)
-                                        val scaleFactor = newScale / oldScale
-                                        canvasScale = newScale
-                                        canvasOffset = Offset(
-                                            x = centroid.x - (centroid.x - canvasOffset.x) * scaleFactor + pan.x,
-                                            y = centroid.y - (centroid.y - canvasOffset.y) * scaleFactor + pan.y
-                                        )
-                                    }
-                                    event.changes.forEach { it.consume() }
-                                    continue
-                                }
-
-                                if (isMultiTouch) {
-                                    event.changes.forEach { it.consume() }
-                                    continue
-                                }
-
-                                val ch = pressed.first()
-                                val pos = ch.position
-                                ch.consume()
-
-                                // Support holding S-Pen barrel button at any moment to erase
-                                val liveStylusEraser = ch.type == PointerType.Eraser ||
-                                    event.buttons.isSecondaryPressed ||
-                                    event.buttons.isTertiaryPressed
-                                if (liveStylusEraser && effectiveTool != NoteCanvasTool.ERASER) {
-                                    effectiveTool = NoteCanvasTool.ERASER
-                                    activeStrokePoints = emptyList()
-                                }
-
-                                when (effectiveTool) {
-                                    NoteCanvasTool.PAN -> {
-                                        if (infiniteCanvas) {
-                                            val delta = pos - lastSinglePos
-                                            canvasOffset += delta
-                                        }
-                                        lastSinglePos = pos
-                                    }
-
-                                    NoteCanvasTool.ERASER -> {
-                                        eraserCursorScreen = pos
-                                        eraseAt(pos)
-                                        lastSinglePos = pos
-                                    }
-
-                                    NoteCanvasTool.PEN -> {
-                                        val world = Offset(
-                                            (pos.x - canvasOffset.x) / canvasScale,
-                                            (pos.y - canvasOffset.y) / canvasScale
-                                        )
-                                        val prev = activeStrokePoints.lastOrNull()
-                                        if (prev == null || hypot(world.x - prev.x, world.y - prev.y) >= 1.2f) {
-                                            val rawP = ch.pressure.takeIf { it > 0f } ?: 0.5f
-                                            // Light exponential smoothing for natural stylus pressure transitions
-                                            val smoothP = if (prev != null) prev.pressure * 0.35f + rawP * 0.65f else rawP
-                                            activeStrokePoints = activeStrokePoints + NoteStrokePoint(world.x, world.y, smoothP)
-                                        }
-                                        lastSinglePos = pos
-                                    }
-                                }
-                            }
-
-                            // Commit finished stroke
-                            if (!isMultiTouch && activeStrokePoints.isNotEmpty()) {
-                                strokes.add(
-                                    NoteStroke(
-                                        colorHex = penColorHex,
-                                        baseWidth = baseWidth,
-                                        pressureSensitive = pressureSensitive,
-                                        points = activeStrokePoints
-                                    )
-                                )
-                                redoStack.clear()
-                            }
-                            activeStrokePoints = emptyList()
-                            eraserCursorScreen = null
-                        }
-                    }
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     // Draw subtle moving grid in infinite canvas mode so panning/zooming feels grounded
@@ -1221,9 +1105,9 @@ fun PdfNoteMemoEditorDialog(
                         }
                     }
 
-                    // Visual eraser ring when erasing (including while holding S-Pen side button)
+                    // Visual eraser ring when erasing (including while hovering/holding S-Pen side button)
                     eraserCursorScreen?.let { cursor ->
-                        val ringColor = if (isBgDark) Color.White.copy(alpha = 0.7f) else Color(0xFFDC2626).copy(alpha = 0.7f)
+                        val ringColor = if (isBgDark) Color.White.copy(alpha = 0.75f) else Color(0xFFDC2626).copy(alpha = 0.75f)
                         drawCircle(
                             color = ringColor.copy(alpha = 0.14f),
                             radius = 24f,
@@ -1237,6 +1121,268 @@ fun PdfNoteMemoEditorDialog(
                         )
                     }
                 }
+
+                // Native transparent View overlay to intercept S-Pen barrel button, hover, context-click,
+                // and unbuffered stylus MotionEvents before Samsung One UI / system gestures steal them
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        object : View(ctx) {
+                            private var isMultiTouch = false
+                            private var lastMultiCentroid = Offset.Zero
+                            private var lastMultiSpan = 0f
+                            private var lastSinglePos = Offset.Zero
+                            private var gestureTool = NoteCanvasTool.PEN
+                            private var hoverStylusButtonDown = false
+                            private var hoverStylusButtonAtMs = 0L
+
+                            init {
+                                isClickable = true
+                                isFocusable = true
+                                isFocusableInTouchMode = true
+                                isLongClickable = false
+                                isContextClickable = true
+                                setOnContextClickListener { true }
+                            }
+
+                            private fun isStylusButtonPressed(ev: MotionEvent): Boolean {
+                                val bs = ev.buttonState
+                                return (bs and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
+                                    (bs and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0 ||
+                                    (bs and MotionEvent.BUTTON_SECONDARY) != 0 ||
+                                    (bs and MotionEvent.BUTTON_TERTIARY) != 0
+                            }
+
+                            private fun isEraserEvent(ev: MotionEvent): Boolean {
+                                val tool0 = if (ev.pointerCount > 0) ev.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+                                if (tool0 == MotionEvent.TOOL_TYPE_ERASER) return true
+                                if (isStylusButtonPressed(ev)) return true
+                                if (tool0 == MotionEvent.TOOL_TYPE_STYLUS &&
+                                    hoverStylusButtonDown &&
+                                    (System.currentTimeMillis() - hoverStylusButtonAtMs) < 350L
+                                ) {
+                                    return true
+                                }
+                                return false
+                            }
+
+                            override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+                                when (event.actionMasked) {
+                                    MotionEvent.ACTION_BUTTON_PRESS -> {
+                                        if (isStylusButtonPressed(event)) {
+                                            hoverStylusButtonDown = true
+                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                            eraserCursorScreen = Offset(event.x, event.y)
+                                            return true
+                                        }
+                                    }
+                                    MotionEvent.ACTION_BUTTON_RELEASE -> {
+                                        hoverStylusButtonDown = false
+                                        eraserCursorScreen = null
+                                        return true
+                                    }
+                                    MotionEvent.ACTION_HOVER_ENTER,
+                                    MotionEvent.ACTION_HOVER_MOVE -> {
+                                        if (isStylusButtonPressed(event)) {
+                                            hoverStylusButtonDown = true
+                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                            eraserCursorScreen = Offset(event.x, event.y)
+                                            return true
+                                        } else if (hoverStylusButtonDown) {
+                                            hoverStylusButtonDown = false
+                                            eraserCursorScreen = null
+                                        }
+                                    }
+                                    MotionEvent.ACTION_HOVER_EXIT -> {
+                                        // Keep hoverStylusButtonDown briefly for hover->down transition
+                                        eraserCursorScreen = null
+                                    }
+                                }
+                                return super.onGenericMotionEvent(event)
+                            }
+
+                            override fun onHoverEvent(event: MotionEvent): Boolean {
+                                when (event.actionMasked) {
+                                    MotionEvent.ACTION_HOVER_ENTER,
+                                    MotionEvent.ACTION_HOVER_MOVE -> {
+                                        if (isStylusButtonPressed(event)) {
+                                            hoverStylusButtonDown = true
+                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                            eraserCursorScreen = Offset(event.x, event.y)
+                                            return true
+                                        } else {
+                                            hoverStylusButtonDown = false
+                                            eraserCursorScreen = null
+                                        }
+                                    }
+                                    MotionEvent.ACTION_HOVER_EXIT -> {
+                                        if (isStylusButtonPressed(event)) {
+                                            hoverStylusButtonDown = true
+                                            hoverStylusButtonAtMs = System.currentTimeMillis()
+                                        }
+                                        eraserCursorScreen = null
+                                        return true
+                                    }
+                                }
+                                return super.onHoverEvent(event)
+                            }
+
+                            override fun onTouchEvent(event: MotionEvent): Boolean {
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                                requestUnbufferedDispatch(event)
+
+                                val action = event.actionMasked
+                                when (action) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        isMultiTouch = false
+                                        lastSinglePos = Offset(event.x, event.y)
+                                        val spenEraser = isEraserEvent(event)
+                                        gestureTool = if (spenEraser) NoteCanvasTool.ERASER else latestTool
+
+                                        when (gestureTool) {
+                                            NoteCanvasTool.PEN -> {
+                                                val scale = latestCanvasScale
+                                                val off = latestCanvasOffset
+                                                val worldX = (event.x - off.x) / scale
+                                                val worldY = (event.y - off.y) / scale
+                                                val p = event.getPressure(0).takeIf { it > 0f } ?: 0.5f
+                                                activeStrokePoints = listOf(NoteStrokePoint(worldX, worldY, p))
+                                            }
+                                            NoteCanvasTool.ERASER -> {
+                                                eraserCursorScreen = lastSinglePos
+                                                eraseAtScreen(lastSinglePos)
+                                            }
+                                            NoteCanvasTool.PAN -> Unit
+                                        }
+                                        return true
+                                    }
+
+                                    MotionEvent.ACTION_POINTER_DOWN -> {
+                                        if (event.pointerCount >= 2) {
+                                            isMultiTouch = true
+                                            activeStrokePoints = emptyList()
+                                            eraserCursorScreen = null
+                                            val x0 = event.getX(0)
+                                            val y0 = event.getY(0)
+                                            val x1 = event.getX(1)
+                                            val y1 = event.getY(1)
+                                            lastMultiCentroid = Offset((x0 + x1) * 0.5f, (y0 + y1) * 0.5f)
+                                            lastMultiSpan = hypot(x1 - x0, y1 - y0).coerceAtLeast(1f)
+                                        }
+                                        return true
+                                    }
+
+                                    MotionEvent.ACTION_MOVE -> {
+                                        if (event.pointerCount >= 2) {
+                                            val x0 = event.getX(0)
+                                            val y0 = event.getY(0)
+                                            val x1 = event.getX(1)
+                                            val y1 = event.getY(1)
+                                            val centroid = Offset((x0 + x1) * 0.5f, (y0 + y1) * 0.5f)
+                                            val span = hypot(x1 - x0, y1 - y0).coerceAtLeast(1f)
+                                            if (!isMultiTouch) {
+                                                isMultiTouch = true
+                                                activeStrokePoints = emptyList()
+                                                eraserCursorScreen = null
+                                                lastMultiCentroid = centroid
+                                                lastMultiSpan = span
+                                            } else if (latestInfinite) {
+                                                val zoom = (span / lastMultiSpan.coerceAtLeast(1f)).coerceIn(0.8f, 1.25f)
+                                                val pan = centroid - lastMultiCentroid
+                                                val oldScale = latestCanvasScale
+                                                val newScale = (oldScale * zoom).coerceIn(0.35f, 3.0f)
+                                                val factor = newScale / oldScale
+                                                val oldOff = latestCanvasOffset
+                                                canvasScale = newScale
+                                                canvasOffset = Offset(
+                                                    x = centroid.x - (centroid.x - oldOff.x) * factor + pan.x,
+                                                    y = centroid.y - (centroid.y - oldOff.y) * factor + pan.y
+                                                )
+                                                lastMultiCentroid = centroid
+                                                lastMultiSpan = span
+                                            }
+                                            return true
+                                        }
+
+                                        if (isMultiTouch) return true
+
+                                        // Check live S-Pen barrel button press during stroke
+                                        if (isEraserEvent(event) && gestureTool != NoteCanvasTool.ERASER) {
+                                            gestureTool = NoteCanvasTool.ERASER
+                                            activeStrokePoints = emptyList()
+                                        }
+
+                                        when (gestureTool) {
+                                            NoteCanvasTool.PAN -> {
+                                                val pos = Offset(event.x, event.y)
+                                                if (latestInfinite) {
+                                                    canvasOffset += (pos - lastSinglePos)
+                                                }
+                                                lastSinglePos = pos
+                                            }
+                                            NoteCanvasTool.ERASER -> {
+                                                for (h in 0 until event.historySize) {
+                                                    eraseAtScreen(Offset(event.getHistoricalX(0, h), event.getHistoricalY(0, h)))
+                                                }
+                                                val pos = Offset(event.x, event.y)
+                                                eraserCursorScreen = pos
+                                                eraseAtScreen(pos)
+                                                lastSinglePos = pos
+                                            }
+                                            NoteCanvasTool.PEN -> {
+                                                val scale = latestCanvasScale
+                                                val off = latestCanvasOffset
+                                                var pts = activeStrokePoints
+                                                fun appendPoint(sx: Float, sy: Float, rawPressure: Float) {
+                                                    val wx = (sx - off.x) / scale
+                                                    val wy = (sy - off.y) / scale
+                                                    val prev = pts.lastOrNull()
+                                                    if (prev == null || hypot(wx - prev.x, wy - prev.y) >= 1.2f) {
+                                                        val rawP = rawPressure.takeIf { it > 0f } ?: 0.5f
+                                                        val smoothP = if (prev != null) prev.pressure * 0.35f + rawP * 0.65f else rawP
+                                                        pts = pts + NoteStrokePoint(wx, wy, smoothP)
+                                                    }
+                                                }
+                                                for (h in 0 until event.historySize) {
+                                                    appendPoint(
+                                                        event.getHistoricalX(0, h),
+                                                        event.getHistoricalY(0, h),
+                                                        event.getHistoricalPressure(0, h)
+                                                    )
+                                                }
+                                                appendPoint(event.x, event.y, event.getPressure(0))
+                                                activeStrokePoints = pts
+                                                lastSinglePos = Offset(event.x, event.y)
+                                            }
+                                        }
+                                        return true
+                                    }
+
+                                    MotionEvent.ACTION_UP,
+                                    MotionEvent.ACTION_CANCEL -> {
+                                        if (!isMultiTouch && activeStrokePoints.isNotEmpty() && action == MotionEvent.ACTION_UP) {
+                                            strokes.add(
+                                                NoteStroke(
+                                                    colorHex = latestPenColor,
+                                                    baseWidth = latestBaseWidth,
+                                                    pressureSensitive = latestPressureSens,
+                                                    points = activeStrokePoints
+                                                )
+                                            )
+                                            redoStack.clear()
+                                        }
+                                        activeStrokePoints = emptyList()
+                                        eraserCursorScreen = null
+                                        isMultiTouch = false
+                                        hoverStylusButtonDown = false
+                                        return true
+                                    }
+                                }
+                                return true
+                            }
+                        }
+                    }
+                )
 
                 // Infinite canvas zoom & recenter indicator badge
                 if (infiniteCanvas) {
