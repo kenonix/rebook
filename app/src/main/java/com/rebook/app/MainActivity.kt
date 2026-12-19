@@ -74,12 +74,18 @@ class MainActivity : ComponentActivity() {
         if (mappedAction != -1) {
             if (ev.action == 211 || ev.action == 213) {
                 lastSamsungPenActionMs = SystemClock.uptimeMillis()
+            } else {
+                lastSamsungPenActionMs = 0L
             }
             val copy = MotionEvent.obtain(ev)
             copy.action = mappedAction
             val handled = super.dispatchTouchEvent(copy)
             copy.recycle()
             return handled
+        }
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Standard ACTION_DOWN (not 211) -> clear any previous Samsung pen-button latch immediately
+            lastSamsungPenActionMs = 0L
         }
         return super.dispatchTouchEvent(ev)
     }

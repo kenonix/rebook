@@ -613,8 +613,9 @@ fun PdfNoteMemoEditorDialog(
     var canvasScale by remember { mutableFloatStateOf(1f) }
     var canvasOffset by remember { mutableStateOf(Offset.Zero) }
 
-    // Floating popup position & height adjustment (px)
+    // Floating popup position & size adjustment (px)
     var popupOffsetPx by remember { mutableStateOf<Offset?>(null) }
+    var popupExtraWidthPx by remember { mutableFloatStateOf(0f) }
     var popupExtraHeightPx by remember { mutableFloatStateOf(0f) }
 
     val bgColor = Color(bgColorHex)
@@ -649,10 +650,14 @@ fun PdfNoteMemoEditorDialog(
         val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val isLandscape = containerW > containerH
 
-        val defaultPopupW = with(density) {
+        val basePopupW = with(density) {
             if (isLandscape) (maxWidth * 0.48f).coerceIn(300.dp, 620.dp).toPx()
             else (maxWidth - 16.dp).coerceAtLeast(260.dp).toPx()
         }
+        val minPopupW = with(density) { 260.dp.toPx() }
+        val maxPopupW = (containerW - with(density) { 12.dp.toPx() }).coerceAtLeast(minPopupW)
+        val popupW = (basePopupW + popupExtraWidthPx).coerceIn(minPopupW, maxPopupW)
+
         val basePopupH = with(density) {
             if (isLandscape) (maxHeight - 36.dp).coerceAtLeast(260.dp).toPx()
             else (maxHeight * 0.47f).coerceIn(260.dp, 540.dp).toPx()
@@ -663,17 +668,17 @@ fun PdfNoteMemoEditorDialog(
 
         val defaultOffset = remember(containerW, containerH, isLandscape) {
             if (isLandscape) {
-                Offset((containerW - defaultPopupW - 12f).coerceAtLeast(0f), 18f)
+                Offset((containerW - basePopupW - 12f).coerceAtLeast(0f), 18f)
             } else {
-                Offset(((containerW - defaultPopupW) / 2f).coerceAtLeast(0f), (containerH - basePopupH - 18f).coerceAtLeast(0f))
+                Offset(((containerW - basePopupW) / 2f).coerceAtLeast(0f), (containerH - basePopupH - 18f).coerceAtLeast(0f))
             }
         }
-        val currentOffset = (popupOffsetPx ?: defaultOffset).let { off ->
-            Offset(
-                x = off.x.coerceIn(0f, (containerW - defaultPopupW).coerceAtLeast(0f)),
-                y = off.y.coerceIn(0f, (containerH - popupH).coerceAtLeast(0f))
-            )
-        }
+
+        val latestContainerW by rememberUpdatedState(containerW)
+        val latestContainerH by rememberUpdatedState(containerH)
+        val latestPopupW by rememberUpdatedState(popupW)
+        val latestPopupH by rememberUpdatedState(popupH)
+        val latestDefaultOffset by rememberUpdatedState(defaultOffset)
 
         val popupShape = RoundedCornerShape(if (isMaximized) 0.dp else 16.dp)
         val containerModifier = if (isMaximized) {
@@ -684,20 +689,21 @@ fun PdfNoteMemoEditorDialog(
                 .navigationBarsPadding()
         } else {
             Modifier
-                .offset { IntOffset(currentOffset.x.roundToInt(), currentOffset.y.roundToInt()) }
-                .width(with(density) { defaultPopupW.toDp() })
+                // Read popupOffsetPx ONLY inside layout offset lambda -> zero recomposition during drag!
+                .offset {
+                    val off = popupOffsetPx ?: defaultOffset
+                    IntOffset(
+                        x = off.x.coerceIn(0f, (containerW - popupW).coerceAtLeast(0f)).roundToInt(),
+                        y = off.y.coerceIn(0f, (containerH - popupH).coerceAtLeast(0f)).roundToInt()
+                    )
+                }
+                .width(with(density) { popupW.toDp() })
                 .height(with(density) { popupH.toDp() })
                 .shadow(14.dp, popupShape)
                 .clip(popupShape)
                 .background(appColors.surface)
                 .border(1.2.dp, appColors.borderStrong, popupShape)
         }
-
-        val latestContainerW by rememberUpdatedState(containerW)
-        val latestContainerH by rememberUpdatedState(containerH)
-        val latestDefaultPopupW by rememberUpdatedState(defaultPopupW)
-        val latestPopupH by rememberUpdatedState(popupH)
-        val latestDefaultOffset by rememberUpdatedState(defaultOffset)
 
         Column(
             modifier = containerModifier
@@ -722,9 +728,9 @@ fun PdfNoteMemoEditorDialog(
                         .pointerInput(isMaximized) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
+                                val downLocal = down.position
                                 var totalDrag = 0f
                                 var dragging = false
-                                var lastPos = down.position
                                 while (true) {
                                     val event = awaitPointerEvent()
                                     val ch = event.changes.firstOrNull() ?: break
@@ -734,15 +740,17 @@ fun PdfNoteMemoEditorDialog(
                                         }
                                         break
                                     }
-                                    val delta = ch.position - lastPos
-                                    lastPos = ch.position
-                                    totalDrag += hypot(delta.x, delta.y)
+                                    // Since the popup moves with offset, (ch.position - downLocal) is the exact
+                                    // jitter-free frame delta without 1-frame oscillation!
+                                    val delta = ch.position - downLocal
+                                    val dist = hypot(delta.x, delta.y)
+                                    totalDrag += dist
                                     if (!isMaximized && (dragging || totalDrag > viewConfiguration.touchSlop)) {
                                         dragging = true
                                         ch.consume()
                                         val base = popupOffsetPx ?: latestDefaultOffset
                                         popupOffsetPx = Offset(
-                                            x = (base.x + delta.x).coerceIn(0f, (latestContainerW - latestDefaultPopupW).coerceAtLeast(0f)),
+                                            x = (base.x + delta.x).coerceIn(0f, (latestContainerW - latestPopupW).coerceAtLeast(0f)),
                                             y = (base.y + delta.y).coerceIn(0f, (latestContainerH - latestPopupH).coerceAtLeast(0f))
                                         )
                                     }
@@ -1261,18 +1269,12 @@ fun PdfNoteMemoEditorDialog(
                                 val tool = if (ptrIdx in 0 until ev.pointerCount) ev.getToolType(ptrIdx) else MotionEvent.TOOL_TYPE_UNKNOWN
                                 if (tool == MotionEvent.TOOL_TYPE_ERASER) return true
                                 val now = SystemClock.uptimeMillis()
-                                if (now - com.rebook.app.MainActivity.lastSamsungPenActionMs <= 120L) {
-                                    lastStylusButtonSeenMs = now
+                                // True when this touch came from Samsung ACTION_PEN_DOWN(211) / ACTION_PEN_MOVE(213)
+                                if (now - com.rebook.app.MainActivity.lastSamsungPenActionMs <= 80L) {
                                     return true
                                 }
+                                // True only when a stylus button bit is actively held on THIS event
                                 if (isStylusButtonPressed(ev)) {
-                                    lastStylusButtonSeenMs = now
-                                    return true
-                                }
-                                if (allowHoverLatch &&
-                                    tool == MotionEvent.TOOL_TYPE_STYLUS &&
-                                    (now - lastStylusButtonSeenMs) <= 650L
-                                ) {
                                     return true
                                 }
                                 return false
@@ -1542,6 +1544,7 @@ fun PdfNoteMemoEditorDialog(
                                         isTouching = false
                                         isMultiTouch = false
                                         lastStylusButtonSeenMs = 0L
+                                        com.rebook.app.MainActivity.lastSamsungPenActionMs = 0L
                                         return true
                                     }
                                 }
@@ -1584,29 +1587,115 @@ fun PdfNoteMemoEditorDialog(
                 }
             }
 
-            // Bottom drag handle to resize popup height when not maximized
+            // Bottom resize bar: quick size presets (소/중/대) + height drag handle + bottom-right corner W×H resize grip
             if (!isMaximized) {
                 RebookDivider()
-                Box(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(18.dp)
+                        .height(30.dp)
                         .background(appColors.surface)
-                        .pointerInput(Unit) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                popupExtraHeightPx += dragAmount.y
-                            }
-                        },
-                    contentAlignment = Alignment.Center
+                        .padding(start = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Quick 1-tap size presets
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val sizePresets = listOf(
+                            Triple(tr("소", "S"), 0.58f, 0.34f),
+                            Triple(tr("중", "M"), 0.85f, 0.48f),
+                            Triple(tr("대", "L"), 0.98f, 0.72f)
+                        )
+                        sizePresets.forEach { (label, wFrac, hFrac) ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(appColors.surfaceMuted)
+                                    .border(1.dp, appColors.borderSubtle, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        val targetW = (containerW * wFrac).coerceIn(minPopupW, maxPopupW)
+                                        val targetH = (containerH * hFrac).coerceIn(minPopupH, maxPopupH)
+                                        popupExtraWidthPx = targetW - basePopupW
+                                        popupExtraHeightPx = targetH - basePopupH
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = appColors.foregroundMuted
+                                )
+                            }
+                        }
+                    }
+
+                    // Center height drag bar
                     Box(
                         modifier = Modifier
-                            .width(42.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(appColors.borderStrong)
-                    )
+                            .weight(1f)
+                            .height(30.dp)
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downY = down.position.y
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull() ?: break
+                                        if (!ch.pressed) break
+                                        val dy = ch.position.y - downY
+                                        if (abs(dy) > 0.5f) {
+                                            ch.consume()
+                                            popupExtraHeightPx = (popupExtraHeightPx + dy)
+                                                .coerceIn(minPopupH - basePopupH, maxPopupH - basePopupH)
+                                        }
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(36.dp)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(appColors.borderStrong)
+                        )
+                    }
+
+                    // Bottom-right corner diagonal resize grip (width + height simultaneously)
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp, 30.dp)
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downPos = down.position
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull() ?: break
+                                        if (!ch.pressed) break
+                                        val delta = ch.position - downPos
+                                        if (abs(delta.x) > 0.5f || abs(delta.y) > 0.5f) {
+                                            ch.consume()
+                                            popupExtraWidthPx = (popupExtraWidthPx + delta.x)
+                                                .coerceIn(minPopupW - basePopupW, maxPopupW - basePopupW)
+                                            popupExtraHeightPx = (popupExtraHeightPx + delta.y)
+                                                .coerceIn(minPopupH - basePopupH, maxPopupH - basePopupH)
+                                        }
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Canvas(modifier = Modifier.size(14.dp)) {
+                            val c = appColors.foregroundMuted
+                            drawLine(c, Offset(size.width * 0.2f, size.height), Offset(size.width, size.height * 0.2f), strokeWidth = 2.2f, cap = StrokeCap.Round)
+                            drawLine(c, Offset(size.width * 0.55f, size.height), Offset(size.width, size.height * 0.55f), strokeWidth = 2.2f, cap = StrokeCap.Round)
+                        }
+                    }
                 }
             }
         }

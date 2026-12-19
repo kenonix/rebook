@@ -13,8 +13,8 @@ android {
         applicationId = "com.rebook.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 75
-        versionName = "1.27.36"
+        versionCode = 76
+        versionName = "1.27.37"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
