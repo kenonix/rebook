@@ -280,7 +280,15 @@ fun TypographySettingsSheet(
                                 color = if (selected) colors.accentPrimary else surface.chromeBorder,
                                 shape = RoundedCornerShape(8.dp)
                             )
-                            .clickable { onUpdateSettings { it.copy(readerTheme = theme) } }
+                            .clickable {
+                                onUpdateSettings {
+                                    it.copy(
+                                        readerTheme = theme,
+                                        customBackgroundHex = null,
+                                        customTextColorHex = null
+                                    )
+                                }
+                            }
                             .padding(vertical = 10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
