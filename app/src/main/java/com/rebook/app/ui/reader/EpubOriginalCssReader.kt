@@ -16,11 +16,14 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -216,10 +219,13 @@ fun EpubOriginalCssReader(
     val isVertical = settings.verticalTextMode
     val isRtl = isVertical || effectivePageTurnDirection == PageTurnDirection.RTL
 
-    var currentPageInChapter by remember(chapterPath) { mutableIntStateOf(0) }
-    var totalPagesInChapter by remember(chapterPath) { mutableIntStateOf(1) }
-    var pageLoaded by remember(chapterPath) { mutableStateOf(false) }
-    var lastAppliedSignature by remember(chapterPath) { mutableStateOf("") }
+    // IMPORTANT: Keep these states with `remember` (no chapterPath key!) so AndroidView's
+    // factory closures (`onPageFinished`, `RebookBridge`, `setOnTouchListener`) ALWAYS mutate
+    // and read the exact same MutableState instances across chapter turns!
+    var currentPageInChapter by remember { mutableIntStateOf(0) }
+    var totalPagesInChapter by remember { mutableIntStateOf(1) }
+    var pageLoaded by remember { mutableStateOf(false) }
+    var lastAppliedSignature by remember { mutableStateOf("") }
 
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
 
@@ -704,6 +710,12 @@ fun EpubOriginalCssReader(
         }
     }
 
+    val latestApplyCssAndLayout by rememberUpdatedState { wv: WebView, jumpToLast: Boolean, force: Boolean ->
+        applyCssAndLayout(wv, jumpToLast = jumpToLast, force = force)
+    }
+    val latestGoNext by rememberUpdatedState { goNext() }
+    val latestGoPrev by rememberUpdatedState { goPrev() }
+
     // Re-apply CSS live whenever typography/theme/margin/mode settings change without duplicate execution
     LaunchedEffect(
         pageLoaded,
@@ -778,6 +790,41 @@ fun EpubOriginalCssReader(
     Box(
         modifier = modifier
             .fillMaxSize()
+            // Handle taps & swipes on the outer margin padding area so screen edges ALWAYS turn pages
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val pagedNow = latestIsPaged && !latestIsVertical
+                    if (!pagedNow) {
+                        latestOnToggleHud()
+                    } else {
+                        val ratio = offset.x / size.width.coerceAtLeast(1).toFloat()
+                        val rtlNow = latestIsRtl
+                        when {
+                            ratio < 0.28f -> if (rtlNow) latestGoNext() else latestGoPrev()
+                            ratio > 0.72f -> if (rtlNow) latestGoPrev() else latestGoNext()
+                            else -> latestOnToggleHud()
+                        }
+                    }
+                }
+            }
+            .pointerInput(Unit) {
+                var accumDx = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { accumDx = 0f },
+                    onHorizontalDrag = { _, dragAmount -> accumDx += dragAmount },
+                    onDragEnd = {
+                        val pagedNow = latestIsPaged && !latestIsVertical
+                        if (pagedNow && abs(accumDx) >= swipeThresholdPx) {
+                            val rtlNow = latestIsRtl
+                            if (accumDx < 0f) {
+                                if (rtlNow) latestGoPrev() else latestGoNext()
+                            } else {
+                                if (rtlNow) latestGoNext() else latestGoPrev()
+                            }
+                        }
+                    }
+                )
+            }
             .padding(start = padLeftDp, end = padRightDp, top = padTopDp, bottom = padBottomDp)
     ) {
         AndroidView(
@@ -892,7 +939,7 @@ fun EpubOriginalCssReader(
                             pageLoaded = true
                             val jumpLast = latestLandOnLastPage
                             if (jumpLast) latestOnConsumedLandOnLastPage()
-                            applyCssAndLayout(view, jumpToLast = jumpLast, force = true)
+                            latestApplyCssAndLayout(view, jumpLast, true)
                         }
                     }
                 }
@@ -979,8 +1026,8 @@ fun EpubOriginalCssReader(
                                         latestOnToggleHud()
                                     } else {
                                         when {
-                                            ratio < 0.28f -> if (rtlNow) goNext() else goPrev()
-                                            ratio > 0.72f -> if (rtlNow) goPrev() else goNext()
+                                            ratio < 0.28f -> if (rtlNow) latestGoNext() else latestGoPrev()
+                                            ratio > 0.72f -> if (rtlNow) latestGoPrev() else latestGoNext()
                                             else -> latestOnToggleHud()
                                         }
                                     }
@@ -988,9 +1035,9 @@ fun EpubOriginalCssReader(
                                 true
                             } else if (pagedNow && abs(dx) >= swipeThresholdPx && abs(dx) > abs(dy) * 1.15f) {
                                 if (dx < 0f) {
-                                    if (rtlNow) goPrev() else goNext()
+                                    if (rtlNow) latestGoPrev() else latestGoNext()
                                 } else {
-                                    if (rtlNow) goNext() else goPrev()
+                                    if (rtlNow) latestGoNext() else latestGoPrev()
                                 }
                                 true
                             } else {
