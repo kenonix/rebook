@@ -33,8 +33,8 @@ class EpubOnDemandZipServer private constructor(
 
     private val zipLock = Any()
 
-    // 16MB in-memory LRU cache for HTML, sanitized CSS, and web fonts
-    private val memoryCache = object : LruCache<String, ByteArray>(16 * 1024 * 1024) {
+    // 24MB in-memory LRU cache for HTML, sanitized CSS, web fonts, and chapter images
+    private val memoryCache = object : LruCache<String, ByteArray>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
     }
 
@@ -74,7 +74,73 @@ class EpubOnDemandZipServer private constructor(
     }
 
     suspend fun prefetchChapter(relPath: String) = withContext(Dispatchers.IO) {
-        runCatching { readEntryBytes(relPath, sanitizeCss = false) }
+        runCatching {
+            val found = readEntryBytes(relPath, sanitizeCss = false) ?: return@runCatching
+            val html = String(found.second, Charsets.UTF_8)
+            val baseDir = relPath.replace('\\', '/').substringBeforeLast('/', "")
+
+            fun resolveAsset(rawRef: String): String {
+                val clean = Uri.decode(rawRef.substringBefore('#').substringBefore('?')).replace('\\', '/').trim()
+                if (clean.isEmpty() || clean.startsWith("http:") || clean.startsWith("https:") || clean.startsWith("data:")) {
+                    return ""
+                }
+                val combined = if (clean.startsWith("/")) clean.trimStart('/')
+                else if (baseDir.isEmpty()) clean
+                else "$baseDir/$clean"
+                val stack = ArrayDeque<String>()
+                for (seg in combined.split('/')) {
+                    when {
+                        seg.isEmpty() || seg == "." -> Unit
+                        seg == ".." -> if (stack.isNotEmpty()) stack.removeLast()
+                        else -> stack.addLast(seg)
+                    }
+                }
+                return stack.joinToString("/")
+            }
+
+            // Pre-cache referenced CSS stylesheets and images for this chapter into RAM LRU
+            val refRegex = Regex("""(?i)(?:href|src)\s*=\s*["']([^"']+)["']""")
+            var count = 0
+            for (m in refRegex.findAll(html)) {
+                if (count >= 24) break
+                val resolved = resolveAsset(m.groupValues[1])
+                if (resolved.isEmpty()) continue
+                val low = resolved.lowercase(Locale.US)
+                if (low.endsWith(".css") || low.endsWith(".jpg") || low.endsWith(".jpeg") ||
+                    low.endsWith(".png") || low.endsWith(".webp") || low.endsWith(".svg") ||
+                    low.endsWith(".woff2") || low.endsWith(".woff") || low.endsWith(".ttf") || low.endsWith(".otf")
+                ) {
+                    val asset = readEntryBytes(resolved, sanitizeCss = true)
+                    count++
+                    // Also pre-cache @font-face / url(...) assets inside CSS
+                    if (asset != null && low.endsWith(".css")) {
+                        val cssDir = resolved.substringBeforeLast('/', "")
+                        val cssText = String(asset.second, Charsets.UTF_8)
+                        val urlRegex = Regex("""(?i)url\(\s*["']?([^"')]+)["']?\s*\)""")
+                        for (um in urlRegex.findAll(cssText)) {
+                            val rawUrl = um.groupValues[1].trim()
+                            if (rawUrl.startsWith("data:") || rawUrl.startsWith("http")) continue
+                            val uClean = Uri.decode(rawUrl.substringBefore('#').substringBefore('?')).replace('\\', '/')
+                            val uComb = if (uClean.startsWith("/")) uClean.trimStart('/')
+                            else if (cssDir.isEmpty()) uClean
+                            else "$cssDir/$uClean"
+                            val st = ArrayDeque<String>()
+                            for (seg in uComb.split('/')) {
+                                when {
+                                    seg.isEmpty() || seg == "." -> Unit
+                                    seg == ".." -> if (st.isNotEmpty()) st.removeLast()
+                                    else -> st.addLast(seg)
+                                }
+                            }
+                            val fontPath = st.joinToString("/")
+                            if (fontPath.isNotEmpty()) {
+                                readEntryBytes(fontPath, sanitizeCss = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     override fun close() {
@@ -101,34 +167,41 @@ class EpubOnDemandZipServer private constructor(
         private val RE_DECL_ABS_POSITION = Regex(
             """(?i)\bposition\s*:\s*fixed\s*(?:!important)?\s*;?"""
         )
+        private val RE_DECL_BG_COLOR = Regex(
+            """(?i)\bbackground(?:-color)?\s*:\s*(?:#(?:fff|ffffff|fefefe|fafafa|f8f8f8|000|000000)|white|black|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))\s*(?:!important)?\s*;?"""
+        )
         private val RE_LARGE_PX_FONT = Regex(
             """(?i)\bfont-size\s*:\s*(\d+(?:\.\d+)?)\s*(px|pt)\s*(!important)?"""
         )
 
         /**
-         * Selectively sanitizes publisher CSS rules that break multi-column pagination or blow up
-         * font sizes on high-DPI Android WebViews, while preserving publisher design (tables,
-         * quotes, borders, boxes, ruby, indentation, @font-face).
+         * Selectively sanitizes publisher CSS rules that break multi-column pagination, blow up
+         * font sizes, or paint opaque white/black backgrounds over reader themes, while preserving
+         * publisher design (tables, quotes, borders, boxes, ruby, indentation, @font-face).
          */
         fun sanitizePublisherCss(css: String): String {
             if (css.isBlank()) return css
             var out = css
 
-            // 1. Strip fixed height/width/overflow:hidden on html/body selectors so column pagination never breaks
+            // 1. Strip fixed height/width/overflow:hidden and opaque white/black backgrounds on html/body
             out = RE_FIXED_HEIGHT_BODY.replace(out) { m ->
                 val sel = m.groupValues[1]
                 var body = m.groupValues[2]
                 body = RE_DECL_OVERFLOW_HIDDEN.replace(body, "")
                 body = RE_DECL_FIXED_HEIGHT.replace(body, "")
                 body = RE_DECL_FIXED_WIDTH.replace(body, "")
+                body = RE_DECL_BG_COLOR.replace(body, "")
                 "$sel{$body}"
             }
 
             // 2. Neutralize position: fixed which causes elements to overlap across paginated columns
             out = RE_DECL_ABS_POSITION.replace(out, "position: relative;")
 
-            // 3. Normalize absolute px/pt font-size declarations to proportional rem (16px = 1rem)
-            // so WebView textZoom scales publisher typography cleanly without giant blow-ups
+            // 3. Strip plain white/black background-color overrides so Sepia / Dark / Custom themes show cleanly
+            out = RE_DECL_BG_COLOR.replace(out, "")
+
+            // 4. Normalize absolute px/pt font-size declarations to proportional rem (16px = 1rem)
+            // so root html font-size scales publisher typography cleanly without giant blow-ups
             out = RE_LARGE_PX_FONT.replace(out) { m ->
                 val num = m.groupValues[1].toFloatOrNull() ?: return@replace m.value
                 val unit = m.groupValues[2].lowercase(Locale.US)

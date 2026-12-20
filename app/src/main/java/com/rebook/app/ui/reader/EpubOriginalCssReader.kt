@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -201,13 +202,13 @@ fun EpubOriginalCssReader(
     val chapterPath = server.chapterPaths[safeChapterIdx]
     val chapterUrl = remember(book.id, chapterPath) { buildVirtualZipUrl(chapterPath) }
 
-    // Background prefetch of adjacent chapters into the in-memory LRU cache for instant chapter turns
+    // Background prefetch of next 2 + previous 1 chapters (HTML + CSS + web fonts + images) into 24MB RAM LRU cache
     LaunchedEffect(server, safeChapterIdx) {
-        if (safeChapterIdx + 1 < server.chapterPaths.size) {
-            server.prefetchChapter(server.chapterPaths[safeChapterIdx + 1])
-        }
-        if (safeChapterIdx - 1 >= 0) {
-            server.prefetchChapter(server.chapterPaths[safeChapterIdx - 1])
+        for (offset in listOf(1, 2, -1)) {
+            val targetIdx = safeChapterIdx + offset
+            if (targetIdx in server.chapterPaths.indices) {
+                server.prefetchChapter(server.chapterPaths[targetIdx])
+            }
         }
     }
 
@@ -280,6 +281,7 @@ fun EpubOriginalCssReader(
         settings.textBold,
         settings.textItalic,
         settings.textUnderline,
+        settings.backgroundImagePath.orEmpty(),
         surfaceColors.background.toArgb(),
         surfaceColors.ink.toArgb(),
         surfaceColors.isDark
@@ -290,20 +292,22 @@ fun EpubOriginalCssReader(
         if (!force && sig == lastAppliedSignature) return
         lastAppliedSignature = sig
 
+        val hasBgImage = !settings.backgroundImagePath.isNullOrBlank()
         val bgHex = String.format("#%06X", surfaceColors.background.toArgb() and 0xFFFFFF)
+        val cssBg = if (hasBgImage) "transparent" else bgHex
         val inkHex = String.format("#%06X", surfaceColors.ink.toArgb() and 0xFFFFFF)
-        val padL = settings.marginLeftDp.toInt().coerceIn(0, 120)
-        val padR = settings.marginRightDp.toInt().coerceIn(0, 120)
-        val padT = (settings.marginTopDp + 12f).toInt().coerceIn(8, 120)
-        val padB = (settings.marginBottomDp + 20f).toInt().coerceIn(12, 120)
 
-        // Calibrated font scale: 19sp == 100% WebView zoom so CSS mode matches native Compose reader proportions
+        // Drive font sizing directly via root `html { font-size }` so slider adjustments scale
+        // both publisher `rem`/`em` rules and sanitized `px`/`pt` rules smoothly and proportionally.
         val fontSp = settings.fontSizeSp.coerceIn(11f, 38f)
-        val zoomPct = ((fontSp / 19f) * 100f).toInt().coerceIn(65, 220)
+        val rootFontPx = String.format(Locale.US, "%.2f", fontSp * 0.90f)
+        val lineHeightCss = String.format(Locale.US, "%.2f", settings.lineHeightMultiplier.coerceIn(1.1f, 2.6f))
         wv.settings.defaultFontSize = 16
         wv.settings.minimumFontSize = 8
-        wv.settings.textZoom = zoomPct
-        wv.setBackgroundColor(surfaceColors.background.toArgb())
+        wv.settings.textZoom = 100
+        wv.setBackgroundColor(
+            if (hasBgImage) android.graphics.Color.TRANSPARENT else surfaceColors.background.toArgb()
+        )
 
         val cols = when (settings.epubColumnsPerScreen) {
             0 -> 0 // Auto in JS (2 if landscape else 1)
@@ -313,10 +317,11 @@ fun EpubOriginalCssReader(
         val italicRule = if (settings.textItalic) "font-style: italic !important;" else ""
         val underlineRule = if (settings.textUnderline) "text-decoration: underline !important;" else ""
         val writingRule = if (isVertical) "writing-mode: vertical-rl; -webkit-writing-mode: vertical-rl;" else ""
-        val darkOverride = if (surfaceColors.isDark) {
-            "body, p, div, span, li, td, th, h1, h2, h3, h4, h5, h6 { color: $inkHex !important; background-color: transparent !important; }"
+        val themeOverride = if (surfaceColors.isDark) {
+            "body, p, div, section, article, main, span, li, td, th, blockquote, h1, h2, h3, h4, h5, h6 { color: $inkHex !important; background-color: transparent !important; }"
         } else {
-            "html, body { color: $inkHex; }"
+            "html, body, p, div, section, article, main, span, li, h1, h2, h3, h4, h5, h6 { color: $inkHex !important; } " +
+                "body, body > div, section, article, main, p { background-color: transparent !important; }"
         }
 
         val dpr = density.density.coerceAtLeast(1f)
@@ -344,20 +349,11 @@ fun EpubOriginalCssReader(
 
                 var isPaged = ${if (isPaged) "true" else "false"};
                 var isVertical = ${if (isVertical) "true" else "false"};
-                var vw = ($viewWDp > 0) ? $viewWDp : (window.innerWidth || document.documentElement.clientWidth || 360);
-                var vh = ($viewHDp > 0) ? $viewHDp : (window.innerHeight || document.documentElement.clientHeight || 640);
-                var padL = $padL;
-                var padR = $padR;
-                var padT = $padT;
-                var padB = $padB;
-                var maxTotalH = Math.max(0, vw - 120);
-                if (padL + padR > maxTotalH && (padL + padR) > 0) {
-                    var hs = maxTotalH / (padL + padR);
-                    padL = Math.floor(padL * hs);
-                    padR = Math.floor(padR * hs);
-                }
-                var innerW = Math.max(120, vw - padL - padR);
-                var innerH = Math.max(120, vh - padT - padB);
+                // Margins are already applied natively by Compose padding around the WebView
+                var vw = ($viewWDp > 0) ? $viewWDp : (window.innerWidth || document.documentElement.clientWidth || 320);
+                var vh = ($viewHDp > 0) ? $viewHDp : (window.innerHeight || document.documentElement.clientHeight || 560);
+                var innerW = Math.max(120, vw);
+                var innerH = Math.max(120, vh);
 
                 var reqCols = $cols;
                 var effCols = reqCols === 0 ? (vw > vh ? 2 : 1) : reqCols;
@@ -366,23 +362,22 @@ fun EpubOriginalCssReader(
                 var effInnerW = colW * effCols + (effCols > 1 ? colGap * (effCols - 1) : 0);
                 var stepW = effInnerW + colGap;
 
-                var css = 'html, body { background-color: $bgHex !important; box-sizing: border-box !important; '
+                var css = 'html { font-size: ${rootFontPx}px !important; background-color: $cssBg !important; color: $inkHex !important; box-sizing: border-box !important; } '
+                    + 'body { font-size: 1rem; line-height: $lineHeightCss; background-color: $cssBg !important; color: $inkHex !important; box-sizing: border-box !important; '
                     + '-webkit-text-size-adjust: 100% !important; text-size-adjust: 100% !important; '
                     + '-webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; '
                     + '-webkit-tap-highlight-color: transparent !important; $writingRule $boldRule $italicRule $underlineRule } '
                     + '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; } '
-                    + '$darkOverride '
+                    + '$themeOverride '
                     + 'img, svg { max-width: 100% !important; max-height: ' + Math.max(120, innerH - 8) + 'px !important; height: auto !important; object-fit: contain; break-inside: avoid; } '
                     + 'table { max-width: 100% !important; border-collapse: collapse; } '
                     + '.__rebook_temp_sel { background-color: rgba(59, 130, 246, 0.30) !important; border-radius: 3px; } '
                     + 'mark.__rebook_ann { color: inherit !important; border-radius: 2px; padding: 0 1px; } ';
 
                 if (isPaged && !isVertical) {
-                    // Readium/Foliate-style multi-column paginator with clean clip viewport
+                    // Readium/Foliate-style multi-column paginator inside Compose-padded exact viewport
                     css += 'html { width: ' + vw + 'px !important; height: ' + vh + 'px !important; '
-                        + 'margin: 0 !important; padding: ' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px !important; '
-                        + 'overflow: hidden !important; position: relative !important; '
-                        + 'clip-path: inset(' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px); } '
+                        + 'margin: 0 !important; padding: 0 !important; overflow: hidden !important; position: relative !important; } '
                         + 'body { width: ' + effInnerW + 'px !important; min-width: ' + effInnerW + 'px !important; max-width: none !important; '
                         + 'height: ' + innerH + 'px !important; min-height: ' + innerH + 'px !important; max-height: ' + innerH + 'px !important; '
                         + 'margin: 0 !important; padding: 0 !important; '
@@ -392,10 +387,10 @@ fun EpubOriginalCssReader(
                         + 'body > div, body > section, body > article { max-width: 100% !important; height: auto !important; overflow: visible !important; } ';
                 } else {
                     css += 'html { width: ' + vw + 'px !important; height: auto !important; margin: 0 !important; padding: 0 !important; '
-                        + 'overflow-y: auto !important; overflow-x: hidden !important; clip-path: none !important; } '
+                        + 'overflow-y: auto !important; overflow-x: hidden !important; } '
                         + 'body { width: ' + vw + 'px !important; max-width: ' + vw + 'px !important; height: auto !important; '
                         + 'min-height: 0 !important; max-height: none !important; '
-                        + 'margin: 0 !important; padding: ' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px !important; '
+                        + 'margin: 0 !important; padding: 0 !important; '
                         + 'column-width: auto !important; -webkit-column-width: auto !important; '
                         + 'transform: none !important; overflow: visible !important; } ';
                 }
@@ -718,13 +713,17 @@ fun EpubOriginalCssReader(
         settings.textBold,
         settings.textItalic,
         settings.textUnderline,
+        settings.backgroundImagePath,
         surfaceColors.background,
         surfaceColors.ink,
         surfaceColors.isDark
     ) {
         val wv = webViewRef.value ?: return@LaunchedEffect
         if (pageLoaded) {
-            applyCssAndLayout(wv, jumpToLast = false, force = false)
+            // Post so WebView reflects updated Compose padding width/height before computing columns
+            wv.post {
+                applyCssAndLayout(wv, jumpToLast = false, force = false)
+            }
         }
     }
 
@@ -763,18 +762,30 @@ fun EpubOriginalCssReader(
 
     val tapSlopPx = with(density) { 18.dp.toPx() }
     val swipeThresholdPx = with(density) { 42.dp.toPx() }
+    val padLeftDp = settings.marginLeftDp.coerceIn(0f, 120f).dp
+    val padRightDp = settings.marginRightDp.coerceIn(0f, 120f).dp
+    val padTopDp = (settings.marginTopDp + 12f).coerceIn(8f, 120f).dp
+    val padBottomDp = (settings.marginBottomDp + 20f).coerceIn(12f, 120f).dp
 
-    AndroidView(
-        modifier = modifier.fillMaxSize(),
-        factory = { ctx ->
-            val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat().coerceAtLeast(tapSlopPx)
-            RebookOriginalWebView(ctx).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                setBackgroundColor(surfaceColors.background.toArgb())
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(start = padLeftDp, end = padRightDp, top = padTopDp, bottom = padBottomDp)
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat().coerceAtLeast(tapSlopPx)
+                RebookOriginalWebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                    setBackgroundColor(
+                        if (!settings.backgroundImagePath.isNullOrBlank()) android.graphics.Color.TRANSPARENT
+                        else surfaceColors.background.toArgb()
+                    )
                 isHorizontalScrollBarEnabled = false
                 isVerticalScrollBarEnabled = !isPaged
                 isLongClickable = false
@@ -993,5 +1004,6 @@ fun EpubOriginalCssReader(
                 loadUrl(chapterUrl)
             }
         }
-    )
+        )
+    }
 }
