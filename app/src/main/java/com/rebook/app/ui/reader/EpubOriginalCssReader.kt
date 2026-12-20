@@ -46,20 +46,21 @@ import com.rebook.app.domain.model.BookAnnotation
 import com.rebook.app.domain.model.PageTurnDirection
 import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.ReadingMode
-import com.rebook.app.reader.EpubWebUnpacker
-import com.rebook.app.reader.UnpackedEpubData
+import com.rebook.app.reader.EpubOnDemandZipServer
 import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.ReaderSurfaceColors
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.io.File
-import java.io.FileInputStream
 import java.util.Locale
 import kotlin.math.abs
 
 private const val REBOOK_VIRTUAL_HOST = "rebook.local"
 private const val REBOOK_VIRTUAL_ORIGIN = "https://$REBOOK_VIRTUAL_HOST"
+
+private val RE_INLINE_STYLE_TAG = Regex(
+    """(?is)(<style\b[^>]*>)(.*?)(</style>)"""
+)
 
 /**
  * Custom WebView that suppresses Android's native text-selection ActionMode popup
@@ -93,8 +94,12 @@ private fun mimeTypeForPath(path: String): Pair<String, String?> {
     }
 }
 
-private fun injectViewportMeta(htmlBytes: ByteArray): ByteArray {
-    val html = String(htmlBytes, Charsets.UTF_8)
+private fun patchHtmlViewportAndInlineCss(htmlBytes: ByteArray): ByteArray {
+    var html = String(htmlBytes, Charsets.UTF_8)
+    // Sanitize inline <style> blocks using the same publisher CSS sanitizer
+    html = RE_INLINE_STYLE_TAG.replace(html) { m ->
+        m.groupValues[1] + EpubOnDemandZipServer.sanitizePublisherCss(m.groupValues[2]) + m.groupValues[3]
+    }
     val viewportTag = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no\"/>"
     val replaced = Regex("<meta[^>]+name\\s*=\\s*[\"']viewport[\"'][^>]*>", RegexOption.IGNORE_CASE)
         .replace(html, viewportTag)
@@ -112,36 +117,14 @@ private fun injectViewportMeta(htmlBytes: ByteArray): ByteArray {
     return finalHtml.toByteArray(Charsets.UTF_8)
 }
 
-private fun buildVirtualChapterUrl(rootDir: File, chapterFile: File): String {
-    val rootCanonical = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
-    val fileCanonical = runCatching { chapterFile.canonicalPath }.getOrDefault(chapterFile.absolutePath)
-    val rel = if (fileCanonical.startsWith(rootCanonical)) {
-        fileCanonical.removePrefix(rootCanonical).trimStart(File.separatorChar)
-    } else {
-        chapterFile.name
-    }
-    val encodedPath = rel
-        .replace(File.separatorChar, '/')
+private fun buildVirtualZipUrl(zipRelPath: String): String {
+    val encodedPath = zipRelPath
+        .replace('\\', '/')
+        .trimStart('/')
         .split('/')
         .filter { it.isNotEmpty() }
         .joinToString("/") { Uri.encode(it) }
     return "$REBOOK_VIRTUAL_ORIGIN/$encodedPath"
-}
-
-private fun buildLowercaseFileIndex(rootDir: File): Map<String, File> {
-    val rootCanonical = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
-    val map = HashMap<String, File>()
-    rootDir.walkTopDown().forEach { f ->
-        if (f.isFile) {
-            val c = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
-            if (c.startsWith(rootCanonical)) {
-                val rel = c.removePrefix(rootCanonical).trimStart(File.separatorChar)
-                    .replace(File.separatorChar, '/')
-                map[rel.lowercase(Locale.US)] = f
-            }
-        }
-    }
-    return map
 }
 
 private fun argbLongToCssRgba(argb: Long): String {
@@ -153,11 +136,14 @@ private fun argbLongToCssRgba(argb: Long): String {
 }
 
 /**
- * Full EPUB 2/3 Original CSS Reader powered by:
- * 1) Rust + Rayon parallel ZIP extraction ([EpubWebUnpacker]) for instant local disk caching
- * 2) Virtual HTTPS local asset serving (`https://rebook.local/`) with case-insensitive fallback
- *    to eliminate `file://` `net::ERR_FILE_NOT_FOUND` errors
- * 3) GPU `translate3d` multi-column pagination + Rebook native reader selection/annotation bridge
+ * High-speed EPUB 2/3 Original CSS Reader integrating all 5 architectural optimizations:
+ * 1) Normalized 1 CSS px == 1 Android dp viewport (`useWideViewPort = true`, no `setInitialScale(100)`)
+ *    and calibrated font scaling matching native Compose reader proportions
+ * 2) Zero-unpack on-demand ZIP streaming ([EpubOnDemandZipServer]) directly from EPUB archive
+ * 3) 16MB in-memory LRU cache for sanitized CSS/web fonts + WebView `LOAD_DEFAULT` + adjacent chapter prefetch
+ * 4) Foliate/Readium-style multi-column paginator with `document.fonts.ready`, image `onload`,
+ *    `ResizeObserver`, and accurate bounding-rect page counting
+ * 5) Selective publisher CSS sanitization preserving design while guaranteeing clean pagination & font scale
  */
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
@@ -184,12 +170,17 @@ fun EpubOriginalCssReader(
     val density = LocalDensity.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-    val unpacked by produceState<UnpackedEpubData?>(initialValue = null, book.id, book.sourceUri) {
-        value = EpubWebUnpacker.ensureUnpacked(context, book.id, book.sourceUri)
+    val zipServer by produceState<EpubOnDemandZipServer?>(initialValue = null, book.id, book.sourceUri) {
+        value = EpubOnDemandZipServer.open(context, book.id, book.sourceUri)
     }
 
-    val data = unpacked
-    if (data == null) {
+    DisposableEffect(zipServer) {
+        val active = zipServer
+        onDispose { active?.close() }
+    }
+
+    val server = zipServer
+    if (server == null) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -197,7 +188,7 @@ fun EpubOriginalCssReader(
             ) {
                 CircularProgressIndicator(color = surfaceColors.ink)
                 Text(
-                    text = tr("원본 CSS 리소스 병렬 압축 해제 중…", "Unpacking EPUB CSS resources…"),
+                    text = tr("원본 CSS 리소스 준비 중…", "Opening EPUB CSS resources…"),
                     color = surfaceColors.mutedInk,
                     style = MaterialTheme.typography.labelMedium
                 )
@@ -206,18 +197,18 @@ fun EpubOriginalCssReader(
         return
     }
 
-    val rootDir = remember(data.rootDir) { File(data.rootDir) }
-    val canonicalRoot = remember(data.rootDir) {
-        runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
-    }
-    val lowerFileIndex = remember(data.rootDir, data.chapterPaths.size) {
-        buildLowercaseFileIndex(rootDir)
-    }
+    val safeChapterIdx = currentChapterIndex.coerceIn(0, (server.chapterPaths.size - 1).coerceAtLeast(0))
+    val chapterPath = server.chapterPaths[safeChapterIdx]
+    val chapterUrl = remember(book.id, chapterPath) { buildVirtualZipUrl(chapterPath) }
 
-    val safeChapterIdx = currentChapterIndex.coerceIn(0, (data.chapterPaths.size - 1).coerceAtLeast(0))
-    val chapterPath = data.chapterPaths[safeChapterIdx]
-    val chapterUrl = remember(data.rootDir, chapterPath) {
-        buildVirtualChapterUrl(rootDir, File(chapterPath))
+    // Background prefetch of adjacent chapters into the in-memory LRU cache for instant chapter turns
+    LaunchedEffect(server, safeChapterIdx) {
+        if (safeChapterIdx + 1 < server.chapterPaths.size) {
+            server.prefetchChapter(server.chapterPaths[safeChapterIdx + 1])
+        }
+        if (safeChapterIdx - 1 >= 0) {
+            server.prefetchChapter(server.chapterPaths[safeChapterIdx - 1])
+        }
     }
 
     val isPaged = settings.readingMode == ReadingMode.PAGED
@@ -227,10 +218,11 @@ fun EpubOriginalCssReader(
     var currentPageInChapter by remember(chapterPath) { mutableIntStateOf(0) }
     var totalPagesInChapter by remember(chapterPath) { mutableIntStateOf(1) }
     var pageLoaded by remember(chapterPath) { mutableStateOf(false) }
+    var lastAppliedSignature by remember(chapterPath) { mutableStateOf("") }
 
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
 
-    // Keep latest Compose states/callbacks accessible from WebView listeners without stale closures
+    val latestServer by rememberUpdatedState(server)
     val latestIsPaged by rememberUpdatedState(isPaged)
     val latestIsVertical by rememberUpdatedState(isVertical)
     val latestIsRtl by rememberUpdatedState(isRtl)
@@ -250,7 +242,11 @@ fun EpubOriginalCssReader(
     fun buildAnnotationsJson(anns: List<BookAnnotation>, isDark: Boolean): String {
         val arr = JSONArray()
         for (ann in anns) {
-            if (ann.type == AnnotationType.BOOKMARK || ann.type == AnnotationType.POST_IT || ann.type == AnnotationType.READING_LINE || ann.type == AnnotationType.NOTE_MEMO) continue
+            if (ann.type == AnnotationType.BOOKMARK ||
+                ann.type == AnnotationType.POST_IT ||
+                ann.type == AnnotationType.READING_LINE ||
+                ann.type == AnnotationType.NOTE_MEMO
+            ) continue
             val ex = ann.excerpt.trim()
             if (ex.isEmpty()) continue
             val obj = JSONObject()
@@ -270,17 +266,42 @@ fun EpubOriginalCssReader(
         wv.evaluateJavascript("window.__rebookApplyAnnotations && window.__rebookApplyAnnotations($escaped);", null)
     }
 
-    fun applyCssAndLayout(wv: WebView, jumpToLast: Boolean = false) {
+    fun currentStyleSignature(): String = listOf(
+        chapterPath,
+        settings.fontSizeSp,
+        settings.lineHeightMultiplier,
+        settings.marginLeftDp,
+        settings.marginRightDp,
+        settings.marginTopDp,
+        settings.marginBottomDp,
+        settings.epubColumnsPerScreen,
+        settings.readingMode,
+        settings.verticalTextMode,
+        settings.textBold,
+        settings.textItalic,
+        settings.textUnderline,
+        surfaceColors.background.toArgb(),
+        surfaceColors.ink.toArgb(),
+        surfaceColors.isDark
+    ).joinToString("|")
+
+    fun applyCssAndLayout(wv: WebView, jumpToLast: Boolean = false, force: Boolean = false) {
+        val sig = currentStyleSignature()
+        if (!force && sig == lastAppliedSignature) return
+        lastAppliedSignature = sig
+
         val bgHex = String.format("#%06X", surfaceColors.background.toArgb() and 0xFFFFFF)
         val inkHex = String.format("#%06X", surfaceColors.ink.toArgb() and 0xFFFFFF)
         val padL = settings.marginLeftDp.toInt().coerceIn(0, 120)
         val padR = settings.marginRightDp.toInt().coerceIn(0, 120)
         val padT = (settings.marginTopDp + 12f).toInt().coerceIn(8, 120)
         val padB = (settings.marginBottomDp + 20f).toInt().coerceIn(12, 120)
-        val fontSp = settings.fontSizeSp.coerceIn(12f, 40f)
-        val zoomPct = ((fontSp / 16f) * 100f).toInt().coerceIn(85, 260)
+
+        // Calibrated font scale: 19sp == 100% WebView zoom so CSS mode matches native Compose reader proportions
+        val fontSp = settings.fontSizeSp.coerceIn(11f, 38f)
+        val zoomPct = ((fontSp / 19f) * 100f).toInt().coerceIn(65, 220)
         wv.settings.defaultFontSize = 16
-        wv.settings.minimumFontSize = (fontSp * 0.72f).toInt().coerceIn(12, 26)
+        wv.settings.minimumFontSize = 8
         wv.settings.textZoom = zoomPct
         wv.setBackgroundColor(surfaceColors.background.toArgb())
 
@@ -304,7 +325,6 @@ fun EpubOriginalCssReader(
 
         val js = """
             (function() {
-                // Ensure 1 CSS px == 1 Android dp so left/right margin ratios match exact dp settings
                 var head = document.head || document.documentElement;
                 var vp = document.querySelector('meta[name="viewport"]');
                 if (!vp) {
@@ -321,6 +341,7 @@ fun EpubOriginalCssReader(
                     existing.id = styleId;
                     head.appendChild(existing);
                 }
+
                 var isPaged = ${if (isPaged) "true" else "false"};
                 var isVertical = ${if (isVertical) "true" else "false"};
                 var vw = ($viewWDp > 0) ? $viewWDp : (window.innerWidth || document.documentElement.clientWidth || 360);
@@ -329,7 +350,6 @@ fun EpubOriginalCssReader(
                 var padR = $padR;
                 var padT = $padT;
                 var padB = $padB;
-                // Keep margins proportional and prevent negative content width on narrow screens
                 var maxTotalH = Math.max(0, vw - 120);
                 if (padL + padR > maxTotalH && (padL + padR) > 0) {
                     var hs = maxTotalH / (padL + padR);
@@ -347,6 +367,7 @@ fun EpubOriginalCssReader(
                 var stepW = effInnerW + colGap;
 
                 var css = 'html, body { background-color: $bgHex !important; box-sizing: border-box !important; '
+                    + '-webkit-text-size-adjust: 100% !important; text-size-adjust: 100% !important; '
                     + '-webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; '
                     + '-webkit-tap-highlight-color: transparent !important; $writingRule $boldRule $italicRule $underlineRule } '
                     + '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; } '
@@ -357,25 +378,32 @@ fun EpubOriginalCssReader(
                     + 'mark.__rebook_ann { color: inherit !important; border-radius: 2px; padding: 0 1px; } ';
 
                 if (isPaged && !isVertical) {
+                    // Readium/Foliate-style multi-column paginator with clean clip viewport
                     css += 'html { width: ' + vw + 'px !important; height: ' + vh + 'px !important; '
                         + 'margin: 0 !important; padding: ' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px !important; '
                         + 'overflow: hidden !important; position: relative !important; '
                         + 'clip-path: inset(' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px); } '
                         + 'body { width: ' + effInnerW + 'px !important; min-width: ' + effInnerW + 'px !important; max-width: none !important; '
-                        + 'height: ' + innerH + 'px !important; margin: 0 !important; padding: 0 !important; '
+                        + 'height: ' + innerH + 'px !important; min-height: ' + innerH + 'px !important; max-height: ' + innerH + 'px !important; '
+                        + 'margin: 0 !important; padding: 0 !important; '
                         + 'column-width: ' + colW + 'px !important; -webkit-column-width: ' + colW + 'px !important; '
                         + 'column-gap: ' + colGap + 'px !important; -webkit-column-gap: ' + colGap + 'px !important; '
-                        + 'column-fill: auto !important; overflow: visible !important; will-change: transform; } ';
+                        + 'column-fill: auto !important; overflow: visible !important; will-change: transform; } '
+                        + 'body > div, body > section, body > article { max-width: 100% !important; height: auto !important; overflow: visible !important; } ';
                 } else {
                     css += 'html { width: ' + vw + 'px !important; height: auto !important; margin: 0 !important; padding: 0 !important; '
                         + 'overflow-y: auto !important; overflow-x: hidden !important; clip-path: none !important; } '
                         + 'body { width: ' + vw + 'px !important; max-width: ' + vw + 'px !important; height: auto !important; '
+                        + 'min-height: 0 !important; max-height: none !important; '
                         + 'margin: 0 !important; padding: ' + padT + 'px ' + padR + 'px ' + padB + 'px ' + padL + 'px !important; '
+                        + 'column-width: auto !important; -webkit-column-width: auto !important; '
                         + 'transform: none !important; overflow: visible !important; } ';
                 }
                 existing.textContent = css;
 
                 window.__rebookStepW = stepW;
+                window.__rebookJumpLastPending = ${if (jumpToLast) "true" else "false"};
+
                 window.__rebookApplyPageTransform = function(pageIdx) {
                     if (!isPaged || isVertical) {
                         document.body.style.transform = 'none';
@@ -383,6 +411,26 @@ fun EpubOriginalCssReader(
                     }
                     document.body.style.transform = 'translate3d(' + (-pageIdx * stepW) + 'px, 0, 0)';
                 };
+
+                function measureTrueContentWidth() {
+                    var bodyRect = document.body.getBoundingClientRect();
+                    var baseLeft = bodyRect.left;
+                    var maxW = Math.max(document.body.scrollWidth || 0, document.documentElement.scrollWidth || 0, effInnerW);
+                    try {
+                        // Accurate Foliate/Readium-style range measurement catches columns even when body.scrollWidth under-reports
+                        var range = document.createRange();
+                        range.selectNodeContents(document.body);
+                        var rects = range.getClientRects();
+                        for (var i = 0; i < rects.length; i++) {
+                            var r = rects[i];
+                            if (r.width > 0 || r.height > 0) {
+                                var rightRel = r.right - baseLeft;
+                                if (rightRel > maxW) maxW = rightRel;
+                            }
+                        }
+                    } catch (e) {}
+                    return maxW;
+                }
 
                 window.__rebookComputePages = function() {
                     if (!isPaged || isVertical) {
@@ -393,10 +441,10 @@ fun EpubOriginalCssReader(
                         return;
                     }
                     document.body.style.transform = 'none';
-                    var sw = Math.max(document.body.scrollWidth, effInnerW);
-                    var total = Math.max(1, Math.ceil((sw + colGap - 2) / stepW));
+                    var sw = measureTrueContentWidth();
+                    var total = Math.max(1, Math.ceil((sw + colGap - 4) / stepW));
                     window.__rebookTotal = total;
-                    var cur = ${if (jumpToLast) "total - 1" else "Math.min(window.__rebookCur || 0, total - 1)"};
+                    var cur = window.__rebookJumpLastPending ? (total - 1) : Math.min(window.__rebookCur || 0, total - 1);
                     if (cur < 0) cur = 0;
                     window.__rebookCur = cur;
                     window.__rebookApplyPageTransform(cur);
@@ -404,6 +452,7 @@ fun EpubOriginalCssReader(
                 };
 
                 window.__rebookGoTo = function(idx) {
+                    window.__rebookJumpLastPending = false;
                     var total = window.__rebookTotal || 1;
                     var clamped = Math.max(0, Math.min(idx, total - 1));
                     window.__rebookCur = clamped;
@@ -411,7 +460,6 @@ fun EpubOriginalCssReader(
                     if (window.RebookBridge) window.RebookBridge.onPages(clamped, total);
                 };
 
-                // Clear any native selection and custom Rebook temporary selection highlight
                 window.__rebookClearSelection = function() {
                     try {
                         var sel = window.getSelection();
@@ -507,7 +555,6 @@ fun EpubOriginalCssReader(
                     var targetNode = r.startContainer;
                     var targetOff = r.startOffset;
 
-                    // Unwrap previous temporary highlight without losing anchor reference
                     var spans = document.querySelectorAll('span.__rebook_temp_sel');
                     for (var i = 0; i < spans.length; i++) {
                         var s = spans[i];
@@ -552,7 +599,6 @@ fun EpubOriginalCssReader(
                 };
 
                 window.__rebookApplyAnnotations = function(jsonStr) {
-                    // Remove previous annotation marks first
                     var oldMarks = document.querySelectorAll('mark.__rebook_ann');
                     for (var i = 0; i < oldMarks.length; i++) {
                         var m = oldMarks[i];
@@ -599,7 +645,30 @@ fun EpubOriginalCssReader(
                     }
                 };
 
-                setTimeout(window.__rebookComputePages, 40);
+                // Schedule immediate + font-ready + image-load + ResizeObserver recomputation
+                requestAnimationFrame(window.__rebookComputePages);
+                if (document.fonts && document.fonts.ready) {
+                    document.fonts.ready.then(function() {
+                        requestAnimationFrame(window.__rebookComputePages);
+                    });
+                }
+                if (!window.__rebookObserversBound) {
+                    window.__rebookObserversBound = true;
+                    var imgs = document.querySelectorAll('img');
+                    for (var j = 0; j < imgs.length; j++) {
+                        if (!imgs[j].complete) {
+                            imgs[j].addEventListener('load', function() {
+                                requestAnimationFrame(window.__rebookComputePages);
+                            });
+                        }
+                    }
+                    if (typeof ResizeObserver !== 'undefined') {
+                        var ro = new ResizeObserver(function() {
+                            requestAnimationFrame(window.__rebookComputePages);
+                        });
+                        ro.observe(document.documentElement);
+                    }
+                }
             })();
         """.trimIndent()
         wv.evaluateJavascript(js, null)
@@ -634,10 +703,11 @@ fun EpubOriginalCssReader(
         }
     }
 
-    // Re-apply CSS live whenever typography/theme/margin/mode settings change without reloading HTML
+    // Re-apply CSS live whenever typography/theme/margin/mode settings change without duplicate execution
     LaunchedEffect(
         pageLoaded,
         settings.fontSizeSp,
+        settings.lineHeightMultiplier,
         settings.marginLeftDp,
         settings.marginRightDp,
         settings.marginTopDp,
@@ -654,11 +724,10 @@ fun EpubOriginalCssReader(
     ) {
         val wv = webViewRef.value ?: return@LaunchedEffect
         if (pageLoaded) {
-            applyCssAndLayout(wv, jumpToLast = false)
+            applyCssAndLayout(wv, jumpToLast = false, force = false)
         }
     }
 
-    // Re-apply annotations whenever highlights/underlines change
     LaunchedEffect(pageLoaded, chapterAnnotations, surfaceColors.isDark) {
         val wv = webViewRef.value ?: return@LaunchedEffect
         if (pageLoaded) {
@@ -666,17 +735,16 @@ fun EpubOriginalCssReader(
         }
     }
 
-    // Clear WebView temporary highlight when ReaderScreen dismisses its toolbar
     LaunchedEffect(hasActiveSelection) {
         if (!hasActiveSelection) {
             webViewRef.value?.evaluateJavascript("window.__rebookClearSelection && window.__rebookClearSelection();", null)
         }
     }
 
-    // Load new chapter URL when chapter changes
     LaunchedEffect(chapterUrl) {
         val wv = webViewRef.value ?: return@LaunchedEffect
         pageLoaded = false
+        lastAppliedSignature = ""
         currentPageInChapter = 0
         totalPagesInChapter = 1
         wv.loadUrl(chapterUrl)
@@ -706,7 +774,6 @@ fun EpubOriginalCssReader(
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
                 setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                setInitialScale(100)
                 setBackgroundColor(surfaceColors.background.toArgb())
                 isHorizontalScrollBarEnabled = false
                 isVerticalScrollBarEnabled = !isPaged
@@ -716,17 +783,19 @@ fun EpubOriginalCssReader(
 
                 this.settings.apply {
                     javaScriptEnabled = true
-                    allowFileAccess = true
+                    allowFileAccess = false
                     @Suppress("DEPRECATION")
-                    allowFileAccessFromFileURLs = true
+                    allowFileAccessFromFileURLs = false
                     @Suppress("DEPRECATION")
                     allowUniversalAccessFromFileURLs = false
                     domStorageEnabled = false
                     builtInZoomControls = false
                     displayZoomControls = false
+                    // Proper 1 CSS px == 1 Android dp viewport scaling (no DPR blow-up)
                     loadWithOverviewMode = false
-                    useWideViewPort = false
-                    cacheMode = WebSettings.LOAD_NO_CACHE
+                    useWideViewPort = true
+                    // Allow WebView to reuse parsed fonts & CSS across chapter turns
+                    cacheMode = WebSettings.LOAD_DEFAULT
                 }
 
                 addJavascriptInterface(
@@ -756,7 +825,6 @@ fun EpubOriginalCssReader(
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val url = request?.url ?: return true
-                        // Allow navigation within our virtual EPUB host; block external internet navigation
                         return url.host != REBOOK_VIRTUAL_HOST
                     }
 
@@ -776,32 +844,20 @@ fun EpubOriginalCssReader(
                             .filter { it.isNotEmpty() && it != "." }
                             .joinToString("/")
 
-                        var target: File? = null
-                        if (normalizedRel.isNotEmpty()) {
-                            val direct = File(rootDir, normalizedRel)
-                            val directCanonical = runCatching { direct.canonicalPath }.getOrNull()
-                            if (directCanonical != null && directCanonical.startsWith(canonicalRoot) && direct.isFile) {
-                                target = direct
-                            } else {
-                                // Case-insensitive fallback (common in Windows-authored EPUBs)
-                                target = lowerFileIndex[normalizedRel.lowercase(Locale.US)]
-                                    ?: lowerFileIndex[normalizedRel.substringAfterLast('/').lowercase(Locale.US)]
-                            }
-                        }
-
-                        if (target != null && target.isFile) {
-                            val (mime, charset) = mimeTypeForPath(target.name)
+                        val found = latestServer.readEntryBytes(normalizedRel, sanitizeCss = true)
+                        if (found != null) {
+                            val (entryName, bytes) = found
+                            val (mime, charset) = mimeTypeForPath(entryName)
                             return runCatching {
-                                if (mime == "text/html") {
-                                    val patched = injectViewportMeta(target.readBytes())
-                                    WebResourceResponse(mime, charset, ByteArrayInputStream(patched))
+                                val outBytes = if (mime == "text/html") {
+                                    patchHtmlViewportAndInlineCss(bytes)
                                 } else {
-                                    WebResourceResponse(mime, charset, FileInputStream(target))
+                                    bytes
                                 }
+                                WebResourceResponse(mime, charset, ByteArrayInputStream(outBytes))
                             }.getOrNull()
                         }
 
-                        // Graceful fallback instead of raw Chromium net::ERR_FILE_NOT_FOUND error page
                         val lower = normalizedRel.lowercase(Locale.US)
                         return if (lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")) {
                             val fallbackHtml = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
@@ -817,7 +873,7 @@ fun EpubOriginalCssReader(
                             pageLoaded = true
                             val jumpLast = latestLandOnLastPage
                             if (jumpLast) latestOnConsumedLandOnLastPage()
-                            applyCssAndLayout(view, jumpToLast = jumpLast)
+                            applyCssAndLayout(view, jumpToLast = jumpLast, force = true)
                         }
                     }
                 }
@@ -855,7 +911,6 @@ fun EpubOriginalCssReader(
                             }
                             longPressRunnable = r
                             mainHandler.postDelayed(r, 420L)
-                            // In paged mode consume ACTION_DOWN so Chromium never starts native scroll/selection
                             pagedNow
                         }
 
@@ -896,7 +951,6 @@ fun EpubOriginalCssReader(
                                 val cx = ev.x / dpr
                                 val cy = ev.y / dpr
                                 val ratio = ev.x / width
-                                // Check if user tapped an existing highlight/underline first
                                 wv.evaluateJavascript("window.__rebookHitAnnotationAt ? window.__rebookHitAnnotationAt($cx, $cy) : '';") { raw ->
                                     val idStr = raw?.trim()?.trim('"').orEmpty()
                                     val annId = idStr.toLongOrNull()
