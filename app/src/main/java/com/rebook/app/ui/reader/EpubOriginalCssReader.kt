@@ -271,6 +271,8 @@ fun EpubOriginalCssReader(
         chapterPath,
         settings.fontSizeSp,
         settings.lineHeightMultiplier,
+        settings.paragraphSpacingDp,
+        settings.letterSpacingSp,
         settings.marginLeftDp,
         settings.marginRightDp,
         settings.marginTopDp,
@@ -302,6 +304,8 @@ fun EpubOriginalCssReader(
         val fontSp = settings.fontSizeSp.coerceIn(11f, 38f)
         val rootFontPx = String.format(Locale.US, "%.2f", fontSp * 0.90f)
         val lineHeightCss = String.format(Locale.US, "%.2f", settings.lineHeightMultiplier.coerceIn(1.1f, 2.6f))
+        val paraGapPx = settings.paragraphSpacingDp.toInt().coerceIn(0, 60)
+        val letterSpCss = String.format(Locale.US, "%.2f", settings.letterSpacingSp.coerceIn(-1.5f, 6f))
         wv.settings.defaultFontSize = 16
         wv.settings.minimumFontSize = 8
         wv.settings.textZoom = 100
@@ -363,10 +367,12 @@ fun EpubOriginalCssReader(
                 var stepW = effInnerW + colGap;
 
                 var css = 'html { font-size: ${rootFontPx}px !important; background-color: $cssBg !important; color: $inkHex !important; box-sizing: border-box !important; } '
-                    + 'body { font-size: 1rem; line-height: $lineHeightCss; background-color: $cssBg !important; color: $inkHex !important; box-sizing: border-box !important; '
+                    + 'body { font-size: 1rem; line-height: $lineHeightCss !important; letter-spacing: ${letterSpCss}px !important; background-color: $cssBg !important; color: $inkHex !important; box-sizing: border-box !important; '
                     + '-webkit-text-size-adjust: 100% !important; text-size-adjust: 100% !important; '
                     + '-webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; '
                     + '-webkit-tap-highlight-color: transparent !important; $writingRule $boldRule $italicRule $underlineRule } '
+                    + 'p, div, li, blockquote { line-height: $lineHeightCss !important; letter-spacing: ${letterSpCss}px !important; } '
+                    + 'p { margin-bottom: ${paraGapPx}px !important; } '
                     + '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; } '
                     + '$themeOverride '
                     + 'img, svg { max-width: 100% !important; max-height: ' + Math.max(120, innerH - 8) + 'px !important; height: auto !important; object-fit: contain; break-inside: avoid; } '
@@ -703,6 +709,8 @@ fun EpubOriginalCssReader(
         pageLoaded,
         settings.fontSizeSp,
         settings.lineHeightMultiplier,
+        settings.paragraphSpacingDp,
+        settings.letterSpacingSp,
         settings.marginLeftDp,
         settings.marginRightDp,
         settings.marginTopDp,
