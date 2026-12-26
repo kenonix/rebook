@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -740,8 +742,11 @@ class SftpSyncManager(
         safRoot: DocumentFile?,
         internalRootDir: File,
         existingBooks: List<BookEntity>,
-        normalizeFolder: (String) -> String = { it.trim().trim('/') }
+        normalizeFolder: (String) -> String = { it.trim().trim('/') },
+        workers: Int = 4,
+        safTreeUri: String = ""
     ): Int {
+        val effWorkers = workers.coerceIn(1, 6)
         val existingUris = existingBooks.mapNotNull { it.sourceUri }.toHashSet()
         val existingRelKeys = existingBooks.mapNotNull { b ->
             if (b.sourceUri.isNullOrBlank()) null
@@ -752,9 +757,33 @@ class SftpSyncManager(
             }
         }.toHashSet()
 
-        var imported = 0
-        if (safRoot != null) {
-            suspend fun walkSaf(dir: DocumentFile, relFolder: String) {
+        data class LocalPendingImport(
+            val uri: Uri,
+            val name: String,
+            val size: Long,
+            val relFolder: String
+        )
+
+        val pending = mutableListOf<LocalPendingImport>()
+        if (safRoot != null && safTreeUri.isNotBlank()) {
+            // Fast single-cursor SAF scan (avoids slow per-file DocumentFile IPC)
+            val scanned = runCatching {
+                com.rebook.app.data.parser.SafFolderScanner.scanTree(context, Uri.parse(safTreeUri))
+            }.getOrDefault(emptyList())
+            for (sf in scanned) {
+                val name = sf.displayName.trim()
+                val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+                if (ext !in SUPPORTED_EXTS || sf.sizeBytes <= 0L) continue
+                val relFolder = normalizeFolder(sf.relativeFolderPath)
+                val uriStr = sf.uri.toString()
+                val relKey = normalizeKey(if (relFolder.isEmpty()) name else "$relFolder/$name")
+                if (uriStr in existingUris || relKey in existingRelKeys) continue
+                existingUris.add(uriStr)
+                existingRelKeys.add(relKey)
+                pending.add(LocalPendingImport(sf.uri, name, sf.sizeBytes, relFolder))
+            }
+        } else if (safRoot != null) {
+            fun walkSaf(dir: DocumentFile, relFolder: String) {
                 val children = runCatching { dir.listFiles() }.getOrNull() ?: return
                 for (child in children) {
                     val name = child.name ?: continue
@@ -769,64 +798,74 @@ class SftpSyncManager(
                         val uriStr = child.uri.toString()
                         val relKey = normalizeKey(if (relFolder.isEmpty()) name else "$relFolder/$name")
                         if (uriStr in existingUris || relKey in existingRelKeys) continue
-                        val addedId = runCatching {
-                            libraryRepository.importSyncedBookUri(
-                                uri = child.uri,
-                                fileName = name,
-                                fileSizeBytes = size,
-                                folderPath = relFolder
-                            )
-                        }.getOrNull()
-                        if (addedId != null) {
-                            existingUris.add(uriStr)
-                            existingRelKeys.add(relKey)
-                            imported++
-                        }
+                        existingUris.add(uriStr)
+                        existingRelKeys.add(relKey)
+                        pending.add(LocalPendingImport(child.uri, name, size, relFolder))
                     }
                 }
             }
             walkSaf(safRoot, "")
         } else if (internalRootDir.exists()) {
-            fun walkLocal(dir: File, relFolder: String, out: MutableList<Triple<File, String, String>>) {
+            fun walkLocal(dir: File, relFolder: String) {
                 val children = dir.listFiles() ?: return
                 for (child in children) {
                     val name = child.name
                     if (name.startsWith(".") || name.endsWith(".part") || name.endsWith(".tmp")) continue
                     if (child.isDirectory) {
                         val nextFolder = if (relFolder.isEmpty()) name else "$relFolder/$name"
-                        walkLocal(child, nextFolder, out)
+                        walkLocal(child, nextFolder)
                     } else if (child.isFile) {
                         val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
-                        if (ext in SUPPORTED_EXTS && child.length() > 0L) {
-                            out.add(Triple(child, name, relFolder))
-                        }
+                        val size = child.length()
+                        if (ext !in SUPPORTED_EXTS || size <= 0L) continue
+                        val uri = Uri.fromFile(child)
+                        val uriStr = uri.toString()
+                        val relKey = normalizeKey(if (relFolder.isEmpty()) name else "$relFolder/$name")
+                        if (uriStr in existingUris || relKey in existingRelKeys) continue
+                        existingUris.add(uriStr)
+                        existingRelKeys.add(relKey)
+                        pending.add(LocalPendingImport(uri, name, size, relFolder))
                     }
                 }
             }
-            val found = mutableListOf<Triple<File, String, String>>()
-            walkLocal(internalRootDir, "", found)
-            for ((file, name, relFolder) in found) {
-                val uri = Uri.fromFile(file)
-                val uriStr = uri.toString()
-                val size = file.length()
-                val relKey = normalizeKey(if (relFolder.isEmpty()) name else "$relFolder/$name")
-                if (uriStr in existingUris || relKey in existingRelKeys) continue
-                val addedId = runCatching {
-                    libraryRepository.importSyncedBookUri(
-                        uri = uri,
-                        fileName = name,
-                        fileSizeBytes = size,
-                        folderPath = relFolder
-                    )
-                }.getOrNull()
-                if (addedId != null) {
-                    existingUris.add(uriStr)
-                    existingRelKeys.add(relKey)
-                    imported++
-                }
-            }
+            walkLocal(internalRootDir, "")
         }
-        return imported
+
+        if (pending.isEmpty()) return 0
+
+        // Batch-hash all newly discovered local files in parallel using Rust (matched to [effWorkers])
+        val hashesByIdx = BookHashEngine.computeBatch(
+            context = context,
+            items = pending.mapIndexed { idx, p -> idx.toLong() to p.uri.toString() },
+            computeFullHash = true,
+            workers = effWorkers
+        )
+
+        val imported = AtomicInteger(0)
+        val sem = Semaphore(effWorkers)
+        coroutineScope {
+            pending.mapIndexed { idx, item ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        val h = hashesByIdx[idx.toLong()]
+                        val addedId = runCatching {
+                            libraryRepository.importSyncedBookUri(
+                                uri = item.uri,
+                                fileName = item.name,
+                                fileSizeBytes = h?.fileSize?.takeIf { it > 0L } ?: item.size,
+                                folderPath = item.relFolder,
+                                precomputedContentHash = h?.contentHash.orEmpty(),
+                                precomputedQuickHash = h?.quickHash.orEmpty()
+                            )
+                        }.getOrNull()
+                        if (addedId != null) {
+                            imported.incrementAndGet()
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        return imported.get()
     }
 
     suspend fun syncNow(configOverride: SftpConfig? = null): Result<SftpSyncSummary> = withContext(Dispatchers.IO) {
@@ -901,47 +940,68 @@ class SftpSyncManager(
                 return trimmed
             }
 
-            // Auto-deduplicate any previously double-registered entries and register newly dropped local files
-            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 및 해시 DB 확인 중…")
+            val workers = config.parallelWorkers.coerceIn(1, 6)
+
+            // Auto-deduplicate any previously double-registered entries and register newly dropped local files (parallel Rust)
+            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 병렬 확인 중 (${workers}워커)…")
             val dedupedCount = runCatching { libraryRepository.deduplicateLibraryBooks() }.getOrDefault(0)
             var localBooks = libraryRepository.getAllBooksSnapshot()
             importUnregisteredLocalSyncFolder(
                 safRoot = safRoot,
                 internalRootDir = internalRootDir,
                 existingBooks = localBooks,
-                normalizeFolder = ::normalizeSyncFolder
+                normalizeFolder = ::normalizeSyncFolder,
+                workers = workers,
+                safTreeUri = config.localTreeUri
             )
             // Always refresh snapshot in case importUnregisteredLocalSyncFolder relinked a moved book
             localBooks = libraryRepository.getAllBooksSnapshot()
 
-            // Auto-relink any remaining broken-URI local books against persisted SAF folders so
-            // moved local files never show up as "[로컬] 파일 열기 실패"
-            val brokenLocalBooks = localBooks.filter { b ->
-                val src = b.sourceUri.orEmpty()
-                src.isNotBlank() && openLocalBookInputStream(src)?.use { true } != true
+            // Parallel single-cursor SAF scan of all library trees (reused for fast broken-URI check & auto-relink)
+            val allLibraryTrees = linkedSetOf<Uri>()
+            if (config.localTreeUri.isNotBlank()) {
+                runCatching { allLibraryTrees.add(Uri.parse(config.localTreeUri)) }
             }
-            if (brokenLocalBooks.isNotEmpty()) {
-                val relinkTrees = linkedSetOf<Uri>()
-                if (config.localTreeUri.isNotBlank()) {
-                    runCatching { relinkTrees.add(Uri.parse(config.localTreeUri)) }
-                }
-                relinkTrees.addAll(persistedTreeUris)
-                val scannedAll = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
-                val seenRelinkUris = hashSetOf<String>()
-                for (tUri in relinkTrees) {
-                    runCatching { com.rebook.app.data.parser.SafFolderScanner.scanTree(context, tUri) }
-                        .getOrDefault(emptyList())
-                        .forEach { sf ->
-                            if (seenRelinkUris.add(sf.uri.toString())) scannedAll.add(sf)
+            allLibraryTrees.addAll(persistedTreeUris)
+            val scannedAll = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
+            val scannedUriSet = hashSetOf<String>()
+            for (tUri in allLibraryTrees) {
+                runCatching { com.rebook.app.data.parser.SafFolderScanner.scanTree(context, tUri) }
+                    .getOrDefault(emptyList())
+                    .forEach { sf ->
+                        if (scannedUriSet.add(sf.uri.toString())) scannedAll.add(sf)
+                    }
+            }
+
+            // Check broken-URI local books IN PARALLEL across [workers] (skipping URIs already confirmed present by SAF scan!)
+            val existSem = Semaphore(workers)
+            val brokenLocalBooks = coroutineScope {
+                localBooks.map { b ->
+                    async(Dispatchers.IO) {
+                        val src = b.sourceUri.orEmpty()
+                        if (src.isBlank() || src in scannedUriSet) return@async null
+                        existSem.withPermit {
+                            val exists = when {
+                                src.startsWith("file://") -> Uri.parse(src).path?.let { File(it).isFile } == true
+                                !src.startsWith("content://") -> File(src).isFile
+                                else -> runCatching {
+                                    context.contentResolver.openFileDescriptor(Uri.parse(src), "r")?.use { true } ?: false
+                                }.getOrDefault(false)
+                            }
+                            if (exists) null else b
                         }
-                }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            if (brokenLocalBooks.isNotEmpty() && scannedAll.isNotEmpty()) {
                 val boundUris = localBooks.filter { b -> brokenLocalBooks.none { it.id == b.id } }
                     .mapNotNull { it.sourceUri }.toHashSet()
                 val freeScanned = scannedAll.filter { it.uri.toString() !in boundUris }
                 if (freeScanned.isNotEmpty()) {
                     val (relinkedLocalIds, _) = libraryRepository.relinkMissingBooksAgainstScanned(
                         missingBooks = brokenLocalBooks,
-                        candidates = freeScanned
+                        candidates = freeScanned,
+                        workers = workers
                     )
                     if (relinkedLocalIds.isNotEmpty()) {
                         localBooks = libraryRepository.getAllBooksSnapshot()
@@ -949,8 +1009,28 @@ class SftpSyncManager(
                 }
             }
 
-            // Ensure all accessible local books have SHA-256 contentHash & quickHash in Room DB
-            localBooks = libraryRepository.ensureBooksHashed(localBooks, computeFullHash = true)
+            // Ensure all accessible local books have SHA-256 contentHash & quickHash in Room DB via parallel Rust workers
+            val needHashCount = localBooks.count { b ->
+                !b.sourceUri.isNullOrBlank() && (b.contentHash.isBlank() || b.quickHash.isBlank())
+            }
+            if (needHashCount > 0) {
+                _status.value = SftpSyncStatus(
+                    isRunning = true,
+                    phaseMessage = "Rust 병렬 해시 DB 확인 중 (0/$needHashCount · ${workers}워커)…",
+                    progressFraction = 0f
+                )
+            }
+            localBooks = libraryRepository.ensureBooksHashed(
+                books = localBooks,
+                computeFullHash = true,
+                workers = workers
+            ) { done, tot ->
+                _status.value = SftpSyncStatus(
+                    isRunning = true,
+                    phaseMessage = "Rust 병렬 해시 DB 확인 중 ($done/$tot · ${workers}워커)…",
+                    progressFraction = done.toFloat() / tot.coerceAtLeast(1)
+                )
+            }
 
             // Load server manifest + local 3-way sync baselines
             _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "동기화 해시 매니페스트 및 이동 내역 분석 중…")
@@ -1037,7 +1117,7 @@ class SftpSyncManager(
                 }
             }
 
-            // Fast SFTP quick-hash probe ONLY for unmatched remote files whose exact byte size matches a local book
+            // Parallel SFTP quick-hash probe ONLY for unmatched remote files whose exact byte size matches a local book
             val probeCandidates = remoteBooks.filter { r ->
                 val normRel = normalizeKey(r.relPath)
                 normRel !in localRelSet &&
@@ -1045,26 +1125,61 @@ class SftpSyncManager(
                     r.size in localSizes
             }
             if (probeCandidates.isNotEmpty()) {
+                val totalProbe = probeCandidates.size
+                val effProbeWorkers = minOf(workers, totalProbe)
+                val nextProbe = AtomicInteger(0)
+                val doneProbe = AtomicInteger(0)
                 _status.value = SftpSyncStatus(
                     isRunning = true,
-                    phaseMessage = "서버 이동 파일 해시 검증 중 (${probeCandidates.size}건)…"
+                    phaseMessage = "서버 이동 파일 병렬 해시 검증 중 (0/$totalProbe · ${effProbeWorkers}워커)…",
+                    progressFraction = 0f
                 )
-                for (r in probeCandidates) {
-                    val normRel = normalizeKey(r.relPath)
-                    val probed = probeRemoteQuickHash(mainSftp, r)
-                    if (probed != null) {
-                        var fullHash = probed.contentHash
-                        if (fullHash.isBlank() && probed.quickHash.isNotBlank()) {
-                            val localMatch = localByQuickHash[probed.quickHash]?.firstOrNull()
-                            if (localMatch != null && localMatch.contentHash.isNotBlank()) {
-                                fullHash = localMatch.contentHash
+                coroutineScope {
+                    (0 until effProbeWorkers).map { workerId ->
+                        async(Dispatchers.IO) {
+                            var wSession: Session? = null
+                            var wSftp: ChannelSftp? = null
+                            try {
+                                val pair = if (workerId == 0 && effProbeWorkers == 1) null else runCatching { openSftpSession(config) }.getOrNull()
+                                if (pair != null) {
+                                    wSession = pair.first
+                                    wSftp = pair.second
+                                } else if (workerId > 0) {
+                                    return@async
+                                }
+                                val activeSftp = wSftp ?: mainSftp
+                                while (true) {
+                                    val idx = nextProbe.getAndIncrement()
+                                    if (idx >= totalProbe) break
+                                    val r = probeCandidates[idx]
+                                    val normRel = normalizeKey(r.relPath)
+                                    val probed = probeRemoteQuickHash(activeSftp, r)
+                                    if (probed != null) {
+                                        var fullHash = probed.contentHash
+                                        if (fullHash.isBlank() && probed.quickHash.isNotBlank()) {
+                                            val localMatch = localByQuickHash[probed.quickHash]?.firstOrNull()
+                                            if (localMatch != null && localMatch.contentHash.isNotBlank()) {
+                                                fullHash = localMatch.contentHash
+                                            }
+                                        }
+                                        val enriched = probed.copy(contentHash = fullHash)
+                                        remoteHashCache[normRel] = enriched
+                                        if (enriched.contentHash.isNotBlank()) remoteContentHashes.add(enriched.contentHash)
+                                        if (enriched.quickHash.isNotBlank()) remoteQuickHashes.add(enriched.quickHash)
+                                    }
+                                    val done = doneProbe.incrementAndGet()
+                                    _status.value = SftpSyncStatus(
+                                        isRunning = true,
+                                        phaseMessage = "서버 이동 파일 병렬 해시 검증 중 ($done/$totalProbe · ${effProbeWorkers}워커)…",
+                                        progressFraction = done.toFloat() / totalProbe.coerceAtLeast(1)
+                                    )
+                                }
+                            } finally {
+                                runCatching { wSftp?.disconnect() }
+                                runCatching { wSession?.disconnect() }
                             }
                         }
-                        val enriched = probed.copy(contentHash = fullHash)
-                        remoteHashCache[normRel] = enriched
-                        if (enriched.contentHash.isNotBlank()) remoteContentHashes.add(enriched.contentHash)
-                        if (enriched.quickHash.isNotBlank()) remoteQuickHashes.add(enriched.quickHash)
-                    }
+                    }.awaitAll()
                 }
             }
 
@@ -1211,7 +1326,6 @@ class SftpSyncManager(
             val corruptedList = Collections.synchronizedList(mutableListOf<CorruptedBookEntry>())
             val corruptedRemoteByRel = ConcurrentHashMap<String, RemoteFileEntry>()
             val corruptedRemoteByName = ConcurrentHashMap<String, RemoteFileEntry>()
-            val workers = config.parallelWorkers.coerceIn(1, 6)
 
             // Phase 2: Download ONLY books that do NOT exist locally (path-aware + hash-aware: never duplicate moved books!)
             if (config.syncDownload && remoteBooks.isNotEmpty()) {
@@ -1478,56 +1592,56 @@ class SftpSyncManager(
                     }
                 }
 
-                // Also scan configured local SAF sync folder + all persisted library folders directly
-                // so newly added local files upload even before a manual rescan (with hash dedupe guard!)
-                val scanTreeUris = linkedSetOf<Uri>()
-                if (config.localTreeUri.isNotBlank()) {
-                    runCatching { scanTreeUris.add(Uri.parse(config.localTreeUri)) }
+                // Also check already-scanned local SAF sync/library folders directly
+                // so newly added local files upload even before a manual rescan (with parallel Rust hash dedupe guard!)
+                val unregisteredUploadCandidates = mutableListOf<Triple<com.rebook.app.data.parser.ScannedBookFile, String, String>>()
+                for (sf in scannedAll) {
+                    val fname = sf.displayName.trim()
+                    val ext = fname.substringAfterLast('.', "").lowercase(Locale.US)
+                    if (ext !in SUPPORTED_EXTS) continue
+                    val folder = normalizeSyncFolder(sf.relativeFolderPath)
+                    val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
+                    val relNorm = normalizeKey(relPath)
+                    val nameNorm = normalizeKey(fname)
+                    val remoteMatch = remoteByRel[relNorm]
+                        ?: if (folder.isEmpty()) remoteRootByName[nameNorm] else null
+                    val existsHealthyOnServerByPath = remoteMatch != null &&
+                        remoteMatch.size > 0L &&
+                        (sf.sizeBytes <= 0L || remoteMatch.size == sf.sizeBytes)
+                    if (existsHealthyOnServerByPath || relNorm in seenUploadRel) continue
+                    unregisteredUploadCandidates.add(Triple(sf, folder, relNorm))
                 }
-                scanTreeUris.addAll(persistedTreeUris)
-                for (treeUri in scanTreeUris) {
-                    val scannedLocal = runCatching {
-                        com.rebook.app.data.parser.SafFolderScanner.scanTree(context, treeUri)
-                    }.getOrDefault(emptyList())
-                    for (sf in scannedLocal) {
-                        val fname = sf.displayName.trim()
-                        val ext = fname.substringAfterLast('.', "").lowercase(Locale.US)
-                        if (ext !in SUPPORTED_EXTS) continue
-                        val folder = normalizeSyncFolder(sf.relativeFolderPath)
-                        val relPath = if (folder.isEmpty()) fname else "$folder/$fname"
-                        val relNorm = normalizeKey(relPath)
-                        val nameNorm = normalizeKey(fname)
-                        val remoteMatch = remoteByRel[relNorm]
-                            ?: if (folder.isEmpty()) remoteRootByName[nameNorm] else null
-                        val existsHealthyOnServerByPath = remoteMatch != null &&
-                            remoteMatch.size > 0L &&
-                            (sf.sizeBytes <= 0L || remoteMatch.size == sf.sizeBytes)
-                        if (existsHealthyOnServerByPath || relNorm in seenUploadRel) continue
 
-                        // Guard against re-uploading an unregistered local file that already exists on server under another path
-                        var existsByHash = false
-                        if (sf.sizeBytes in remoteSizesSet) {
-                            val quick = BookHashEngine.computeForUri(context, sf.uri.toString(), computeFullHash = false)
-                            if (quick != null && (
-                                    (quick.contentHash.isNotBlank() && quick.contentHash in remoteContentHashes) ||
-                                        (quick.quickHash.isNotBlank() && quick.quickHash in remoteQuickHashes)
-                                    )
-                            ) {
-                                existsByHash = true
-                            }
-                        }
-                        if (!existsByHash && seenUploadRel.add(relNorm)) {
-                            val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
-                            uploadTasks.add(
-                                UploadTask(
-                                    sourceUri = sf.uri.toString(),
-                                    fileName = fname,
-                                    targetFolder = folder,
-                                    targetRemotePath = joinRemote(remoteDir, fname),
-                                    repairTarget = null
-                                )
+                val hashProbeItems = unregisteredUploadCandidates.mapIndexedNotNull { idx, (sf, _, _) ->
+                    if (sf.sizeBytes in remoteSizesSet) idx.toLong() to sf.uri.toString() else null
+                }
+                val candQuickHashes = if (hashProbeItems.isNotEmpty()) {
+                    BookHashEngine.computeBatch(
+                        context = context,
+                        items = hashProbeItems,
+                        computeFullHash = false,
+                        workers = workers
+                    )
+                } else emptyMap()
+
+                unregisteredUploadCandidates.forEachIndexed { idx, (sf, folder, relNorm) ->
+                    val fname = sf.displayName.trim()
+                    val quick = candQuickHashes[idx.toLong()]
+                    val existsByHash = quick != null && (
+                        (quick.contentHash.isNotBlank() && quick.contentHash in remoteContentHashes) ||
+                            (quick.quickHash.isNotBlank() && quick.quickHash in remoteQuickHashes)
+                        )
+                    if (!existsByHash && seenUploadRel.add(relNorm)) {
+                        val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
+                        uploadTasks.add(
+                            UploadTask(
+                                sourceUri = sf.uri.toString(),
+                                fileName = fname,
+                                targetFolder = folder,
+                                targetRemotePath = joinRemote(remoteDir, fname),
+                                repairTarget = null
                             )
-                        }
+                        )
                     }
                 }
 

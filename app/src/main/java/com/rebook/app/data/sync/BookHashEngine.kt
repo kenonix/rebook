@@ -230,61 +230,79 @@ object BookHashEngine {
     }
 
     /**
-     * Multi-threaded batch hashing via Rust + Rayon (32 FDs per chunk to stay well below Android FD limits),
-     * with automatic pure-Kotlin coroutine fallback.
+     * Multi-threaded batch hashing via Rust + Rayon pinned to [workers] parallel threads
+     * (32 FDs per chunk to stay well below Android FD limits), with parallel SAF FD opening,
+     * live chunk progress callback, and automatic pure-Kotlin coroutine fallback.
      *
      * @param items list of (taskId, sourceUri)
+     * @param workers parallel worker count (matches SFTP parallelWorkers setting, 1..16)
      */
     suspend fun computeBatch(
         context: Context,
         items: List<Pair<Long, String>>,
-        computeFullHash: Boolean = true
+        computeFullHash: Boolean = true,
+        workers: Int = 4,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Map<Long, BookFileHashes> = withContext(Dispatchers.IO) {
         if (items.isEmpty()) return@withContext emptyMap()
+        val effWorkers = workers.coerceIn(1, 16)
         val resultMap = HashMap<Long, BookFileHashes>(items.size)
+        val total = items.size
+        var completed = 0
         val chunkSize = 32
 
         for (chunk in items.chunked(chunkSize)) {
-            val nativeTasks = ArrayList<uniffi.rebook_core.NativeHashTask>(chunk.size)
-            val fallbackItems = mutableListOf<Pair<Long, String>>()
             val uriById = chunk.toMap()
+            val openSem = Semaphore(effWorkers)
 
-            for ((id, src) in chunk) {
-                if (src.isBlank()) continue
-                if (src.startsWith("content://")) {
-                    val pfd = runCatching {
-                        context.contentResolver.openFileDescriptor(Uri.parse(src), "r")
-                    }.getOrNull()
-                    if (pfd != null) {
-                        nativeTasks.add(
-                            uniffi.rebook_core.NativeHashTask(
-                                taskId = id,
-                                fd = pfd.detachFd(),
-                                filePath = "",
-                                computeFullHash = computeFullHash
-                            )
-                        )
-                    } else {
-                        fallbackItems.add(id to src)
+            // Open SAF file descriptors in parallel across [effWorkers] IO workers
+            val openedTasks = coroutineScope {
+                chunk.map { (id, src) ->
+                    async(Dispatchers.IO) {
+                        openSem.withPermit {
+                            if (src.isBlank()) return@withPermit null
+                            if (src.startsWith("content://")) {
+                                val pfd = runCatching {
+                                    context.contentResolver.openFileDescriptor(Uri.parse(src), "r")
+                                }.getOrNull()
+                                if (pfd != null) {
+                                    uniffi.rebook_core.NativeHashTask(
+                                        taskId = id,
+                                        fd = pfd.detachFd(),
+                                        filePath = "",
+                                        computeFullHash = computeFullHash
+                                    ) to null
+                                } else {
+                                    null to (id to src)
+                                }
+                            } else {
+                                val path = if (src.startsWith("file://")) Uri.parse(src).path.orEmpty() else src
+                                if (path.isNotBlank() && File(path).isFile) {
+                                    uniffi.rebook_core.NativeHashTask(
+                                        taskId = id,
+                                        fd = -1,
+                                        filePath = path,
+                                        computeFullHash = computeFullHash
+                                    ) to null
+                                } else {
+                                    null
+                                }
+                            }
+                        }
                     }
-                } else {
-                    val path = if (src.startsWith("file://")) Uri.parse(src).path.orEmpty() else src
-                    if (path.isNotBlank() && File(path).isFile) {
-                        nativeTasks.add(
-                            uniffi.rebook_core.NativeHashTask(
-                                taskId = id,
-                                fd = -1,
-                                filePath = path,
-                                computeFullHash = computeFullHash
-                            )
-                        )
-                    }
-                }
+                }.awaitAll().filterNotNull()
+            }
+
+            val nativeTasks = ArrayList<uniffi.rebook_core.NativeHashTask>(openedTasks.size)
+            val fallbackItems = mutableListOf<Pair<Long, String>>()
+            for ((nt, fb) in openedTasks) {
+                if (nt != null) nativeTasks.add(nt)
+                if (fb != null) fallbackItems.add(fb)
             }
 
             if (nativeTasks.isNotEmpty()) {
                 val nativeResults = runCatching {
-                    uniffi.rebook_core.hashBooksBatchNative(nativeTasks)
+                    uniffi.rebook_core.hashBooksBatchWithThreadsNative(nativeTasks, effWorkers.toUInt())
                 }.getOrNull()
 
                 if (nativeResults != null) {
@@ -311,7 +329,7 @@ object BookHashEngine {
             }
 
             if (fallbackItems.isNotEmpty()) {
-                val sem = Semaphore(4)
+                val sem = Semaphore(effWorkers)
                 val fb = coroutineScope {
                     fallbackItems.map { (id, src) ->
                         async(Dispatchers.IO) {
@@ -335,6 +353,9 @@ object BookHashEngine {
                     resultMap[id] = h
                 }
             }
+
+            completed += chunk.size
+            onProgress(completed.coerceAtMost(total), total)
         }
 
         resultMap

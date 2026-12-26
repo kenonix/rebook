@@ -596,13 +596,22 @@ class BookIntegrityChecker(
                 }
             }
 
-            // Phase 3: Populate embedded SHA-256 hash DB for any healthy books still missing hashes
+            // Phase 3: Populate embedded SHA-256 hash DB for any healthy books still missing hashes (parallel Rust)
             if (healthyNeedHashIds.isNotEmpty()) {
+                val hashWorkers = runCatching { sftpConfigRepository.getConfig().parallelWorkers }.getOrDefault(4).coerceIn(1, 6)
                 _state.value = _state.value.copy(
-                    currentMessage = "책 해시 DB 인덱싱 중 (${healthyNeedHashIds.size}권)…"
+                    currentMessage = "Rust 병렬 책 해시 DB 인덱싱 중 (0/${healthyNeedHashIds.size} · ${hashWorkers}워커)…"
                 )
                 runCatching {
-                    libraryRepository.ensureBooksHashed(healthyNeedHashIds.toList(), computeFullHash = true)
+                    libraryRepository.ensureBooksHashed(
+                        books = healthyNeedHashIds.toList(),
+                        computeFullHash = true,
+                        workers = hashWorkers
+                    ) { done, tot ->
+                        _state.value = _state.value.copy(
+                            currentMessage = "Rust 병렬 책 해시 DB 인덱싱 중 ($done/$tot · ${hashWorkers}워커)…"
+                        )
+                    }
                 }
             }
 

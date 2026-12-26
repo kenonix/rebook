@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import com.rebook.app.data.local.dao.AnnotationDao
 import com.rebook.app.data.local.dao.BookDao
+import com.rebook.app.data.local.dao.BookHashBatchItem
 import com.rebook.app.data.local.dao.ReadingSessionDao
 import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
@@ -262,11 +263,14 @@ class LibraryRepository(
 
     /**
      * Ensures accessible books in DB have their SHA-256 contentHash and quickHash computed and persisted.
-     * Runs in parallel via Rust + Rayon with pure-Kotlin fallback.
+     * Runs in parallel via Rust + Rayon pinned to [workers] threads and writes all updates in a single
+     * Room @Transaction batch.
      */
     suspend fun ensureBooksHashed(
         books: List<BookEntity>,
-        computeFullHash: Boolean = true
+        computeFullHash: Boolean = true,
+        workers: Int = 4,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): List<BookEntity> = withContext(Dispatchers.IO) {
         val needsHash = books.filter { b ->
             !b.sourceUri.isNullOrBlank() && (
@@ -277,22 +281,34 @@ class LibraryRepository(
         if (needsHash.isEmpty()) return@withContext books
 
         val batchInput = needsHash.map { it.id to it.sourceUri!! }
-        val computed = BookHashEngine.computeBatch(context, batchInput, computeFullHash = computeFullHash)
+        val computed = BookHashEngine.computeBatch(
+            context = context,
+            items = batchInput,
+            computeFullHash = computeFullHash,
+            workers = workers,
+            onProgress = onProgress
+        )
         if (computed.isEmpty()) return@withContext books
 
         val updatedMap = HashMap<Long, BookEntity>(computed.size)
+        val dbBatch = ArrayList<BookHashBatchItem>(computed.size)
         for (b in needsHash) {
             val h = computed[b.id] ?: continue
             val finalContent = h.contentHash.ifBlank { b.contentHash }
             val finalQuick = h.quickHash.ifBlank { b.quickHash }
             val finalSize = if (h.fileSize > 0L) h.fileSize else b.fileSizeBytes
             if (finalContent != b.contentHash || finalQuick != b.quickHash || finalSize != b.fileSizeBytes) {
-                bookDao.updateBookHashes(b.id, finalContent, finalQuick, finalSize)
+                dbBatch.add(BookHashBatchItem(b.id, finalContent, finalQuick, finalSize))
                 updatedMap[b.id] = b.copy(
                     contentHash = finalContent,
                     quickHash = finalQuick,
                     fileSizeBytes = finalSize
                 )
+            }
+        }
+        if (dbBatch.isNotEmpty()) {
+            dbBatch.chunked(200).forEach { chunk ->
+                bookDao.updateBookHashesBatch(chunk)
             }
         }
         books.map { updatedMap[it.id] ?: it }
@@ -336,7 +352,8 @@ class LibraryRepository(
      */
     suspend fun relinkMissingBooksAgainstScanned(
         missingBooks: List<BookEntity>,
-        candidates: List<ScannedBookFile>
+        candidates: List<ScannedBookFile>,
+        workers: Int = 4
     ): Pair<Set<Long>, Set<String>> = withContext(Dispatchers.IO) {
         if (missingBooks.isEmpty() || candidates.isEmpty()) {
             return@withContext emptySet<Long>() to emptySet<String>()
@@ -357,7 +374,8 @@ class LibraryRepository(
             BookHashEngine.computeBatch(
                 context = context,
                 items = filteredCandidates.mapIndexed { idx, f -> idx.toLong() to f.uri.toString() },
-                computeFullHash = needFull
+                computeFullHash = needFull,
+                workers = workers
             )
         } else {
             emptyMap()

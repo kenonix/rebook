@@ -11,6 +11,13 @@ import com.rebook.app.data.local.entity.ChapterEntity
 import com.rebook.app.data.local.entity.FolderSettingsEntity
 import kotlinx.coroutines.flow.Flow
 
+data class BookHashBatchItem(
+    val bookId: Long,
+    val contentHash: String,
+    val quickHash: String,
+    val fileSizeBytes: Long
+)
+
 @Dao
 interface BookDao {
     @Query("SELECT * FROM books ORDER BY lastReadAt DESC, addedAt DESC")
@@ -108,6 +115,13 @@ interface BookDao {
         """
     )
     suspend fun updateBookHashes(bookId: Long, contentHash: String, quickHash: String, fileSizeBytes: Long)
+
+    @Transaction
+    suspend fun updateBookHashesBatch(items: List<BookHashBatchItem>) {
+        for (item in items) {
+            updateBookHashes(item.bookId, item.contentHash, item.quickHash, item.fileSizeBytes)
+        }
+    }
 
     @Query(
         """

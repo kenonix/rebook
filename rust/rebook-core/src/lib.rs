@@ -2594,46 +2594,69 @@ pub struct NativeHashResult {
 }
 
 /// Multi-threaded (Rayon) zero-copy batch file hashing for content-addressable book tracking.
+/// Uses the default global Rayon thread pool.
 #[uniffi::export]
 pub fn hash_books_batch_native(tasks: Vec<NativeHashTask>) -> Vec<NativeHashResult> {
-    tasks
-        .into_par_iter()
-        .map(|task| {
-            let file_opt: Option<File> = if task.fd >= 0 {
-                #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::io::FromRawFd;
-                    Some(File::from_raw_fd(task.fd))
-                }
-                #[cfg(not(unix))]
-                {
+    hash_books_batch_with_threads_native(tasks, 0)
+}
+
+/// Multi-threaded (Rayon) zero-copy batch file hashing pinned to `max_threads` parallel workers
+/// (0 = use default all-core Rayon pool). Matches SFTP/UI parallel worker settings.
+#[uniffi::export]
+pub fn hash_books_batch_with_threads_native(
+    tasks: Vec<NativeHashTask>,
+    max_threads: u32,
+) -> Vec<NativeHashResult> {
+    let run_par = |items: Vec<NativeHashTask>| -> Vec<NativeHashResult> {
+        items
+            .into_par_iter()
+            .map(|task| {
+                let file_opt: Option<File> = if task.fd >= 0 {
+                    #[cfg(unix)]
+                    unsafe {
+                        use std::os::unix::io::FromRawFd;
+                        Some(File::from_raw_fd(task.fd))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        File::open(&task.file_path).ok()
+                    }
+                } else if !task.file_path.is_empty() {
                     File::open(&task.file_path).ok()
-                }
-            } else if !task.file_path.is_empty() {
-                File::open(&task.file_path).ok()
-            } else {
-                None
-            };
-
-            let Some(file) = file_opt else {
-                return NativeHashResult {
-                    task_id: task.task_id,
-                    file_size: 0,
-                    quick_hash: None,
-                    content_hash: None,
+                } else {
+                    None
                 };
-            };
 
-            let (file_size, quick_hash, content_hash) =
-                compute_file_hashes_handle(file, task.compute_full_hash);
-            NativeHashResult {
-                task_id: task.task_id,
-                file_size,
-                quick_hash,
-                content_hash,
-            }
-        })
-        .collect()
+                let Some(file) = file_opt else {
+                    return NativeHashResult {
+                        task_id: task.task_id,
+                        file_size: 0,
+                        quick_hash: None,
+                        content_hash: None,
+                    };
+                };
+
+                let (file_size, quick_hash, content_hash) =
+                    compute_file_hashes_handle(file, task.compute_full_hash);
+                NativeHashResult {
+                    task_id: task.task_id,
+                    file_size,
+                    quick_hash,
+                    content_hash,
+                }
+            })
+            .collect()
+    };
+
+    if max_threads == 0 {
+        return run_par(tasks);
+    }
+
+    let threads = (max_threads as usize).clamp(1, 16);
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(|| run_par(tasks)),
+        Err(_) => run_par(tasks),
+    }
 }
 
 #[cfg(test)]
@@ -2670,12 +2693,12 @@ mod tests {
             let data: Vec<u8> = (0..*size).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
             fs::write(&p, &data).unwrap();
 
-            let r_full = hash_books_batch_native(vec![NativeHashTask {
+            let r_full = hash_books_batch_with_threads_native(vec![NativeHashTask {
                 task_id: idx as i64,
                 fd: -1,
                 file_path: p.to_string_lossy().into_owned(),
                 compute_full_hash: true,
-            }]);
+            }], 4);
             let r_fast = hash_books_batch_native(vec![NativeHashTask {
                 task_id: idx as i64,
                 fd: -1,
