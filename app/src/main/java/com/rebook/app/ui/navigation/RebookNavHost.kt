@@ -90,7 +90,12 @@ fun RebookNavHost(
         factory = NotesViewModel.factory(container.libraryRepository)
     )
     val statsViewModel: StatsViewModel = viewModel(
-        factory = StatsViewModel.factory(container.libraryRepository, container.preferencesRepository)
+        factory = StatsViewModel.factory(
+            container.libraryRepository,
+            container.preferencesRepository,
+            container.sftpConfigRepository,
+            container.sftpSyncManager
+        )
     )
 
     val libraryState by libraryViewModel.uiState.collectAsStateWithLifecycle()

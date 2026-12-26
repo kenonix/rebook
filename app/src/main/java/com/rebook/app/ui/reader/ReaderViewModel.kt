@@ -618,27 +618,27 @@ class ReaderViewModel(
     }
 
     fun flushReadingSession() {
-        pendingProgressSave?.let { (ch, p, prog) ->
+        val pending = pendingProgressSave
+        if (pending != null) {
             pendingProgressSave = null
             progressSaveJob?.cancel()
-            viewModelScope.launch {
-                repository.updateReadingProgress(bookId, ch, p, prog)
-            }
         }
-        val book = uiState.value.book ?: return
-        val elapsedSec = ((System.currentTimeMillis() - sessionStartedAt) / 1000L).toInt()
-        if (elapsedSec >= 5) {
-            viewModelScope.launch {
-                repository.recordReadingSession(
-                    bookId = book.id,
-                    bookTitle = book.title,
-                    startedAt = sessionStartedAt,
-                    durationSeconds = elapsedSec,
-                    pagesTurned = pagesTurnedCount.coerceAtLeast(1)
-                )
+        val book = uiState.value.book
+        val now = System.currentTimeMillis()
+        val elapsedSec = if (book != null) ((now - sessionStartedAt) / 1000L).toInt() else 0
+        if (pending != null || (book != null && elapsedSec >= 5)) {
+            repository.flushReadingSessionAsync(
+                bookId = book?.id ?: bookId,
+                bookTitle = book?.title ?: "",
+                pendingProgress = pending,
+                startedAt = sessionStartedAt,
+                durationSeconds = elapsedSec,
+                pagesTurned = pagesTurnedCount.coerceAtLeast(1)
+            )
+            if (book != null && elapsedSec >= 5) {
+                sessionStartedAt = now
+                pagesTurnedCount = 0
             }
-            sessionStartedAt = System.currentTimeMillis()
-            pagesTurnedCount = 0
         }
     }
 

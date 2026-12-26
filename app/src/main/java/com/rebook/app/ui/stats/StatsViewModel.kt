@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.data.sync.ActivitySyncStatus
+import com.rebook.app.data.sync.SftpConfigRepository
+import com.rebook.app.data.sync.SftpSyncManager
 import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.CustomThemePreset
@@ -40,21 +43,30 @@ data class StatsUiState(
     val customAppThemes: List<CustomThemePreset> = emptyList(),
     val appLanguage: AppLanguage = AppLanguage.KO,
     val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR,
-    val removeMissingOnRescan: Boolean = false
+    val removeMissingOnRescan: Boolean = false,
+    val isSftpConfigured: Boolean = false,
+    val activitySyncStatus: ActivitySyncStatus = ActivitySyncStatus()
 )
 
 class StatsViewModel(
     private val repository: LibraryRepository,
-    private val preferences: ReaderPreferencesRepository
+    private val preferences: ReaderPreferencesRepository,
+    private val sftpConfigRepository: SftpConfigRepository,
+    private val sftpSyncManager: SftpSyncManager
 ) : ViewModel() {
 
     val uiState: StateFlow<StatsUiState> = combine(
-        repository.sessionsFlow,
-        repository.booksFlow,
-        repository.allAnnotationsFlow,
+        combine(
+            repository.sessionsFlow,
+            repository.booksFlow,
+            repository.allAnnotationsFlow
+        ) { sessions, books, annotations -> Triple(sessions, books, annotations) },
         preferences.settingsFlow,
-        preferences.customAppThemesFlow
-    ) { sessions, books, annotations, settings, customAppThemes ->
+        preferences.customAppThemesFlow,
+        sftpConfigRepository.configFlow,
+        sftpSyncManager.activityStatus
+    ) { libraryTriple, settings, customAppThemes, sftpConfig, activitySync ->
+        val (sessions, books, annotations) = libraryTriple
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
 
@@ -95,7 +107,9 @@ class StatsViewModel(
             customAppThemes = customAppThemes,
             appLanguage = settings.appLanguage,
             pageTurnDirection = settings.pageTurnDirection,
-            removeMissingOnRescan = settings.removeMissingOnRescan
+            removeMissingOnRescan = settings.removeMissingOnRescan,
+            isSftpConfigured = sftpConfig.isConfigured,
+            activitySyncStatus = activitySync
         )
     }.stateIn(
         scope = viewModelScope,
@@ -106,6 +120,12 @@ class StatsViewModel(
     fun setDailyGoal(minutes: Int) {
         viewModelScope.launch {
             preferences.setDailyGoalMinutes(minutes)
+        }
+    }
+
+    fun syncActivityManually() {
+        viewModelScope.launch {
+            sftpSyncManager.syncActivityAndRecordsNow(manual = true)
         }
     }
 
@@ -162,11 +182,13 @@ class StatsViewModel(
     companion object {
         fun factory(
             repository: LibraryRepository,
-            preferences: ReaderPreferencesRepository
+            preferences: ReaderPreferencesRepository,
+            sftpConfigRepository: SftpConfigRepository,
+            sftpSyncManager: SftpSyncManager
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return StatsViewModel(repository, preferences) as T
+                return StatsViewModel(repository, preferences, sftpConfigRepository, sftpSyncManager) as T
             }
         }
     }

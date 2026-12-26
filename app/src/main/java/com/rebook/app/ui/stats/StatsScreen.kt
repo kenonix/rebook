@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material3.Icon
@@ -100,6 +101,85 @@ fun StatsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // SFTP Reading Records & Goal Sync Card (auto + manual sync)
+            item {
+                val syncSt = state.activitySyncStatus
+                RebookCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CloudSync,
+                                    contentDescription = null,
+                                    tint = if (state.isSftpConfigured) colors.accentPrimary else colors.foregroundSubtle,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = tr("독서 기록 · 목표 SFTP 동기화", "Reading Activity SFTP Sync"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.foreground
+                                )
+                            }
+                            RebookChip(
+                                label = if (syncSt.isSyncing) tr("동기화 중…", "Syncing…") else tr("수동 동기화", "Sync Now"),
+                                selected = state.isSftpConfigured && !syncSt.isSyncing,
+                                onClick = {
+                                    if (!syncSt.isSyncing) {
+                                        if (!state.isSftpConfigured) {
+                                            Toast.makeText(
+                                                context,
+                                                "먼저 서재 메뉴에서 SFTP 서버를 설정해 주세요",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else {
+                                            viewModel.syncActivityManually()
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        val statusText = when {
+                            !state.isSftpConfigured -> tr(
+                                "SFTP 서버 미설정 (서재 메뉴 → SFTP 서버 동기화에서 설정하면 독서 시간·목표·기록이 자동 동기화됩니다)",
+                                "SFTP not configured. Configure SFTP in Library menu to auto-sync reading time, goal & records."
+                            )
+                            syncSt.isSyncing -> tr("서버와 독서 시간·목표·기록 병합 중…", "Merging reading time, goal & records with server…")
+                            !syncSt.lastError.isNullOrBlank() -> syncSt.lastError
+                            syncSt.lastSyncedAt > 0L -> {
+                                val ago = formatRelativeTime(syncSt.lastSyncedAt)
+                                val detail = syncSt.lastSummary?.let { " · $it" }.orEmpty()
+                                tr("마지막 동기화: $ago$detail", "Last synced: $ago$detail")
+                            }
+                            else -> tr(
+                                "자동 동기화 활성화됨 (독서 시간·목표·기록 변경 시 자동 반영)",
+                                "Auto-sync active (updates sync automatically whenever SFTP is reachable)"
+                            )
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (!syncSt.lastError.isNullOrBlank() && state.isSftpConfigured) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                colors.foregroundMuted
+                            }
+                        )
+                    }
+                }
+            }
+
             // Daily Reading Goal Card
             item {
                 RebookCard {

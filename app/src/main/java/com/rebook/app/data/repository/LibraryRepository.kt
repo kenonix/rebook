@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -103,6 +104,9 @@ class LibraryRepository(
     private val sessionDao: ReadingSessionDao
 ) {
     private val syncImportMutex = Mutex()
+    private val repoScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+    )
     private val removedHistoryFile: java.io.File
         get() = java.io.File(context.filesDir, "removed_missing_history.json")
 
@@ -1527,10 +1531,12 @@ class LibraryRepository(
             isCompleted = clamped >= 0.98f,
             lastReadAt = System.currentTimeMillis()
         )
+        onReadingSessionRecorded?.invoke()
     }
 
-    suspend fun toggleFavorite(bookId: Long, current: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun toggleFavorite(bookId: Long, current: Boolean, triggerSync: Boolean = true) = withContext(Dispatchers.IO) {
         bookDao.updateFavorite(bookId, !current)
+        if (triggerSync) onReadingSessionRecorded?.invoke()
     }
 
     suspend fun updateCollection(bookId: Long, collection: String) = withContext(Dispatchers.IO) {
@@ -1687,6 +1693,7 @@ class LibraryRepository(
 
     suspend fun addAnnotation(annotation: BookAnnotation) = withContext(Dispatchers.IO) {
         annotationDao.insertAnnotation(annotation.toEntity())
+        onReadingSessionRecorded?.invoke()
     }
 
     suspend fun deleteAnnotation(annotationId: Long) = withContext(Dispatchers.IO) {
@@ -1717,6 +1724,7 @@ class LibraryRepository(
                     createdAt = System.currentTimeMillis()
                 ).toEntity()
             )
+            onReadingSessionRecorded?.invoke()
         }
     }
 
@@ -1746,6 +1754,48 @@ class LibraryRepository(
             }
         }
         hits
+    }
+
+    /**
+     * Application-scoped fire-and-forget flush so exiting ReaderScreen NEVER cancels
+     * saving reading progress, reading session duration, or triggering automatic SFTP sync.
+     */
+    fun flushReadingSessionAsync(
+        bookId: Long,
+        bookTitle: String,
+        pendingProgress: Triple<Int, Int, Float>?,
+        startedAt: Long,
+        durationSeconds: Int,
+        pagesTurned: Int
+    ) {
+        repoScope.launch {
+            if (pendingProgress != null) {
+                val (ch, p, prog) = pendingProgress
+                val clamped = prog.coerceIn(0f, 1f)
+                bookDao.updateProgress(
+                    bookId = bookId,
+                    chapterIndex = ch,
+                    paragraphIndex = p,
+                    progress = clamped,
+                    isCompleted = clamped >= 0.98f,
+                    lastReadAt = System.currentTimeMillis()
+                )
+            }
+            if (durationSeconds >= 5) {
+                sessionDao.insertSession(
+                    ReadingSessionEntity(
+                        bookId = bookId,
+                        bookTitle = bookTitle,
+                        startedAt = startedAt,
+                        durationSeconds = durationSeconds,
+                        pagesTurned = pagesTurned
+                    )
+                )
+            }
+            if (pendingProgress != null || durationSeconds >= 5) {
+                onReadingSessionRecorded?.invoke()
+            }
+        }
     }
 
     @Volatile

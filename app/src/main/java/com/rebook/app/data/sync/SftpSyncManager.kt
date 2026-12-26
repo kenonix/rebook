@@ -74,6 +74,13 @@ data class SftpSyncStatus(
     val corruptedFiles: List<CorruptedBookEntry> = emptyList()
 )
 
+data class ActivitySyncStatus(
+    val isSyncing: Boolean = false,
+    val lastSyncedAt: Long = 0L,
+    val lastSummary: String? = null,
+    val lastError: String? = null
+)
+
 data class SftpSyncSummary(
     val downloadedBooks: Int = 0,
     val uploadedBooks: Int = 0,
@@ -178,32 +185,52 @@ class SftpSyncManager(
     private var autoActivitySyncJob: Job? = null
     private val _status = MutableStateFlow(SftpSyncStatus())
     val status: StateFlow<SftpSyncStatus> = _status.asStateFlow()
+    private val _activityStatus = MutableStateFlow(ActivitySyncStatus())
+    val activityStatus: StateFlow<ActivitySyncStatus> = _activityStatus.asStateFlow()
 
     /**
      * Schedules a lightweight, strictly non-destructive background SFTP sync for
-     * reading sessions (독서 시간) and daily reading goal (하루 독서 목표) whenever either is updated.
-     * Runs ONLY if SFTP is configured and reachable; silently no-ops when offline or unconfigured.
+     * reading time/sessions (독서 시간·기록), daily reading goal (하루 독서 목표),
+     * reading progress, and annotations whenever updated.
+     * Runs ONLY if SFTP is configured and reachable; silently yields when offline or full sync is running.
      */
     fun scheduleAutoActivitySync(immediate: Boolean = false) {
         autoActivitySyncJob?.cancel()
         autoActivitySyncJob = autoSyncScope.launch {
             if (!immediate) {
-                delay(1_500L)
+                delay(2_000L)
             }
-            syncActivityAndGoalBackground()
+            syncActivityAndRecordsNow(manual = false)
         }
     }
 
     /**
-     * Fast standalone SFTP sync of `.rebook_sync/activity_v1.json` (reading sessions + daily reading goal).
-     * Never modifies book files, never deletes sessions, and silently returns false if offline or unconfigured.
+     * Fast standalone SFTP sync of reading activity (`.rebook_sync/activity_v1.json`) and
+     * reading progress/annotations (`.rebook_sync/state_v1.json`).
+     * Never transfers or deletes any book files; completes in <1s.
+     *
+     * @param manual true when user taps the manual sync button (surfaces errors clearly).
      */
-    suspend fun syncActivityAndGoalBackground(): Boolean = withContext(Dispatchers.IO) {
-        val config = runCatching { configRepository.getConfig() }.getOrNull() ?: return@withContext false
-        if (!config.isConfigured || !config.syncProgressAndNotes) return@withContext false
-        if (syncMutex.isLocked) return@withContext false
-        if (!activitySyncMutex.tryLock()) return@withContext false
+    suspend fun syncActivityAndRecordsNow(manual: Boolean = true): Result<String> = withContext(Dispatchers.IO) {
+        val config = runCatching { configRepository.getConfig() }.getOrNull()
+        if (config == null || !config.isConfigured) {
+            val msg = "SFTP 서버가 설정되지 않았습니다."
+            if (manual) {
+                _activityStatus.value = _activityStatus.value.copy(isSyncing = false, lastError = msg)
+            }
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+        if (!manual && !config.syncProgressAndNotes) {
+            return@withContext Result.success("진행도·기록 동기화 꺼짐")
+        }
+        if (syncMutex.isLocked) {
+            return@withContext Result.failure(IllegalStateException("전체 SFTP 동기화가 진행 중입니다."))
+        }
+        if (!activitySyncMutex.tryLock()) {
+            return@withContext Result.failure(IllegalStateException("이미 독서 기록 동기화가 진행 중입니다."))
+        }
 
+        _activityStatus.value = _activityStatus.value.copy(isSyncing = true, lastError = null)
         var session: Session? = null
         var sftp: ChannelSftp? = null
         try {
@@ -212,11 +239,34 @@ class SftpSyncManager(
             sftp = opened.second
             val remoteRoot = normalizeRemoteRoot(config.remotePath)
             ensureRemoteDir(sftp, remoteRoot)
-            mergeActivityAndGoalOnChannel(sftp, remoteRoot)
-            true
-        } catch (_: Throwable) {
-            // Silent when offline or server unreachable
-            false
+
+            val (mergedSessions, goalUpdated, totalSyncedSessions, effGoal) =
+                mergeActivityAndGoalOnChannel(sftp, remoteRoot)
+            val (updatedProgress, mergedAnnotations) =
+                mergeProgressAndAnnotationsOnChannel(sftp, remoteRoot)
+
+            val parts = mutableListOf<String>()
+            if (mergedSessions > 0) parts.add("독서기록 +${mergedSessions}건")
+            parts.add("총 ${totalSyncedSessions}건")
+            parts.add("목표 ${effGoal}분" + if (goalUpdated) "(갱신)" else "")
+            if (updatedProgress > 0) parts.add("진행도 ${updatedProgress}건")
+            if (mergedAnnotations > 0) parts.add("노트 +${mergedAnnotations}건")
+            val summary = parts.joinToString(" · ")
+
+            _activityStatus.value = ActivitySyncStatus(
+                isSyncing = false,
+                lastSyncedAt = System.currentTimeMillis(),
+                lastSummary = summary,
+                lastError = null
+            )
+            Result.success(summary)
+        } catch (t: Throwable) {
+            val errMsg = t.message ?: t.javaClass.simpleName
+            _activityStatus.value = _activityStatus.value.copy(
+                isSyncing = false,
+                lastError = if (manual) "동기화 실패: $errMsg" else "자동 동기화 대기 (연결 불가: $errMsg)"
+            )
+            Result.failure(Exception(errMsg, t))
         } finally {
             runCatching { sftp?.disconnect() }
             runCatching { session?.disconnect() }
@@ -224,20 +274,48 @@ class SftpSyncManager(
         }
     }
 
+    private fun writeJsonAtomicallyWithFallback(
+        sftp: ChannelSftp,
+        finalRemotePath: String,
+        bytes: ByteArray
+    ) {
+        val partPath = "$finalRemotePath.part"
+        val committed = runCatching {
+            sftp.put(ByteArrayInputStream(bytes), partPath, ChannelSftp.OVERWRITE)
+            val verifiedSize = runCatching { sftp.stat(partPath).size }.getOrDefault(-1L)
+            if (verifiedSize == bytes.size.toLong()) {
+                runCatching { sftp.rm(finalRemotePath) }
+                sftp.rename(partPath, finalRemotePath)
+                true
+            } else {
+                runCatching { sftp.rm(partPath) }
+                false
+            }
+        }.getOrDefault(false)
+        if (!committed) {
+            runCatching { sftp.rm(partPath) }
+            sftp.put(ByteArrayInputStream(bytes), finalRemotePath, ChannelSftp.OVERWRITE)
+        }
+    }
+
+    private data class ActivityMergeResult(
+        val mergedSessionsCount: Int,
+        val goalUpdatedLocally: Boolean,
+        val totalSessionsCount: Int,
+        val effectiveGoalMinutes: Int
+    )
+
     /**
      * Strictly non-destructive bidirectional merge of reading sessions & daily reading goal
      * over an already-open SFTP channel (`.rebook_sync/activity_v1.json`).
-     *
-     * @return Pair(newlyMergedLocalSessionsCount, dailyGoalUpdatedLocally)
      */
     private suspend fun mergeActivityAndGoalOnChannel(
         sftp: ChannelSftp,
         remoteRoot: String
-    ): Pair<Int, Boolean> {
+    ): ActivityMergeResult {
         val metaDirPath = joinRemote(remoteRoot, META_DIR)
         ensureRemoteDir(sftp, metaDirPath)
         val activityRemotePath = joinRemote(metaDirPath, ACTIVITY_FILE)
-        val activityPartPath = "$activityRemotePath.part"
 
         val remoteJson = runCatching {
             val baos = ByteArrayOutputStream()
@@ -245,7 +323,7 @@ class SftpSyncManager(
             JSONObject(baos.toString("UTF-8"))
         }.getOrElse { JSONObject() }
 
-        // 1) Daily Reading Goal — Last-Write-Wins by updatedAt timestamp
+        // 1) Daily Reading Goal — Last-Write-Wins by updatedAt timestamp (handles pre-v1.27.46 0L timestamps cleanly)
         val (localGoal, localGoalUpdatedAt) = preferencesRepository.getDailyGoalWithTimestamp()
         val remoteGoal = remoteJson.optInt("dailyGoalMinutes", 0)
         val remoteGoalUpdatedAt = remoteJson.optLong("dailyGoalUpdatedAt", 0L)
@@ -253,17 +331,30 @@ class SftpSyncManager(
         var effGoal = localGoal
         var effGoalUpdatedAt = localGoalUpdatedAt
         var goalUpdatedLocally = false
-        if (remoteGoal in 5..600 && (remoteGoalUpdatedAt > localGoalUpdatedAt || (localGoalUpdatedAt == 0L && remoteGoalUpdatedAt > 0L))) {
+        val remoteGoalWins = remoteGoal in 5..600 && (
+            remoteGoalUpdatedAt > localGoalUpdatedAt ||
+                (localGoalUpdatedAt == 0L && remoteGoalUpdatedAt > 0L) ||
+                (localGoalUpdatedAt == 0L && remoteGoalUpdatedAt == 0L && remoteGoal != localGoal && localGoal == 30)
+            )
+        if (remoteGoalWins) {
             effGoal = remoteGoal
-            effGoalUpdatedAt = remoteGoalUpdatedAt
+            effGoalUpdatedAt = if (remoteGoalUpdatedAt > 0L) remoteGoalUpdatedAt else System.currentTimeMillis()
             preferencesRepository.setDailyGoalMinutes(effGoal, effGoalUpdatedAt, fromSync = true)
             goalUpdatedLocally = true
+        } else if (effGoalUpdatedAt == 0L && (remoteGoal == 0 || localGoal != 30)) {
+            effGoalUpdatedAt = System.currentTimeMillis()
+            preferencesRepository.setDailyGoalMinutes(effGoal, effGoalUpdatedAt, fromSync = true)
         }
 
-        // 2) Reading Sessions — strictly non-destructive union merge (never deletes any session)
-        val localSessions = libraryRepository.getAllSessionsSnapshot()
-        val localBooksByTitle = libraryRepository.getAllBooksSnapshot()
+        // 2) Reading Sessions — strictly non-destructive union merge (never deletes any real session; skips sample seed books)
+        val allBooks = libraryRepository.getAllBooksSnapshot()
+        val seedBookIds = allBooks.filter { it.sourceUri.isNullOrBlank() }.map { it.id }.toHashSet()
+        val localBooksByTitle = allBooks
+            .filter { !it.sourceUri.isNullOrBlank() }
             .associateBy { normalizeKey(it.title) }
+
+        val localSessions = libraryRepository.getAllSessionsSnapshot()
+            .filter { s -> s.bookId == 0L || s.bookId !in seedBookIds }
 
         fun sessionKey(startedAt: Long, durationSec: Int, title: String): String =
             "$startedAt|$durationSec|${normalizeKey(title)}"
@@ -329,16 +420,189 @@ class SftpSyncManager(
             put("sessions", mergedSessionsArray)
         }
         val actBytes = outActivity.toString(2).toByteArray(Charsets.UTF_8)
-        sftp.put(ByteArrayInputStream(actBytes), activityPartPath, ChannelSftp.OVERWRITE)
-        val verifiedActSize = runCatching { sftp.stat(activityPartPath).size }.getOrDefault(-1L)
-        if (verifiedActSize == actBytes.size.toLong()) {
-            runCatching { sftp.rm(activityRemotePath) }
-            sftp.rename(activityPartPath, activityRemotePath)
-        } else {
-            runCatching { sftp.rm(activityPartPath) }
+        writeJsonAtomicallyWithFallback(sftp, activityRemotePath, actBytes)
+
+        return ActivityMergeResult(
+            mergedSessionsCount = mergedSessionsCount,
+            goalUpdatedLocally = goalUpdatedLocally,
+            totalSessionsCount = emittedKeys.size,
+            effectiveGoalMinutes = effGoal
+        )
+    }
+
+    /**
+     * Strictly non-destructive bidirectional merge of reading progress, completion, favorites,
+     * highlights, bookmarks, notes, and post-its over an already-open SFTP channel (`.rebook_sync/state_v1.json`).
+     */
+    private suspend fun mergeProgressAndAnnotationsOnChannel(
+        sftp: ChannelSftp,
+        remoteRoot: String
+    ): Pair<Int, Int> {
+        var updatedProgress = 0
+        var mergedAnnotations = 0
+
+        val metaDirPath = joinRemote(remoteRoot, META_DIR)
+        ensureRemoteDir(sftp, metaDirPath)
+        val stateRemotePath = joinRemote(metaDirPath, STATE_FILE)
+
+        val remoteStateJson = runCatching {
+            val baos = ByteArrayOutputStream()
+            sftp.get(stateRemotePath, baos)
+            JSONObject(baos.toString("UTF-8"))
+        }.getOrElse { JSONObject() }
+
+        val remoteBooksObj = remoteStateJson.optJSONObject("books") ?: JSONObject()
+        val mergedBooksObj = JSONObject()
+
+        val remoteKeysIter = remoteBooksObj.keys()
+        while (remoteKeysIter.hasNext()) {
+            val k = remoteKeysIter.next()
+            mergedBooksObj.put(k, remoteBooksObj.getJSONObject(k))
         }
 
-        return mergedSessionsCount to goalUpdatedLocally
+        val allLocalBooks = libraryRepository.getAllBooksSnapshot()
+        val allLocalAnnotations = libraryRepository.getAllAnnotationsSnapshot()
+        val annsByBookId = allLocalAnnotations.groupBy { it.bookId }
+
+        for (book in allLocalBooks) {
+            if (book.sourceUri.isNullOrBlank()) continue
+            val legacyKey = bookFingerprintKey(book)
+            val hashKey = if (book.contentHash.isNotBlank()) "hash::${book.contentHash}" else null
+            val primaryKey = hashKey ?: legacyKey
+            val remoteEntry = (hashKey?.let { remoteBooksObj.optJSONObject(it) })
+                ?: remoteBooksObj.optJSONObject(legacyKey)
+            val localAnns = annsByBookId[book.id].orEmpty()
+
+            var effChapter = book.currentChapterIndex
+            var effPara = book.currentParagraphIndex
+            var effProgress = book.progress
+            var effCompleted = book.isCompleted
+            var effLastRead = book.lastReadAt
+            var effFavorite = book.isFavorite
+
+            if (remoteEntry != null) {
+                val rLastRead = remoteEntry.optLong("lastReadAt", 0L)
+                val rProgress = remoteEntry.optDouble("progress", 0.0).toFloat()
+                val rChapter = remoteEntry.optInt("currentChapterIndex", 0)
+                val rPara = remoteEntry.optInt("currentParagraphIndex", 0)
+                val rCompleted = remoteEntry.optBoolean("isCompleted", false)
+                val rFav = remoteEntry.optBoolean("isFavorite", false)
+
+                val remoteIsNewer = rLastRead > book.lastReadAt ||
+                    (book.lastReadAt == 0L && rProgress > book.progress)
+                if (remoteIsNewer) {
+                    effChapter = rChapter
+                    effPara = rPara
+                    effProgress = rProgress
+                    effCompleted = rCompleted
+                    effLastRead = rLastRead
+                    libraryRepository.applySyncedProgress(
+                        bookId = book.id,
+                        chapterIndex = effChapter,
+                        paragraphIndex = effPara,
+                        progress = effProgress,
+                        isCompleted = effCompleted,
+                        lastReadAt = effLastRead
+                    )
+                    updatedProgress++
+                }
+                if (rFav && !book.isFavorite) {
+                    effFavorite = true
+                    libraryRepository.toggleFavorite(book.id, current = false, triggerSync = false)
+                }
+            }
+
+            fun annKey(type: String, ch: Int, para: Int, excerpt: String, note: String): String =
+                "$type|$ch|$para|${excerpt.trim()}|${note.trim()}"
+
+            val localAnnKeys = localAnns.map {
+                annKey(it.type, it.chapterIndex, it.paragraphIndex, it.excerpt, it.note)
+            }.toHashSet()
+
+            val mergedAnnArray = JSONArray()
+            val emittedKeys = HashSet<String>()
+
+            for (a in localAnns) {
+                val ak = annKey(a.type, a.chapterIndex, a.paragraphIndex, a.excerpt, a.note)
+                if (emittedKeys.add(ak)) {
+                    mergedAnnArray.put(
+                        JSONObject().apply {
+                            put("chapterIndex", a.chapterIndex)
+                            put("chapterTitle", a.chapterTitle)
+                            put("paragraphIndex", a.paragraphIndex)
+                            put("type", a.type)
+                            put("excerpt", a.excerpt)
+                            put("note", a.note)
+                            put("tone", a.tone)
+                            put("createdAt", a.createdAt)
+                        }
+                    )
+                }
+            }
+
+            val remoteAnns = remoteEntry?.optJSONArray("annotations")
+            if (remoteAnns != null) {
+                for (i in 0 until remoteAnns.length()) {
+                    val ra = remoteAnns.optJSONObject(i) ?: continue
+                    val rType = ra.optString("type", "HIGHLIGHT")
+                    val rCh = ra.optInt("chapterIndex", 0)
+                    val rChTitle = ra.optString("chapterTitle", "")
+                    val rPara = ra.optInt("paragraphIndex", 0)
+                    val rExcerpt = ra.optString("excerpt", "")
+                    val rNote = ra.optString("note", "")
+                    val rTone = ra.optString("tone", "AMBER")
+                    val rCreated = ra.optLong("createdAt", System.currentTimeMillis())
+
+                    val ak = annKey(rType, rCh, rPara, rExcerpt, rNote)
+                    if (ak !in localAnnKeys) {
+                        libraryRepository.insertSyncedAnnotation(
+                            AnnotationEntity(
+                                bookId = book.id,
+                                bookTitle = book.title,
+                                chapterIndex = rCh,
+                                chapterTitle = rChTitle,
+                                paragraphIndex = rPara,
+                                type = rType,
+                                excerpt = rExcerpt,
+                                note = rNote,
+                                tone = rTone,
+                                createdAt = rCreated
+                            )
+                        )
+                        localAnnKeys.add(ak)
+                        mergedAnnotations++
+                    }
+                    if (emittedKeys.add(ak)) {
+                        mergedAnnArray.put(ra)
+                    }
+                }
+            }
+
+            val statePayload = JSONObject().apply {
+                put("title", book.title)
+                put("currentChapterIndex", effChapter)
+                put("currentParagraphIndex", effPara)
+                put("progress", effProgress.toDouble())
+                put("isCompleted", effCompleted)
+                put("isFavorite", effFavorite)
+                put("lastReadAt", effLastRead)
+                put("annotations", mergedAnnArray)
+            }
+            mergedBooksObj.put(primaryKey, statePayload)
+            if (primaryKey != legacyKey) {
+                mergedBooksObj.put(legacyKey, statePayload)
+            }
+        }
+
+        val outRoot = JSONObject().apply {
+            put("version", 1)
+            put("updatedAt", System.currentTimeMillis())
+            put("books", mergedBooksObj)
+        }
+        val bytes = outRoot.toString(2).toByteArray(Charsets.UTF_8)
+        writeJsonAtomicallyWithFallback(sftp, stateRemotePath, bytes)
+
+        return updatedProgress to mergedAnnotations
     }
 
     /**
@@ -2061,182 +2325,28 @@ class SftpSyncManager(
             if (config.syncProgressAndNotes) {
                 _status.value = SftpSyncStatus(
                     isRunning = true,
-                    phaseMessage = "읽기 위치 및 하이라이트/포스트잇 병합 중…",
+                    phaseMessage = "읽기 위치 · 노트 · 독서 기록 병합 중…",
                     corruptedFiles = corruptedList.toList()
                 )
-                val metaDirPath = joinRemote(remoteRoot, META_DIR)
-                ensureRemoteDir(mainSftp, metaDirPath)
-                val stateRemotePath = joinRemote(metaDirPath, STATE_FILE)
-                val statePartPath = "$stateRemotePath.part"
+                val (progCount, annCount) = mergeProgressAndAnnotationsOnChannel(mainSftp, remoteRoot)
+                updatedProgress = progCount
+                mergedAnnotations = annCount
 
-                val remoteStateJson = runCatching {
-                    val baos = ByteArrayOutputStream()
-                    mainSftp.get(stateRemotePath, baos)
-                    JSONObject(baos.toString("UTF-8"))
-                }.getOrElse { JSONObject() }
-
-                val remoteBooksObj = remoteStateJson.optJSONObject("books") ?: JSONObject()
-                val mergedBooksObj = JSONObject()
-
-                val remoteKeysIter = remoteBooksObj.keys()
-                while (remoteKeysIter.hasNext()) {
-                    val k = remoteKeysIter.next()
-                    mergedBooksObj.put(k, remoteBooksObj.getJSONObject(k))
-                }
-
-                val allLocalBooks = libraryRepository.getAllBooksSnapshot()
-                val allLocalAnnotations = libraryRepository.getAllAnnotationsSnapshot()
-                val annsByBookId = allLocalAnnotations.groupBy { it.bookId }
-
-                for (book in allLocalBooks) {
-                    if (book.sourceUri.isNullOrBlank()) continue
-                    val legacyKey = bookFingerprintKey(book)
-                    val hashKey = if (book.contentHash.isNotBlank()) "hash::${book.contentHash}" else null
-                    val primaryKey = hashKey ?: legacyKey
-                    val remoteEntry = (hashKey?.let { remoteBooksObj.optJSONObject(it) })
-                        ?: remoteBooksObj.optJSONObject(legacyKey)
-                    val localAnns = annsByBookId[book.id].orEmpty()
-
-                    var effChapter = book.currentChapterIndex
-                    var effPara = book.currentParagraphIndex
-                    var effProgress = book.progress
-                    var effCompleted = book.isCompleted
-                    var effLastRead = book.lastReadAt
-                    var effFavorite = book.isFavorite
-
-                    if (remoteEntry != null) {
-                        val rLastRead = remoteEntry.optLong("lastReadAt", 0L)
-                        val rProgress = remoteEntry.optDouble("progress", 0.0).toFloat()
-                        val rChapter = remoteEntry.optInt("currentChapterIndex", 0)
-                        val rPara = remoteEntry.optInt("currentParagraphIndex", 0)
-                        val rCompleted = remoteEntry.optBoolean("isCompleted", false)
-                        val rFav = remoteEntry.optBoolean("isFavorite", false)
-
-                        val remoteIsNewer = rLastRead > book.lastReadAt ||
-                            (book.lastReadAt == 0L && rProgress > book.progress)
-                        if (remoteIsNewer) {
-                            effChapter = rChapter
-                            effPara = rPara
-                            effProgress = rProgress
-                            effCompleted = rCompleted
-                            effLastRead = rLastRead
-                            libraryRepository.applySyncedProgress(
-                                bookId = book.id,
-                                chapterIndex = effChapter,
-                                paragraphIndex = effPara,
-                                progress = effProgress,
-                                isCompleted = effCompleted,
-                                lastReadAt = effLastRead
-                            )
-                            updatedProgress++
-                        }
-                        if (rFav && !book.isFavorite) {
-                            effFavorite = true
-                            libraryRepository.toggleFavorite(book.id, current = false)
-                        }
-                    }
-
-                    fun annKey(type: String, ch: Int, para: Int, excerpt: String, note: String): String =
-                        "$type|$ch|$para|${excerpt.trim()}|${note.trim()}"
-
-                    val localAnnKeys = localAnns.map {
-                        annKey(it.type, it.chapterIndex, it.paragraphIndex, it.excerpt, it.note)
-                    }.toHashSet()
-
-                    val mergedAnnArray = JSONArray()
-                    val emittedKeys = HashSet<String>()
-
-                    for (a in localAnns) {
-                        val ak = annKey(a.type, a.chapterIndex, a.paragraphIndex, a.excerpt, a.note)
-                        if (emittedKeys.add(ak)) {
-                            mergedAnnArray.put(
-                                JSONObject().apply {
-                                    put("chapterIndex", a.chapterIndex)
-                                    put("chapterTitle", a.chapterTitle)
-                                    put("paragraphIndex", a.paragraphIndex)
-                                    put("type", a.type)
-                                    put("excerpt", a.excerpt)
-                                    put("note", a.note)
-                                    put("tone", a.tone)
-                                    put("createdAt", a.createdAt)
-                                }
-                            )
-                        }
-                    }
-
-                    val remoteAnns = remoteEntry?.optJSONArray("annotations")
-                    if (remoteAnns != null) {
-                        for (i in 0 until remoteAnns.length()) {
-                            val ra = remoteAnns.optJSONObject(i) ?: continue
-                            val rType = ra.optString("type", "HIGHLIGHT")
-                            val rCh = ra.optInt("chapterIndex", 0)
-                            val rChTitle = ra.optString("chapterTitle", "")
-                            val rPara = ra.optInt("paragraphIndex", 0)
-                            val rExcerpt = ra.optString("excerpt", "")
-                            val rNote = ra.optString("note", "")
-                            val rTone = ra.optString("tone", "AMBER")
-                            val rCreated = ra.optLong("createdAt", System.currentTimeMillis())
-
-                            val ak = annKey(rType, rCh, rPara, rExcerpt, rNote)
-                            if (ak !in localAnnKeys) {
-                                libraryRepository.insertSyncedAnnotation(
-                                    AnnotationEntity(
-                                        bookId = book.id,
-                                        bookTitle = book.title,
-                                        chapterIndex = rCh,
-                                        chapterTitle = rChTitle,
-                                        paragraphIndex = rPara,
-                                        type = rType,
-                                        excerpt = rExcerpt,
-                                        note = rNote,
-                                        tone = rTone,
-                                        createdAt = rCreated
-                                    )
-                                )
-                                localAnnKeys.add(ak)
-                                mergedAnnotations++
-                            }
-                            if (emittedKeys.add(ak)) {
-                                mergedAnnArray.put(ra)
-                            }
-                        }
-                    }
-
-                    val statePayload = JSONObject().apply {
-                        put("title", book.title)
-                        put("currentChapterIndex", effChapter)
-                        put("currentParagraphIndex", effPara)
-                        put("progress", effProgress.toDouble())
-                        put("isCompleted", effCompleted)
-                        put("isFavorite", effFavorite)
-                        put("lastReadAt", effLastRead)
-                        put("annotations", mergedAnnArray)
-                    }
-                    mergedBooksObj.put(primaryKey, statePayload)
-                    if (primaryKey != legacyKey) {
-                        mergedBooksObj.put(legacyKey, statePayload)
-                    }
-                }
-
-                val outRoot = JSONObject().apply {
-                    put("version", 1)
-                    put("updatedAt", System.currentTimeMillis())
-                    put("books", mergedBooksObj)
-                }
-                val bytes = outRoot.toString(2).toByteArray(Charsets.UTF_8)
-                mainSftp.put(ByteArrayInputStream(bytes), statePartPath, ChannelSftp.OVERWRITE)
-                val verifiedSize = runCatching { mainSftp.stat(statePartPath).size }.getOrDefault(-1L)
-                if (verifiedSize == bytes.size.toLong()) {
-                    runCatching { mainSftp.rm(stateRemotePath) }
-                    mainSftp.rename(statePartPath, stateRemotePath)
-                } else {
-                    runCatching { mainSftp.rm(statePartPath) }
-                }
-
-                // Merge reading sessions (독서 시간) & daily reading goal (하루 독서 목표)
                 runCatching {
-                    val (newSessions, _) = mergeActivityAndGoalOnChannel(mainSftp, remoteRoot)
-                    mergedSessions = newSessions
+                    val actRes = mergeActivityAndGoalOnChannel(mainSftp, remoteRoot)
+                    mergedSessions = actRes.mergedSessionsCount
+                    val parts = mutableListOf<String>()
+                    if (mergedSessions > 0) parts.add("독서기록 +${mergedSessions}건")
+                    parts.add("총 ${actRes.totalSessionsCount}건")
+                    parts.add("목표 ${actRes.effectiveGoalMinutes}분" + if (actRes.goalUpdatedLocally) "(갱신)" else "")
+                    if (updatedProgress > 0) parts.add("진행도 ${updatedProgress}건")
+                    if (mergedAnnotations > 0) parts.add("노트 +${mergedAnnotations}건")
+                    _activityStatus.value = ActivitySyncStatus(
+                        isSyncing = false,
+                        lastSyncedAt = System.currentTimeMillis(),
+                        lastSummary = parts.joinToString(" · "),
+                        lastError = null
+                    )
                 }
             }
 
