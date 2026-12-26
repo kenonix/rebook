@@ -94,6 +94,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val TTS_RATE = floatPreferencesKey("tts_rate")
         val TTS_PITCH = floatPreferencesKey("tts_pitch")
         val DAILY_GOAL_MINUTES = intPreferencesKey("daily_goal_minutes")
+        val DAILY_GOAL_UPDATED_AT = longPreferencesKey("daily_goal_updated_at")
         val LIBRARY_LAYOUT = stringPreferencesKey("library_layout")
         val LIBRARY_DENSITY = stringPreferencesKey("library_density")
         val LIBRARY_SORT = stringPreferencesKey("library_sort")
@@ -102,6 +103,31 @@ class ReaderPreferencesRepository(private val context: Context) {
         val IMPORTED_FOLDER_URIS = stringSetPreferencesKey("imported_folder_uris")
         val MAIN_LIBRARY_TREE_URI = stringPreferencesKey("main_library_tree_uri")
         val MAIN_LIBRARY_FOLDER_LABEL = stringPreferencesKey("main_library_folder_label")
+    }
+
+    @Volatile
+    var onDailyGoalUpdated: (() -> Unit)? = null
+
+    suspend fun getDailyGoalWithTimestamp(): Pair<Int, Long> {
+        val prefs = context.dataStore.data.first()
+        val goal = (prefs[Keys.DAILY_GOAL_MINUTES] ?: 30).coerceIn(5, 600)
+        val updatedAt = prefs[Keys.DAILY_GOAL_UPDATED_AT] ?: 0L
+        return goal to updatedAt
+    }
+
+    suspend fun setDailyGoalMinutes(
+        minutes: Int,
+        updatedAt: Long = System.currentTimeMillis(),
+        fromSync: Boolean = false
+    ) {
+        val clamped = minutes.coerceIn(5, 600)
+        context.dataStore.edit { prefs ->
+            prefs[Keys.DAILY_GOAL_MINUTES] = clamped
+            prefs[Keys.DAILY_GOAL_UPDATED_AT] = updatedAt
+        }
+        if (!fromSync) {
+            onDailyGoalUpdated?.invoke()
+        }
     }
 
     suspend fun setMainLibraryFolder(treeUri: String, label: String) {

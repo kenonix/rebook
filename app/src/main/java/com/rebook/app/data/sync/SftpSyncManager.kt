@@ -15,16 +15,22 @@ import com.jcraft.jsch.SftpProgressMonitor
 import com.rebook.app.data.local.dao.SyncBaselineDao
 import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
+import com.rebook.app.data.local.entity.ReadingSessionEntity
 import com.rebook.app.data.local.entity.SyncBaselineEntity
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -76,6 +82,7 @@ data class SftpSyncSummary(
     val repairedRemoteBooks: Int = 0,
     val updatedProgressCount: Int = 0,
     val mergedAnnotationsCount: Int = 0,
+    val mergedSessionsCount: Int = 0,
     val skippedExisting: Int = 0,
     val localTotalBooks: Int = 0,
     val remoteTotalBooks: Int = 0,
@@ -107,6 +114,9 @@ data class SftpSyncSummary(
         }
         parts.add("진행도 ${updatedProgressCount}건")
         parts.add("노트 ${mergedAnnotationsCount}건")
+        if (mergedSessionsCount > 0) {
+            parts.add("독서기록 ${mergedSessionsCount}건")
+        }
         if (corruptedFiles.isNotEmpty()) {
             parts.add("손상 ${corruptedFiles.size}건 감지")
         }
@@ -139,6 +149,7 @@ class SftpSyncManager(
         private const val META_DIR = ".rebook_sync"
         private const val CORRUPTED_BACKUP_DIR = ".rebook_corrupted_backup"
         private const val STATE_FILE = "state_v1.json"
+        private const val ACTIVITY_FILE = "activity_v1.json"
         private const val MANIFEST_FILE = "manifest_v2.json"
         private const val CONNECT_TIMEOUT_MS = 12_000
         private const val IO_BUFFER_BYTES = 256 * 1024
@@ -161,8 +172,174 @@ class SftpSyncManager(
     }
 
     private val syncMutex = Mutex()
+    private val activitySyncMutex = Mutex()
+    private val autoSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var autoActivitySyncJob: Job? = null
     private val _status = MutableStateFlow(SftpSyncStatus())
     val status: StateFlow<SftpSyncStatus> = _status.asStateFlow()
+
+    /**
+     * Schedules a lightweight, strictly non-destructive background SFTP sync for
+     * reading sessions (독서 시간) and daily reading goal (하루 독서 목표) whenever either is updated.
+     * Runs ONLY if SFTP is configured and reachable; silently no-ops when offline or unconfigured.
+     */
+    fun scheduleAutoActivitySync(immediate: Boolean = false) {
+        autoActivitySyncJob?.cancel()
+        autoActivitySyncJob = autoSyncScope.launch {
+            if (!immediate) {
+                delay(1_500L)
+            }
+            syncActivityAndGoalBackground()
+        }
+    }
+
+    /**
+     * Fast standalone SFTP sync of `.rebook_sync/activity_v1.json` (reading sessions + daily reading goal).
+     * Never modifies book files, never deletes sessions, and silently returns false if offline or unconfigured.
+     */
+    suspend fun syncActivityAndGoalBackground(): Boolean = withContext(Dispatchers.IO) {
+        val config = runCatching { configRepository.getConfig() }.getOrNull() ?: return@withContext false
+        if (!config.isConfigured || !config.syncProgressAndNotes) return@withContext false
+        if (syncMutex.isLocked) return@withContext false
+        if (!activitySyncMutex.tryLock()) return@withContext false
+
+        var session: Session? = null
+        var sftp: ChannelSftp? = null
+        try {
+            val opened = openSftpSession(config)
+            session = opened.first
+            sftp = opened.second
+            val remoteRoot = normalizeRemoteRoot(config.remotePath)
+            ensureRemoteDir(sftp, remoteRoot)
+            mergeActivityAndGoalOnChannel(sftp, remoteRoot)
+            true
+        } catch (_: Throwable) {
+            // Silent when offline or server unreachable
+            false
+        } finally {
+            runCatching { sftp?.disconnect() }
+            runCatching { session?.disconnect() }
+            activitySyncMutex.unlock()
+        }
+    }
+
+    /**
+     * Strictly non-destructive bidirectional merge of reading sessions & daily reading goal
+     * over an already-open SFTP channel (`.rebook_sync/activity_v1.json`).
+     *
+     * @return Pair(newlyMergedLocalSessionsCount, dailyGoalUpdatedLocally)
+     */
+    private suspend fun mergeActivityAndGoalOnChannel(
+        sftp: ChannelSftp,
+        remoteRoot: String
+    ): Pair<Int, Boolean> {
+        val metaDirPath = joinRemote(remoteRoot, META_DIR)
+        ensureRemoteDir(sftp, metaDirPath)
+        val activityRemotePath = joinRemote(metaDirPath, ACTIVITY_FILE)
+        val activityPartPath = "$activityRemotePath.part"
+
+        val remoteJson = runCatching {
+            val baos = ByteArrayOutputStream()
+            sftp.get(activityRemotePath, baos)
+            JSONObject(baos.toString("UTF-8"))
+        }.getOrElse { JSONObject() }
+
+        // 1) Daily Reading Goal — Last-Write-Wins by updatedAt timestamp
+        val (localGoal, localGoalUpdatedAt) = preferencesRepository.getDailyGoalWithTimestamp()
+        val remoteGoal = remoteJson.optInt("dailyGoalMinutes", 0)
+        val remoteGoalUpdatedAt = remoteJson.optLong("dailyGoalUpdatedAt", 0L)
+
+        var effGoal = localGoal
+        var effGoalUpdatedAt = localGoalUpdatedAt
+        var goalUpdatedLocally = false
+        if (remoteGoal in 5..600 && (remoteGoalUpdatedAt > localGoalUpdatedAt || (localGoalUpdatedAt == 0L && remoteGoalUpdatedAt > 0L))) {
+            effGoal = remoteGoal
+            effGoalUpdatedAt = remoteGoalUpdatedAt
+            preferencesRepository.setDailyGoalMinutes(effGoal, effGoalUpdatedAt, fromSync = true)
+            goalUpdatedLocally = true
+        }
+
+        // 2) Reading Sessions — strictly non-destructive union merge (never deletes any session)
+        val localSessions = libraryRepository.getAllSessionsSnapshot()
+        val localBooksByTitle = libraryRepository.getAllBooksSnapshot()
+            .associateBy { normalizeKey(it.title) }
+
+        fun sessionKey(startedAt: Long, durationSec: Int, title: String): String =
+            "$startedAt|$durationSec|${normalizeKey(title)}"
+
+        val localSessionKeys = localSessions.map {
+            sessionKey(it.startedAt, it.durationSeconds, it.bookTitle)
+        }.toHashSet()
+
+        val mergedSessionsArray = JSONArray()
+        val emittedKeys = HashSet<String>()
+
+        for (s in localSessions) {
+            val sk = sessionKey(s.startedAt, s.durationSeconds, s.bookTitle)
+            if (emittedKeys.add(sk)) {
+                mergedSessionsArray.put(
+                    JSONObject().apply {
+                        put("bookTitle", s.bookTitle)
+                        put("startedAt", s.startedAt)
+                        put("durationSeconds", s.durationSeconds)
+                        put("pagesTurned", s.pagesTurned)
+                    }
+                )
+            }
+        }
+
+        var mergedSessionsCount = 0
+        val remoteSessions = remoteJson.optJSONArray("sessions")
+        if (remoteSessions != null) {
+            for (i in 0 until remoteSessions.length()) {
+                val rs = remoteSessions.optJSONObject(i) ?: continue
+                val rTitle = rs.optString("bookTitle", "").trim()
+                val rStartedAt = rs.optLong("startedAt", 0L)
+                val rDuration = rs.optInt("durationSeconds", 0)
+                val rPages = rs.optInt("pagesTurned", 0)
+                if (rStartedAt <= 0L || rDuration < 5) continue
+
+                val sk = sessionKey(rStartedAt, rDuration, rTitle)
+                if (sk !in localSessionKeys) {
+                    val matchedBookId = localBooksByTitle[normalizeKey(rTitle)]?.id ?: 0L
+                    libraryRepository.insertSyncedSession(
+                        ReadingSessionEntity(
+                            bookId = matchedBookId,
+                            bookTitle = rTitle.ifBlank { "Synced Book" },
+                            startedAt = rStartedAt,
+                            durationSeconds = rDuration,
+                            pagesTurned = rPages
+                        )
+                    )
+                    localSessionKeys.add(sk)
+                    mergedSessionsCount++
+                }
+                if (emittedKeys.add(sk)) {
+                    mergedSessionsArray.put(rs)
+                }
+            }
+        }
+
+        val outActivity = JSONObject().apply {
+            put("version", 1)
+            put("updatedAt", System.currentTimeMillis())
+            put("dailyGoalMinutes", effGoal)
+            put("dailyGoalUpdatedAt", effGoalUpdatedAt)
+            put("sessions", mergedSessionsArray)
+        }
+        val actBytes = outActivity.toString(2).toByteArray(Charsets.UTF_8)
+        sftp.put(ByteArrayInputStream(actBytes), activityPartPath, ChannelSftp.OVERWRITE)
+        val verifiedActSize = runCatching { sftp.stat(activityPartPath).size }.getOrDefault(-1L)
+        if (verifiedActSize == actBytes.size.toLong()) {
+            runCatching { sftp.rm(activityRemotePath) }
+            sftp.rename(activityPartPath, activityRemotePath)
+        } else {
+            runCatching { sftp.rm(activityPartPath) }
+        }
+
+        return mergedSessionsCount to goalUpdatedLocally
+    }
 
     /**
      * Dedicated staging directory inside `filesDir` (NEVER `cacheDir`) so Android OS
@@ -1877,9 +2054,10 @@ class SftpSyncManager(
                 }
             }
 
-            // Phase 4: Conflict-Safe Bidirectional Progress & Annotations Merge
+            // Phase 4: Conflict-Safe Bidirectional Progress, Annotations, Reading Sessions & Daily Goal Merge
             var updatedProgress = 0
             var mergedAnnotations = 0
+            var mergedSessions = 0
             if (config.syncProgressAndNotes) {
                 _status.value = SftpSyncStatus(
                     isRunning = true,
@@ -2054,6 +2232,12 @@ class SftpSyncManager(
                 } else {
                     runCatching { mainSftp.rm(statePartPath) }
                 }
+
+                // Merge reading sessions (독서 시간) & daily reading goal (하루 독서 목표)
+                runCatching {
+                    val (newSessions, _) = mergeActivityAndGoalOnChannel(mainSftp, remoteRoot)
+                    mergedSessions = newSessions
+                }
             }
 
             // Phase 5: Persist updated 3-way sync baselines (Room DB) & server hash manifest (.rebook_sync/manifest_v2.json)
@@ -2134,6 +2318,7 @@ class SftpSyncManager(
                 repairedRemoteBooks = repairedRemoteCount.get(),
                 updatedProgressCount = updatedProgress,
                 mergedAnnotationsCount = mergedAnnotations,
+                mergedSessionsCount = mergedSessions,
                 skippedExisting = skippedCount,
                 localTotalBooks = refreshedLocalBooks.size,
                 remoteTotalBooks = remoteFileMap.size,

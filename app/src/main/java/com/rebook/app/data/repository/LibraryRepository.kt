@@ -1748,13 +1748,16 @@ class LibraryRepository(
         hits
     }
 
+    @Volatile
+    var onReadingSessionRecorded: (() -> Unit)? = null
+
     suspend fun recordReadingSession(
         bookId: Long,
         bookTitle: String,
         startedAt: Long,
         durationSeconds: Int,
         pagesTurned: Int
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
         if (durationSeconds >= 5) {
             sessionDao.insertSession(
                 ReadingSessionEntity(
@@ -1765,7 +1768,16 @@ class LibraryRepository(
                     pagesTurned = pagesTurned
                 )
             )
+            onReadingSessionRecorded?.invoke()
         }
+    }
+
+    suspend fun getAllSessionsSnapshot(): List<ReadingSessionEntity> = withContext(Dispatchers.IO) {
+        sessionDao.getAllSessionsSnapshot()
+    }
+
+    suspend fun insertSyncedSession(entity: ReadingSessionEntity): Long = withContext(Dispatchers.IO) {
+        sessionDao.insertSession(entity)
     }
 
     // =========================================================================

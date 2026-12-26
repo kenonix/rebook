@@ -105,7 +105,7 @@ class StatsViewModel(
 
     fun setDailyGoal(minutes: Int) {
         viewModelScope.launch {
-            preferences.updateSettings { it.copy(dailyGoalMinutes = minutes) }
+            preferences.setDailyGoalMinutes(minutes)
         }
     }
 

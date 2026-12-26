@@ -144,6 +144,9 @@ class LibraryViewModel(
                 sftpSyncManager.syncNow(syncedCfg).onSuccess { summary ->
                     statusMessageFlow.value = "SFTP 자동 동기화: ${summary.toKoreanSummary()}"
                 }
+            } else if (sftpCfg.isConfigured && sftpCfg.syncProgressAndNotes) {
+                // Lightweight background pull of latest reading time & daily goal on startup
+                sftpSyncManager.scheduleAutoActivitySync(immediate = true)
             }
         }
         viewModelScope.launch {
@@ -362,9 +365,15 @@ class LibraryViewModel(
         val directBooks = mutableListOf<Book>()
 
         for (book in books) {
-            val bookPath = book.folderPath.trim('/').ifBlank {
-                val col = book.collection.trim('/')
-                if (col.equals("Library", ignoreCase = true)) "" else col
+            // For real files, trust folderPath directly ("" = Main Folder root) so moved root books
+            // never get trapped in phantom collection folders like "Inbox"/"Imported"/old root name
+            val bookPath = if (!book.sourceUri.isNullOrBlank()) {
+                book.folderPath.trim('/')
+            } else {
+                book.folderPath.trim('/').ifBlank {
+                    val col = book.collection.trim('/')
+                    if (col.equals("Library", ignoreCase = true)) "" else col
+                }
             }
             if (bookPath == normalizedCurrent) {
                 directBooks.add(book)
