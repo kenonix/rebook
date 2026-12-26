@@ -12,6 +12,7 @@ import com.jcraft.jsch.Session
 import com.rebook.app.data.local.entity.BookEntity
 import com.rebook.app.data.parser.SafFolderScanner
 import com.rebook.app.data.parser.ScannedBookFile
+import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
 import com.rebook.app.domain.model.BookFormat
 import kotlinx.coroutines.Dispatchers
@@ -78,7 +79,8 @@ data class IntegrityScanState(
 class BookIntegrityChecker(
     private val context: Context,
     private val libraryRepository: LibraryRepository,
-    private val sftpConfigRepository: SftpConfigRepository
+    private val sftpConfigRepository: SftpConfigRepository,
+    private val preferencesRepository: ReaderPreferencesRepository
 ) {
     companion object {
         private const val IO_BUFFER = 128 * 1024
@@ -645,18 +647,21 @@ class BookIntegrityChecker(
         val seenUris = hashSetOf<String>()
 
         val treeUris = linkedSetOf<Uri>()
+        val (prefMainUri, _) = runCatching { preferencesRepository.getMainLibraryFolder() }.getOrDefault("" to "")
         val sftpCfg = runCatching { sftpConfigRepository.getConfig() }.getOrNull()
-        if (sftpCfg != null && sftpCfg.localTreeUri.isNotBlank()) {
-            runCatching { treeUris.add(Uri.parse(sftpCfg.localTreeUri)) }
-        }
-        runCatching {
-            context.contentResolver.persistedUriPermissions
-                .filter { it.isReadPermission && it.uri.toString().contains("/tree/") }
-                .forEach { treeUris.add(it.uri) }
+        val canonicalMainUri = prefMainUri.ifBlank { sftpCfg?.localTreeUri.orEmpty() }
+        if (canonicalMainUri.isNotBlank()) {
+            runCatching { treeUris.add(Uri.parse(canonicalMainUri)) }
+        } else {
+            runCatching {
+                context.contentResolver.persistedUriPermissions
+                    .filter { it.isReadPermission && it.uri.toString().contains("/tree/") }
+                    .forEach { treeUris.add(it.uri) }
+            }
         }
 
         for (treeUri in treeUris) {
-            runCatching { SafFolderScanner.scanTree(context, treeUri) }
+            runCatching { SafFolderScanner.scanTree(context, treeUri, includeRootNameInPath = false) }
                 .getOrDefault(emptyList())
                 .forEach { sf ->
                     if (seenUris.add(sf.uri.toString())) {
@@ -729,6 +734,8 @@ class BookIntegrityChecker(
 
             // 1) Optionally connect to SFTP server to index healthy remote backups
             val sftpConfig = sftpConfigRepository.getConfig()
+            val (prefMainUri, _) = runCatching { preferencesRepository.getMainLibraryFolder() }.getOrDefault("" to "")
+            val effectiveMainTreeUri = prefMainUri.ifBlank { sftpConfig.localTreeUri }
             val remoteByFileName = HashMap<String, String>()
             if (sftpConfig.isConfigured) {
                 runCatching {
@@ -783,7 +790,7 @@ class BookIntegrityChecker(
                         }
                         val checkErr = verifyFileOnDisk(dlTmp, issue.format)
                         if (checkErr == null) {
-                            val newUri = writeRestoredBytesToTarget(issue, dlTmp, sftpConfig)
+                            val newUri = writeRestoredBytesToTarget(issue, dlTmp, effectiveMainTreeUri)
                             if (newUri != null) {
                                 libraryRepository.updateRestoredBookFile(
                                     bookId = issue.bookId,
@@ -813,7 +820,7 @@ class BookIntegrityChecker(
                     val salvaged = trySalvageEpub(issue)
                     if (salvaged != null) {
                         try {
-                            val newUri = writeRestoredBytesToTarget(issue, salvaged, sftpConfig)
+                            val newUri = writeRestoredBytesToTarget(issue, salvaged, effectiveMainTreeUri)
                             if (newUri != null) {
                                 libraryRepository.updateRestoredBookFile(
                                     bookId = issue.bookId,
@@ -924,7 +931,7 @@ class BookIntegrityChecker(
     private fun writeRestoredBytesToTarget(
         issue: IntegrityIssue,
         healthyFile: File,
-        sftpConfig: SftpConfig
+        mainTreeUri: String
     ): Uri? {
         val src = issue.sourceUri
         // 1) Overwrite existing content:// URI if writable
@@ -961,19 +968,28 @@ class BookIntegrityChecker(
             }
         }
 
-        // 3) Fallback: write to configured SD card SAF folder if available
-        if (sftpConfig.localTreeUri.isNotBlank()) {
+        // 3) Fallback: write to the exact matching subfolder inside Main Library SAF folder
+        if (mainTreeUri.isNotBlank()) {
             val safRoot = runCatching {
-                DocumentFile.fromTreeUri(context, Uri.parse(sftpConfig.localTreeUri))
+                DocumentFile.fromTreeUri(context, Uri.parse(mainTreeUri))
             }.getOrNull()
             if (safRoot != null && safRoot.canWrite()) {
+                var targetDir = safRoot
+                val cleanSub = issue.folderPath.trim('/')
+                if (cleanSub.isNotEmpty() && !cleanSub.equals("Inbox", ignoreCase = true) && !cleanSub.equals("Library", ignoreCase = true)) {
+                    for (seg in cleanSub.split('/').filter { it.isNotBlank() }) {
+                        targetDir = targetDir.findFile(seg)?.takeIf { it.isDirectory }
+                            ?: targetDir.createDirectory(seg)
+                            ?: targetDir
+                    }
+                }
                 val mime = when (issue.format.lowercase(Locale.US)) {
                     "epub" -> "application/epub+zip"
                     "pdf" -> "application/pdf"
                     "md" -> "text/markdown"
                     else -> "text/plain"
                 }
-                val doc = safRoot.findFile(issue.fileName) ?: safRoot.createFile(mime, issue.fileName)
+                val doc = targetDir.findFile(issue.fileName) ?: targetDir.createFile(mime, issue.fileName)
                 if (doc != null) {
                     val wrote = runCatching {
                         context.contentResolver.openOutputStream(doc.uri, "wt")?.use { os ->
@@ -989,8 +1005,12 @@ class BookIntegrityChecker(
             }
         }
 
-        // 4) Final fallback: save into app internal restored_books directory
-        val destDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
+        // 4) Final fallback: save into matching subfolder inside app internal sftp_library directory
+        val baseDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
+        val cleanSub = issue.folderPath.trim('/')
+        val destDir = if (cleanSub.isNotEmpty() && !cleanSub.equals("Inbox", ignoreCase = true) && !cleanSub.equals("Library", ignoreCase = true)) {
+            File(baseDir, cleanSub).apply { mkdirs() }
+        } else baseDir
         val dest = File(destDir, issue.fileName)
         return runCatching {
             BufferedInputStream(FileInputStream(healthyFile), IO_BUFFER).use { bis ->

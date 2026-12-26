@@ -25,12 +25,14 @@ class AppContainer(context: Context) {
         context = appContext,
         libraryRepository = libraryRepository,
         configRepository = sftpConfigRepository,
-        syncBaselineDao = database.syncBaselineDao()
+        syncBaselineDao = database.syncBaselineDao(),
+        preferencesRepository = preferencesRepository
     )
     val bookIntegrityChecker: BookIntegrityChecker = BookIntegrityChecker(
         context = appContext,
         libraryRepository = libraryRepository,
-        sftpConfigRepository = sftpConfigRepository
+        sftpConfigRepository = sftpConfigRepository,
+        preferencesRepository = preferencesRepository
     )
     val ttsController: TtsController by lazy { TtsController(appContext) }
 }

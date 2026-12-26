@@ -3,8 +3,11 @@ package com.rebook.app.data.repository
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.documentfile.provider.DocumentFile
 import com.rebook.app.data.local.dao.AnnotationDao
 import com.rebook.app.data.local.dao.BookDao
+import com.rebook.app.data.local.dao.BookFolderBatchItem
 import com.rebook.app.data.local.dao.BookHashBatchItem
 import com.rebook.app.data.local.dao.ReadingSessionDao
 import com.rebook.app.data.local.entity.AnnotationEntity
@@ -537,7 +540,114 @@ class LibraryRepository(
         }
     }
 
-    suspend fun importBook(uri: Uri): Result<Long> = withContext(Dispatchers.IO) {
+    /**
+     * Unifies all existing library book `folderPath` values (and `folder_settings` keys) so that
+     * the app's folder tree mirrors the physical Main Library Folder 1:1 (root = "", subfolders = "A/B"),
+     * stripping any legacy root-folder prefixes (e.g. "Books/C#" -> "C#"), then deduplicates any
+     * rows that were previously split across root-prefixed vs relative folders.
+     */
+    fun resolveFolderDisplayName(treeUri: Uri): String =
+        SafFolderScanner.resolveTreeDisplayName(context, treeUri)
+
+    suspend fun normalizeAllBookFolderPathsToMainRoot(
+        mainTreeUri: Uri?,
+        mainFolderLabel: String = ""
+    ): Int = withContext(Dispatchers.IO) {
+        val rootLabels = linkedSetOf<String>()
+        mainFolderLabel.trim().trim('/').takeIf { it.isNotBlank() }?.let { rootLabels.add(it) }
+        if (mainTreeUri != null) {
+            runCatching { SafFolderScanner.resolveTreeDisplayName(context, mainTreeUri) }
+                .getOrNull()?.trim()?.trim('/')?.takeIf { it.isNotBlank() }
+                ?.let { rootLabels.add(it) }
+        }
+        runCatching {
+            context.contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission && it.uri.toString().contains("/tree/") }
+                .forEach { perm ->
+                    runCatching { SafFolderScanner.resolveTreeDisplayName(context, perm.uri) }
+                        .getOrNull()?.trim()?.trim('/')?.takeIf { it.isNotBlank() }
+                        ?.let { rootLabels.add(it) }
+                }
+        }
+
+        fun stripRootPrefix(raw: String): String {
+            val trimmed = raw.trim().trim('/')
+            if (trimmed.isEmpty() || trimmed.equals("Library", ignoreCase = true)) return ""
+            for (lbl in rootLabels) {
+                if (trimmed.equals(lbl, ignoreCase = true)) return ""
+                if (trimmed.startsWith("$lbl/", ignoreCase = true)) {
+                    return trimmed.substring(lbl.length + 1).trim('/')
+                }
+            }
+            return trimmed
+        }
+
+        val internalSftpRoot = runCatching { java.io.File(context.filesDir, "sftp_library").canonicalPath }.getOrNull()
+        val allBooks = bookDao.getAllBooks()
+        val updates = mutableListOf<BookFolderBatchItem>()
+
+        for (b in allBooks) {
+            val src = b.sourceUri.orEmpty()
+            var targetFolder: String? = null
+
+            // 1) Exact physical relative path inside the Main Library SAF tree
+            if (mainTreeUri != null && src.startsWith("content://")) {
+                val parsedUri = runCatching { Uri.parse(src) }.getOrNull()
+                if (parsedUri != null) {
+                    targetFolder = SafFolderScanner.resolveRelativeFolderInTree(mainTreeUri, parsedUri)
+                }
+            }
+
+            // 2) Exact physical relative path inside app internal sftp_library
+            if (targetFolder == null && internalSftpRoot != null && (src.startsWith("file://") || (src.isNotBlank() && !src.startsWith("content://")))) {
+                val p = if (src.startsWith("file://")) runCatching { Uri.parse(src).path }.getOrNull() else src
+                if (!p.isNullOrBlank()) {
+                    val canon = runCatching { java.io.File(p).canonicalPath }.getOrNull()
+                    if (canon != null && canon.startsWith("$internalSftpRoot/")) {
+                        val rel = canon.removePrefix("$internalSftpRoot/")
+                        targetFolder = if ('/' in rel) rel.substringBeforeLast('/').trim('/') else ""
+                    }
+                }
+            }
+
+            // 3) Fallback: strip known root folder prefix (e.g. "Books/C#" -> "C#")
+            if (targetFolder == null) {
+                val stripped = stripRootPrefix(b.folderPath)
+                if (stripped != b.folderPath.trim('/')) {
+                    targetFolder = stripped
+                }
+            }
+
+            if (targetFolder != null) {
+                val cleanTarget = targetFolder.trim('/')
+                val newCollection = if (cleanTarget.isEmpty()) "Library" else cleanTarget.substringAfterLast('/').take(24)
+                if (cleanTarget != b.folderPath.trim('/') || (cleanTarget.isEmpty() && b.collection != "Library")) {
+                    updates.add(BookFolderBatchItem(b.id, cleanTarget, newCollection))
+                }
+            }
+        }
+
+        if (updates.isNotEmpty()) {
+            updates.chunked(200).forEach { chunk ->
+                bookDao.updateBookFolderPathsBatch(chunk)
+            }
+        }
+
+        // Also normalize per-folder page-turn direction settings so they match the unified paths
+        val folderSettings = bookDao.getAllFolderSettingsSnapshot()
+        for (fs in folderSettings) {
+            val normalized = stripRootPrefix(fs.folderPath)
+            if (normalized != fs.folderPath.trim('/')) {
+                bookDao.upsertFolderSettings(FolderSettingsEntity(normalized, fs.pageTurnDirection))
+                bookDao.deleteFolderSettings(fs.folderPath)
+            }
+        }
+
+        val deduped = deduplicateLibraryBooks()
+        updates.size + deduped
+    }
+
+    suspend fun importBook(uri: Uri, mainLibraryTreeUri: String = ""): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             runCatching {
                 context.contentResolver.takePersistableUriPermission(
@@ -548,7 +658,7 @@ class LibraryRepository(
             val uriStr = uri.toString()
             val existingBooks = bookDao.getAllBooks()
 
-            // 1) Exact URI match -> open existing book without creating an Inbox duplicate
+            // 1) Exact URI match -> open existing book without creating a duplicate
             val exactUriMatch = existingBooks
                 .filter { it.sourceUri == uriStr }
                 .sortedBy { it.folderPath.equals("Inbox", ignoreCase = true) }
@@ -570,11 +680,15 @@ class LibraryRepository(
                 if (hashMatch != null) {
                     val oldSrc = hashMatch.sourceUri.orEmpty()
                     if (oldSrc.isBlank() || !checkBookSourceExists(oldSrc)) {
+                        val relFolder = mainLibraryTreeUri.takeIf { it.isNotBlank() }?.let {
+                            SafFolderScanner.resolveRelativeFolderInTree(Uri.parse(it), uri)
+                        } ?: hashMatch.folderPath
+                        val col = if (relFolder.isBlank()) "Library" else relFolder.substringAfterLast('/').take(24)
                         relinkMovedBook(
                             bookId = hashMatch.id,
                             newSourceUri = uriStr,
-                            newFolderPath = hashMatch.folderPath,
-                            newCollection = hashMatch.collection,
+                            newFolderPath = relFolder,
+                            newCollection = col,
                             fileSizeBytes = incomingHashes.fileSize,
                             contentHash = incomingHashes.contentHash,
                             quickHash = incomingHashes.quickHash
@@ -591,7 +705,7 @@ class LibraryRepository(
                 }
             }
 
-            // 2) Same file already in library (same format + same size + same title or filename) -> do NOT duplicate into Inbox
+            // 2) Same file already in library (same format + same size + same title or filename) -> do NOT duplicate
             val sameFileMatch = existingBooks
                 .filter { b ->
                     b.format.equals(parsed.format.name, ignoreCase = true) &&
@@ -608,11 +722,15 @@ class LibraryRepository(
             if (sameFileMatch != null) {
                 val oldSrc = sameFileMatch.sourceUri.orEmpty()
                 if (oldSrc.isBlank() || !checkBookSourceExists(oldSrc)) {
+                    val relFolder = mainLibraryTreeUri.takeIf { it.isNotBlank() }?.let {
+                        SafFolderScanner.resolveRelativeFolderInTree(Uri.parse(it), uri)
+                    } ?: sameFileMatch.folderPath
+                    val col = if (relFolder.isBlank()) "Library" else relFolder.substringAfterLast('/').take(24)
                     relinkMovedBook(
                         bookId = sameFileMatch.id,
                         newSourceUri = uriStr,
-                        newFolderPath = sameFileMatch.folderPath,
-                        newCollection = sameFileMatch.collection,
+                        newFolderPath = relFolder,
+                        newCollection = col,
                         fileSizeBytes = incomingHashes?.fileSize ?: parsed.fileSizeBytes,
                         contentHash = incomingHashes?.contentHash.orEmpty(),
                         quickHash = incomingHashes?.quickHash.orEmpty()
@@ -628,14 +746,63 @@ class LibraryRepository(
                 return@runCatching sameFileMatch.id
             }
 
+            // Determine 1:1 folderPath & destination URI relative to Main Library Folder (if configured)
+            var finalSourceUri = uriStr
+            var targetFolderPath = ""
+            if (mainLibraryTreeUri.isNotBlank()) {
+                val mainUri = runCatching { Uri.parse(mainLibraryTreeUri) }.getOrNull()
+                if (mainUri != null) {
+                    val insideRel = SafFolderScanner.resolveRelativeFolderInTree(mainUri, uri)
+                    if (insideRel != null) {
+                        targetFolderPath = insideRel
+                    } else {
+                        // Non-destructively copy externally picked book into Main Library root so local & app match 1:1
+                        val mainRootDoc = runCatching { DocumentFile.fromTreeUri(context, mainUri) }.getOrNull()
+                        if (mainRootDoc != null && mainRootDoc.exists() && mainRootDoc.canWrite()) {
+                            val rawName = extractDisplayFileName(uri).ifBlank {
+                                "${parsed.title.replace(Regex("[\\\\/:*?\"<>|]"), "_")}.${parsed.format.name.lowercase(java.util.Locale.US)}"
+                            }
+                            val mime = when (parsed.format) {
+                                com.rebook.app.domain.model.BookFormat.EPUB -> "application/epub+zip"
+                                com.rebook.app.domain.model.BookFormat.PDF -> "application/pdf"
+                                com.rebook.app.domain.model.BookFormat.MD -> "text/markdown"
+                                else -> "text/plain"
+                            }
+                            val existingDoc = mainRootDoc.findFile(rawName)
+                            val destDoc = existingDoc ?: mainRootDoc.createFile(mime, rawName)
+                            if (destDoc != null) {
+                                val copied = if (existingDoc != null && existingDoc.length() > 0L) {
+                                    true
+                                } else {
+                                    runCatching {
+                                        context.contentResolver.openInputStream(uri)?.use { ins ->
+                                            context.contentResolver.openOutputStream(destDoc.uri, "wt")?.use { os ->
+                                                ins.copyTo(os, 64 * 1024)
+                                            }
+                                        } != null
+                                    }.getOrDefault(false)
+                                }
+                                if (copied) {
+                                    finalSourceUri = destDoc.uri.toString()
+                                    targetFolderPath = ""
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                targetFolderPath = "Inbox"
+            }
+
+            val collectionLabel = if (targetFolderPath.isBlank()) "Library" else targetFolderPath.substringAfterLast('/').take(24)
             val accents = listOf(0xFF18181B, 0xFF0F766E, 0xFF4338CA, 0xFF9A3412, 0xFF1D4ED8, 0xFF3F3F46)
             val chosenAccent = accents[parsed.title.hashCode().and(0x7fffffff) % accents.size]
             val bookEntity = BookEntity(
                 title = parsed.title,
                 author = parsed.author,
                 format = parsed.format.name,
-                collection = "Inbox",
-                folderPath = "Inbox",
+                collection = collectionLabel,
+                folderPath = targetFolderPath,
                 coverPath = parsed.coverPath,
                 accentHex = chosenAccent,
                 totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
@@ -649,7 +816,7 @@ class LibraryRepository(
                 isContentParsed = true,
                 addedAt = System.currentTimeMillis(),
                 lastReadAt = 0L,
-                sourceUri = uri.toString(),
+                sourceUri = finalSourceUri,
                 contentHash = incomingHashes?.contentHash.orEmpty(),
                 quickHash = incomingHashes?.quickHash.orEmpty()
             )
@@ -682,12 +849,22 @@ class LibraryRepository(
         runCatching {
             context.contentResolver.takePersistableUriPermission(
                 treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
+        }.onFailure {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
         }
 
         emit(FolderImportProgress(isScanning = true))
-        val discovered = SafFolderScanner.scanTree(context, treeUri)
+        val rootLabel = SafFolderScanner.resolveTreeDisplayName(context, treeUri)
+        normalizeAllBookFolderPathsToMainRoot(treeUri, rootLabel)
+
+        val discovered = SafFolderScanner.scanTree(context, treeUri, includeRootNameInPath = false)
         if (discovered.isEmpty()) {
             emit(FolderImportProgress(totalDiscovered = 0, isScanning = false, isFinished = true))
             return@flow
@@ -831,26 +1008,33 @@ class LibraryRepository(
      */
     fun rescanLoadedFolders(
         savedFolderUris: Set<String>,
-        removeMissingFiles: Boolean = false
+        removeMissingFiles: Boolean = false,
+        mainLibraryTreeUri: String = "",
+        mainLibraryFolderLabel: String = ""
     ): Flow<FolderImportProgress> = flow {
-        val persistedTreeUris = context.contentResolver.persistedUriPermissions
-            .filter { it.isReadPermission }
-            .map { it.uri }
-            .filter { uri ->
-                val s = uri.toString()
-                s.contains("/tree/")
-            }
+        val mainUri = mainLibraryTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
         val combinedUris = linkedSetOf<Uri>()
-        savedFolderUris.forEach { runCatching { combinedUris.add(Uri.parse(it)) } }
-        combinedUris.addAll(persistedTreeUris)
+        if (mainUri != null) {
+            // Single canonical Main Library Folder: guarantees 1:1 match between device folder & app folder tree!
+            combinedUris.add(mainUri)
+        } else {
+            val persistedTreeUris = context.contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission }
+                .map { it.uri }
+                .filter { uri -> uri.toString().contains("/tree/") }
+            savedFolderUris.forEach { runCatching { combinedUris.add(Uri.parse(it)) } }
+            combinedUris.addAll(persistedTreeUris)
+        }
 
         emit(FolderImportProgress(isScanning = true))
+        normalizeAllBookFolderPathsToMainRoot(mainUri ?: combinedUris.firstOrNull(), mainLibraryFolderLabel)
+
         val discovered = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
         val seenUris = hashSetOf<String>()
         val seenCanonKeys = hashSetOf<String>()
         for (treeUri in combinedUris) {
             runCatching {
-                SafFolderScanner.scanTree(context, treeUri)
+                SafFolderScanner.scanTree(context, treeUri, includeRootNameInPath = false)
             }.getOrDefault(emptyList()).forEach { file ->
                 val uriStr = file.uri.toString()
                 val canonKey = canonicalSourceUriKey(uriStr)
@@ -1320,13 +1504,91 @@ class LibraryRepository(
         bookDao.deleteBooks(ids)
     }
 
-    /** Moves selected books (e.g. from Inbox) into the root Library ("") or a chosen library folder. */
-    suspend fun moveBooksToFolder(bookIds: Collection<Long>, targetFolderPath: String) = withContext(Dispatchers.IO) {
+    /**
+     * Moves selected books into the root Library ("") or a chosen subfolder.
+     * When Main Library Folder (or internal sftp_library) backs the file, performs a strictly
+     * non-destructive OS-level atomic move (`DocumentsContract.moveDocument` or `File.renameTo`,
+     * never deleting any file) so the physical device folder and app folder stay 1:1 in sync.
+     */
+    suspend fun moveBooksToFolder(
+        bookIds: Collection<Long>,
+        targetFolderPath: String,
+        mainLibraryTreeUri: String = ""
+    ) = withContext(Dispatchers.IO) {
         val ids = bookIds.toList()
         if (ids.isEmpty()) return@withContext
         val cleanPath = targetFolderPath.trim().trim('/')
-        val collectionLabel = if (cleanPath.isBlank()) "Library" else cleanPath.substringAfterLast('/')
-        bookDao.moveBooksToFolder(ids, cleanPath, collectionLabel)
+        val collectionLabel = if (cleanPath.isBlank()) "Library" else cleanPath.substringAfterLast('/').take(24)
+
+        val mainTreeUri = mainLibraryTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val mainRootDoc = mainTreeUri?.let { runCatching { DocumentFile.fromTreeUri(context, it) }.getOrNull() }
+            ?.takeIf { it.exists() && it.canWrite() }
+        val internalRoot = java.io.File(context.filesDir, "sftp_library")
+        val internalRootCanon = runCatching { internalRoot.canonicalPath }.getOrNull()
+
+        fun ensureSubDir(root: DocumentFile, relPath: String): DocumentFile {
+            if (relPath.isBlank()) return root
+            var cur = root
+            for (seg in relPath.split('/').filter { it.isNotBlank() }) {
+                cur = cur.findFile(seg)?.takeIf { it.isDirectory } ?: cur.createDirectory(seg) ?: cur
+            }
+            return cur
+        }
+
+        val targetSafDir = if (mainRootDoc != null) ensureSubDir(mainRootDoc, cleanPath) else null
+        val targetSafDirDocId = targetSafDir?.let { runCatching { DocumentsContract.getDocumentId(it.uri) }.getOrNull() }
+
+        for (bookId in ids) {
+            val book = bookDao.getBookById(bookId) ?: continue
+            val src = book.sourceUri.orEmpty()
+            var movedUriStr: String? = null
+
+            if (mainTreeUri != null && targetSafDir != null && targetSafDirDocId != null && src.startsWith("content://")) {
+                movedUriStr = runCatching {
+                    val srcUri = Uri.parse(src)
+                    val insideRel = SafFolderScanner.resolveRelativeFolderInTree(mainTreeUri, srcUri)
+                    if (insideRel == null) return@runCatching null
+                    val srcDocId = DocumentsContract.getDocumentId(srcUri)
+                    val srcParentDocId = if ('/' in srcDocId) {
+                        srcDocId.substringBeforeLast('/')
+                    } else {
+                        srcDocId.substringBefore(':') + ":"
+                    }
+                    if (srcParentDocId == targetSafDirDocId) return@runCatching src
+                    val fname = extractDisplayFileName(srcUri)
+                    if (fname.isNotBlank() && targetSafDir.findFile(fname) != null) return@runCatching null
+                    val srcParentUri = DocumentsContract.buildDocumentUriUsingTree(mainTreeUri, srcParentDocId)
+                    DocumentsContract.moveDocument(context.contentResolver, srcUri, srcParentUri, targetSafDir.uri)
+                        ?.toString()
+                }.getOrNull()
+            } else if (internalRootCanon != null && (src.startsWith("file://") || (src.isNotBlank() && !src.startsWith("content://")))) {
+                movedUriStr = runCatching {
+                    val p = if (src.startsWith("file://")) Uri.parse(src).path.orEmpty() else src
+                    val srcFile = java.io.File(p)
+                    val srcCanon = srcFile.canonicalPath
+                    if (!srcFile.isFile || !srcCanon.startsWith("$internalRootCanon/")) return@runCatching null
+                    val destDir = if (cleanPath.isBlank()) internalRoot else java.io.File(internalRoot, cleanPath)
+                    destDir.mkdirs()
+                    val destFile = java.io.File(destDir, srcFile.name)
+                    if (destFile.exists()) return@runCatching null
+                    if (srcFile.renameTo(destFile) && destFile.isFile) Uri.fromFile(destFile).toString() else null
+                }.getOrNull()
+            }
+
+            if (movedUriStr != null) {
+                bookDao.relinkMovedBook(
+                    bookId = book.id,
+                    sourceUri = movedUriStr,
+                    folderPath = cleanPath,
+                    collection = collectionLabel,
+                    fileSizeBytes = book.fileSizeBytes,
+                    contentHash = book.contentHash,
+                    quickHash = book.quickHash
+                )
+            } else {
+                bookDao.updateBookFolderPath(book.id, cleanPath, collectionLabel)
+            }
+        }
     }
 
     private fun extractDisplayFileName(uri: Uri): String {

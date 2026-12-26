@@ -293,15 +293,15 @@ fun LibraryScreen(
                     )
                 }
 
-                // Bulk folder import
+                // Designate / Change Main Library Folder (1:1 local & app folder mirror)
                 IconButton(
                     onClick = onImportFolderClick,
                     modifier = Modifier.size(30.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.FolderOpen,
-                        contentDescription = "폴더 가져오기",
-                        tint = colors.foregroundMuted,
+                        contentDescription = "메인 폴더 지정",
+                        tint = if (state.mainLibraryTreeUri.isNotBlank()) colors.accentPrimary else colors.foregroundMuted,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -323,6 +323,30 @@ fun LibraryScreen(
                         expanded = scanMenuExpanded,
                         onDismissRequest = { scanMenuExpanded = false }
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                val lbl = state.mainLibraryFolderLabel.ifBlank { null }
+                                Text(
+                                    text = if (lbl != null) {
+                                        tr("메인 폴더 변경 ($lbl)", "Change Main Folder ($lbl)")
+                                    } else {
+                                        tr("메인 서재 폴더 지정", "Set Main Library Folder")
+                                    },
+                                    fontWeight = FontWeight.Medium
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                scanMenuExpanded = false
+                                onImportFolderClick()
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text(tr("SFTP 서버 동기화", "SFTP Server Sync")) },
                             leadingIcon = {
@@ -629,10 +653,13 @@ fun LibraryScreen(
                 } else {
                     item(key = "breadcrumbs") {
                         FolderBreadcrumbBar(
+                            rootLabel = state.mainLibraryFolderLabel.ifBlank { "Root" },
+                            hasMainFolder = state.mainLibraryTreeUri.isNotBlank(),
                             currentPath = state.currentFolderPath,
                             folderDirection = state.currentFolderDirection,
                             onNavigateToFolder = viewModel::navigateToFolder,
-                            onCycleFolderDirection = viewModel::cycleCurrentFolderDirection
+                            onCycleFolderDirection = viewModel::cycleCurrentFolderDirection,
+                            onPickMainFolder = onImportFolderClick
                         )
                     }
                     if (state.currentFolderPath.isNotBlank()) {
@@ -715,10 +742,13 @@ fun LibraryScreen(
                 } else {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         FolderBreadcrumbBar(
+                            rootLabel = state.mainLibraryFolderLabel.ifBlank { "Root" },
+                            hasMainFolder = state.mainLibraryTreeUri.isNotBlank(),
                             currentPath = state.currentFolderPath,
                             folderDirection = state.currentFolderDirection,
                             onNavigateToFolder = viewModel::navigateToFolder,
-                            onCycleFolderDirection = viewModel::cycleCurrentFolderDirection
+                            onCycleFolderDirection = viewModel::cycleCurrentFolderDirection,
+                            onPickMainFolder = onImportFolderClick
                         )
                     }
                     if (state.currentFolderPath.isNotBlank()) {
@@ -1076,10 +1106,13 @@ fun LibraryScreen(
 
 @Composable
 private fun FolderBreadcrumbBar(
+    rootLabel: String,
+    hasMainFolder: Boolean,
     currentPath: String,
     folderDirection: PageTurnDirection?,
     onNavigateToFolder: (String) -> Unit,
-    onCycleFolderDirection: () -> Unit
+    onCycleFolderDirection: () -> Unit,
+    onPickMainFolder: () -> Unit
 ) {
     val colors = RebookTokens.colors
     val segments = remember(currentPath) {
@@ -1100,13 +1133,29 @@ private fun FolderBreadcrumbBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                Icon(
+                    imageVector = Icons.Outlined.Folder,
+                    contentDescription = null,
+                    tint = if (hasMainFolder) colors.accentPrimary else colors.foregroundSubtle,
+                    modifier = Modifier.size(14.dp)
+                )
                 Text(
-                    text = "Root",
+                    text = rootLabel,
                     color = if (segments.isEmpty()) colors.foreground else colors.foregroundMuted,
                     fontWeight = if (segments.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.clickable { onNavigateToFolder("") }
                 )
+                if (!hasMainFolder && segments.isEmpty()) {
+                    Text(
+                        text = tr("· 메인 폴더 지정", "· Set Main Folder"),
+                        color = colors.accentPrimary,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier
+                            .padding(start = 4.dp)
+                            .clickable(onClick = onPickMainFolder)
+                    )
+                }
                 segments.forEachIndexed { idx, segment ->
                     Icon(
                         imageVector = Icons.Outlined.ChevronRight,

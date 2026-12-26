@@ -18,6 +18,12 @@ data class BookHashBatchItem(
     val fileSizeBytes: Long
 )
 
+data class BookFolderBatchItem(
+    val bookId: Long,
+    val folderPath: String,
+    val collection: String
+)
+
 @Dao
 interface BookDao {
     @Query("SELECT * FROM books ORDER BY lastReadAt DESC, addedAt DESC")
@@ -72,6 +78,16 @@ interface BookDao {
 
     @Query("UPDATE books SET folderPath = :folderPath, collection = :collection WHERE id IN (:bookIds)")
     suspend fun moveBooksToFolder(bookIds: List<Long>, folderPath: String, collection: String)
+
+    @Query("UPDATE books SET folderPath = :folderPath, collection = :collection WHERE id = :bookId")
+    suspend fun updateBookFolderPath(bookId: Long, folderPath: String, collection: String)
+
+    @Transaction
+    suspend fun updateBookFolderPathsBatch(items: List<BookFolderBatchItem>) {
+        for (item in items) {
+            updateBookFolderPath(item.bookId, item.folderPath, item.collection)
+        }
+    }
 
     @Query(
         """
@@ -153,6 +169,9 @@ interface BookDao {
 
     @Query("SELECT * FROM folder_settings")
     fun observeAllFolderSettings(): Flow<List<FolderSettingsEntity>>
+
+    @Query("SELECT * FROM folder_settings")
+    suspend fun getAllFolderSettingsSnapshot(): List<FolderSettingsEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFolderSettings(settings: FolderSettingsEntity)

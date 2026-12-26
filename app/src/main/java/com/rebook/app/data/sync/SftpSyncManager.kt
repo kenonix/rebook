@@ -16,6 +16,7 @@ import com.rebook.app.data.local.dao.SyncBaselineDao
 import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
 import com.rebook.app.data.local.entity.SyncBaselineEntity
+import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -130,7 +131,8 @@ class SftpSyncManager(
     private val context: Context,
     private val libraryRepository: LibraryRepository,
     private val configRepository: SftpConfigRepository,
-    private val syncBaselineDao: SyncBaselineDao
+    private val syncBaselineDao: SyncBaselineDao,
+    private val preferencesRepository: ReaderPreferencesRepository
 ) {
     companion object {
         private val SUPPORTED_EXTS = setOf("epub", "pdf", "txt", "md")
@@ -894,16 +896,29 @@ class SftpSyncManager(
             val remoteBooks = mutableListOf<RemoteFileEntry>()
             scanRemoteBooksStrict(mainSftp, remoteRoot, "", remoteBooks)
 
-            // Resolve local storage target: External SD card (SAF) if configured, else internal filesDir
-            val safRoot: DocumentFile? = if (config.localTreeUri.isNotBlank()) {
+            // Resolve local storage target: unified Main Library Folder (or SFTP localTreeUri), else internal filesDir
+            val (prefMainUri, prefMainLabel) = runCatching { preferencesRepository.getMainLibraryFolder() }.getOrDefault("" to "")
+            val effectiveLocalTreeUri = config.localTreeUri.ifBlank { prefMainUri }
+            val effectiveLocalLabel = config.localFolderLabel.ifBlank { prefMainLabel }
+            if (config.localTreeUri.isNotBlank() && prefMainUri.isBlank()) {
+                runCatching { preferencesRepository.setMainLibraryFolder(config.localTreeUri, effectiveLocalLabel) }
+            }
+
+            val safRoot: DocumentFile? = if (effectiveLocalTreeUri.isNotBlank()) {
                 runCatching {
-                    DocumentFile.fromTreeUri(context, Uri.parse(config.localTreeUri))
+                    DocumentFile.fromTreeUri(context, Uri.parse(effectiveLocalTreeUri))
                         ?.takeIf { it.exists() && it.canWrite() }
                 }.getOrNull()
             } else null
 
-            if (config.localTreeUri.isNotBlank() && safRoot == null) {
-                error("선택한 SD카드/로컬 폴더에 쓰기 권한이 없습니다. 폴더를 다시 선택해 주세요.")
+            if (effectiveLocalTreeUri.isNotBlank() && safRoot == null) {
+                error("선택한 메인 폴더에 쓰기 권한이 없습니다. 메인 폴더를 다시 지정해 주세요.")
+            }
+
+            // Ensure all existing library book paths match the Main Folder 1:1 (no split root-prefixed folders!)
+            val effectiveMainUriObj = effectiveLocalTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            runCatching {
+                libraryRepository.normalizeAllBookFolderPathsToMainRoot(effectiveMainUriObj, effectiveLocalLabel)
             }
 
             val internalRootDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
@@ -912,7 +927,7 @@ class SftpSyncManager(
 
             // Build root-folder prefix stripper shared by Phase 2 (download) and Phase 3 (upload)
             val knownRootLabels = linkedSetOf<String>()
-            config.localFolderLabel.trim().trim('/').takeIf { it.isNotBlank() }?.let { knownRootLabels.add(it) }
+            effectiveLocalLabel.trim().trim('/').takeIf { it.isNotBlank() }?.let { knownRootLabels.add(it) }
             safRoot?.name?.trim()?.trim('/')?.takeIf { it.isNotBlank() }?.let { knownRootLabels.add(it) }
             val persistedTreeUris = runCatching {
                 context.contentResolver.persistedUriPermissions
@@ -943,7 +958,7 @@ class SftpSyncManager(
             val workers = config.parallelWorkers.coerceIn(1, 6)
 
             // Auto-deduplicate any previously double-registered entries and register newly dropped local files (parallel Rust)
-            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 병렬 확인 중 (${workers}워커)…")
+            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "메인 폴더 병렬 확인 중 (${workers}워커)…")
             val dedupedCount = runCatching { libraryRepository.deduplicateLibraryBooks() }.getOrDefault(0)
             var localBooks = libraryRepository.getAllBooksSnapshot()
             importUnregisteredLocalSyncFolder(
@@ -952,21 +967,22 @@ class SftpSyncManager(
                 existingBooks = localBooks,
                 normalizeFolder = ::normalizeSyncFolder,
                 workers = workers,
-                safTreeUri = config.localTreeUri
+                safTreeUri = effectiveLocalTreeUri
             )
             // Always refresh snapshot in case importUnregisteredLocalSyncFolder relinked a moved book
             localBooks = libraryRepository.getAllBooksSnapshot()
 
-            // Parallel single-cursor SAF scan of all library trees (reused for fast broken-URI check & auto-relink)
+            // Single-cursor SAF scan of the canonical Main Library Folder (or persisted trees if unset)
             val allLibraryTrees = linkedSetOf<Uri>()
-            if (config.localTreeUri.isNotBlank()) {
-                runCatching { allLibraryTrees.add(Uri.parse(config.localTreeUri)) }
+            if (effectiveMainUriObj != null) {
+                allLibraryTrees.add(effectiveMainUriObj)
+            } else {
+                allLibraryTrees.addAll(persistedTreeUris)
             }
-            allLibraryTrees.addAll(persistedTreeUris)
             val scannedAll = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
             val scannedUriSet = hashSetOf<String>()
             for (tUri in allLibraryTrees) {
-                runCatching { com.rebook.app.data.parser.SafFolderScanner.scanTree(context, tUri) }
+                runCatching { com.rebook.app.data.parser.SafFolderScanner.scanTree(context, tUri, includeRootNameInPath = false) }
                     .getOrDefault(emptyList())
                     .forEach { sf ->
                         if (scannedUriSet.add(sf.uri.toString())) scannedAll.add(sf)
@@ -1296,7 +1312,7 @@ class SftpSyncManager(
                         internalRootDir = internalRootDir,
                         safDirCache = safDirCache,
                         safLock = safLock,
-                        configTreeUri = config.localTreeUri
+                        configTreeUri = effectiveLocalTreeUri
                     )
                     if (movedUri != null) {
                         val newCollection = if (r.folderPath.isBlank()) "Library" else r.folderPath.substringBefore('/')
@@ -2255,17 +2271,27 @@ class SftpSyncManager(
                 return@withContext Result.success(msg)
             }
 
-            val safRoot = config.localTreeUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
+            val (prefMainUri, _) = runCatching { preferencesRepository.getMainLibraryFolder() }.getOrDefault("" to "")
+            val effLocalTreeUri = config.localTreeUri.ifBlank { prefMainUri }
+            val safRoot = effLocalTreeUri.takeIf { it.isNotBlank() }?.let { uriStr ->
                 runCatching { DocumentFile.fromTreeUri(context, Uri.parse(uriStr)) }.getOrNull()
                     ?.takeIf { it.exists() && it.canWrite() }
             }
             val internalRootDir = File(context.filesDir, "sftp_library").apply { mkdirs() }
             val safDirCache = HashMap<String, DocumentFile>()
             val safLock = Any()
+            val workers = config.parallelWorkers.coerceIn(1, 6)
 
             // Also auto-detect any unregistered books in the local/SD sync folder so healthy local copies are found
             var localBooks = libraryRepository.getAllBooksSnapshot()
-            if (importUnregisteredLocalSyncFolder(safRoot, internalRootDir, localBooks) > 0) {
+            if (importUnregisteredLocalSyncFolder(
+                    safRoot = safRoot,
+                    internalRootDir = internalRootDir,
+                    existingBooks = localBooks,
+                    workers = workers,
+                    safTreeUri = effLocalTreeUri
+                ) > 0
+            ) {
                 localBooks = libraryRepository.getAllBooksSnapshot()
             }
             val localByName = HashMap<String, BookEntity>()
@@ -2275,7 +2301,6 @@ class SftpSyncManager(
                 }
             }
 
-            val workers = config.parallelWorkers.coerceIn(1, 6)
             val total = targets.size
             val doneCount = AtomicInteger(0)
             val repairedFromLocalCount = AtomicInteger(0)

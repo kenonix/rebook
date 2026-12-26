@@ -305,23 +305,23 @@ fun SftpSyncDialog(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = tr("로컬 저장 폴더 (SD카드 지정 가능)", "Local Folder (SD Card supported)"),
+                            text = tr("메인 서재 폴더 (로컬 · 앱 · SFTP 1:1 통합)", "Main Library Folder (1:1 Local · App · SFTP)"),
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.foreground
                         )
                     }
                     Text(
                         text = if (localTreeUri.isNotBlank()) {
-                            "선택됨: ${localFolderLabel.ifBlank { "외부 폴더" }}"
+                            "지정된 메인 폴더: ${localFolderLabel.ifBlank { "외부 폴더" }}"
                         } else {
-                            tr("기본값: 앱 내부 저장소 (SD카드에 받으려면 폴더를 선택하세요)", "Default: App internal storage")
+                            tr("미지정 (앱 내부 저장소 사용 · SD카드/로컬 폴더를 지정하면 서재와 1:1 일치)", "Default: App internal storage")
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.foregroundMuted
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         RebookChip(
-                            label = tr("SD카드/폴더 선택", "Choose Folder"),
+                            label = tr("메인 폴더 선택", "Choose Main Folder"),
                             selected = localTreeUri.isNotBlank(),
                             onClick = { pickLocalFolderLauncher.launch(null) }
                         )

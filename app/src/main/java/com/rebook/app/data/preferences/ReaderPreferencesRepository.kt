@@ -100,6 +100,26 @@ class ReaderPreferencesRepository(private val context: Context) {
         val LIBRARY_FOLDER_TREE_MODE = booleanPreferencesKey("library_folder_tree_mode")
         val REMOVE_MISSING_ON_RESCAN = booleanPreferencesKey("remove_missing_on_rescan")
         val IMPORTED_FOLDER_URIS = stringSetPreferencesKey("imported_folder_uris")
+        val MAIN_LIBRARY_TREE_URI = stringPreferencesKey("main_library_tree_uri")
+        val MAIN_LIBRARY_FOLDER_LABEL = stringPreferencesKey("main_library_folder_label")
+    }
+
+    suspend fun setMainLibraryFolder(treeUri: String, label: String) {
+        val cleanUri = treeUri.trim()
+        val cleanLabel = label.trim()
+        context.dataStore.edit { prefs ->
+            prefs[Keys.MAIN_LIBRARY_TREE_URI] = cleanUri
+            prefs[Keys.MAIN_LIBRARY_FOLDER_LABEL] = cleanLabel
+            if (cleanUri.isNotBlank()) {
+                val current = prefs[Keys.IMPORTED_FOLDER_URIS].orEmpty()
+                prefs[Keys.IMPORTED_FOLDER_URIS] = current + cleanUri
+            }
+        }
+    }
+
+    suspend fun getMainLibraryFolder(): Pair<String, String> {
+        val prefs = context.dataStore.data.first()
+        return (prefs[Keys.MAIN_LIBRARY_TREE_URI] ?: "") to (prefs[Keys.MAIN_LIBRARY_FOLDER_LABEL] ?: "")
     }
 
     suspend fun addImportedFolderUri(uriString: String) {
@@ -232,7 +252,9 @@ class ReaderPreferencesRepository(private val context: Context) {
             librarySort = prefs[Keys.LIBRARY_SORT]?.let { runCatching { LibrarySort.valueOf(it) }.getOrNull() }
                 ?: LibrarySort.RECENT,
             libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true,
-            removeMissingOnRescan = prefs[Keys.REMOVE_MISSING_ON_RESCAN] ?: false
+            removeMissingOnRescan = prefs[Keys.REMOVE_MISSING_ON_RESCAN] ?: false,
+            mainLibraryTreeUri = prefs[Keys.MAIN_LIBRARY_TREE_URI] ?: "",
+            mainLibraryFolderLabel = prefs[Keys.MAIN_LIBRARY_FOLDER_LABEL] ?: ""
         )
     }
 
@@ -312,7 +334,9 @@ class ReaderPreferencesRepository(private val context: Context) {
                 librarySort = prefs[Keys.LIBRARY_SORT]?.let { runCatching { LibrarySort.valueOf(it) }.getOrNull() }
                     ?: LibrarySort.RECENT,
                 libraryFolderTreeMode = prefs[Keys.LIBRARY_FOLDER_TREE_MODE] ?: true,
-            removeMissingOnRescan = prefs[Keys.REMOVE_MISSING_ON_RESCAN] ?: false
+            removeMissingOnRescan = prefs[Keys.REMOVE_MISSING_ON_RESCAN] ?: false,
+            mainLibraryTreeUri = prefs[Keys.MAIN_LIBRARY_TREE_URI] ?: "",
+            mainLibraryFolderLabel = prefs[Keys.MAIN_LIBRARY_FOLDER_LABEL] ?: ""
             )
             val updated = transform(current)
             prefs[Keys.APP_THEME_MODE] = updated.appThemeMode.name
@@ -383,6 +407,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.LIBRARY_SORT] = updated.librarySort.name
             prefs[Keys.LIBRARY_FOLDER_TREE_MODE] = updated.libraryFolderTreeMode
             prefs[Keys.REMOVE_MISSING_ON_RESCAN] = updated.removeMissingOnRescan
+            prefs[Keys.MAIN_LIBRARY_TREE_URI] = updated.mainLibraryTreeUri
+            prefs[Keys.MAIN_LIBRARY_FOLDER_LABEL] = updated.mainLibraryFolderLabel
         }
     }
 }

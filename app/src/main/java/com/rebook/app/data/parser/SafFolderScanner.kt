@@ -28,13 +28,17 @@ object SafFolderScanner {
         DocumentsContract.Document.COLUMN_SIZE
     )
 
-    fun scanTree(context: Context, treeUri: Uri): List<ScannedBookFile> {
+    fun scanTree(
+        context: Context,
+        treeUri: Uri,
+        includeRootNameInPath: Boolean = false
+    ): List<ScannedBookFile> {
         val resolver = context.contentResolver
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val rootName = resolveRootDisplayName(context, treeUri, rootDocId)
         val results = ArrayList<ScannedBookFile>(256)
         val queue = ArrayDeque<Pair<String, String>>()
-        queue.add(rootDocId to rootName)
+        queue.add(rootDocId to (if (includeRootNameInPath) rootName else ""))
 
         while (queue.isNotEmpty()) {
             val (parentDocId, parentPath) = queue.removeFirst()
@@ -69,7 +73,7 @@ object SafFolderScanner {
                                 displayName = name,
                                 sizeBytes = size,
                                 format = format,
-                                folderName = parentPath.substringAfterLast('/').ifBlank { rootName },
+                                folderName = parentPath.substringAfterLast('/').ifBlank { "Library" },
                                 relativeFolderPath = parentPath
                             )
                         )
@@ -78,6 +82,35 @@ object SafFolderScanner {
             }
         }
         return results
+    }
+
+    fun resolveTreeDisplayName(context: Context, treeUri: Uri): String {
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrDefault("")
+        return if (rootDocId.isNotBlank()) {
+            resolveRootDisplayName(context, treeUri, rootDocId)
+        } else {
+            treeUri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')?.ifBlank { "Library" } ?: "Library"
+        }
+    }
+
+    /**
+     * Resolves the exact relative subfolder path of [docUri] inside [treeUri] (without the tree's root name).
+     * Returns `""` for files directly in the tree root, `"A/B"` for files in `<root>/A/B/book.epub`,
+     * or `null` if [docUri] is not inside [treeUri].
+     */
+    fun resolveRelativeFolderInTree(treeUri: Uri, docUri: Uri): String? {
+        return runCatching {
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri).trimEnd('/')
+            val docId = DocumentsContract.getDocumentId(docUri)
+            val remainder = when {
+                treeDocId.endsWith(":") && docId.startsWith(treeDocId) -> docId.removePrefix(treeDocId)
+                docId.startsWith("$treeDocId/") -> docId.removePrefix("$treeDocId/")
+                else -> return@runCatching null
+            }.trimStart('/')
+            if (remainder.isBlank()) ""
+            else if ('/' in remainder) remainder.substringBeforeLast('/').trim('/')
+            else ""
+        }.getOrNull()
     }
 
     private fun resolveRootDisplayName(context: Context, treeUri: Uri, rootDocId: String): String {

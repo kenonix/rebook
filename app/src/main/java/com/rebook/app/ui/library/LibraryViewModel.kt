@@ -47,7 +47,9 @@ data class LibraryUiState(
     val searchQuery: String = "",
     val isImporting: Boolean = false,
     val folderImportProgress: FolderImportProgress? = null,
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val mainLibraryTreeUri: String = "",
+    val mainLibraryFolderLabel: String = ""
 )
 
 class LibraryViewModel(
@@ -111,14 +113,34 @@ class LibraryViewModel(
     private val isImportingFlow = MutableStateFlow(false)
     private val folderImportFlow = MutableStateFlow<FolderImportProgress?>(null)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
+    private val mainFolderFlow = MutableStateFlow("" to "")
 
     init {
         viewModelScope.launch {
             repository.ensureSeeded()
             _removedMissingHistory.value = repository.loadRemovedMissingHistory()
             val sftpCfg = sftpConfigRepository.getConfig()
+            val (savedMainUri, savedMainLabel) = preferences.getMainLibraryFolder()
+            val effectiveMainUri = savedMainUri.ifBlank { sftpCfg.localTreeUri }
+            val effectiveMainLabel = savedMainLabel.ifBlank { sftpCfg.localFolderLabel }
+            if (effectiveMainUri.isNotBlank()) {
+                if (savedMainUri.isBlank()) {
+                    preferences.setMainLibraryFolder(effectiveMainUri, effectiveMainLabel)
+                }
+                if (sftpCfg.localTreeUri.isBlank()) {
+                    sftpConfigRepository.saveConfig(
+                        sftpCfg.copy(localTreeUri = effectiveMainUri, localFolderLabel = effectiveMainLabel)
+                    )
+                }
+                runCatching {
+                    repository.normalizeAllBookFolderPathsToMainRoot(Uri.parse(effectiveMainUri), effectiveMainLabel)
+                }
+            }
             if (sftpCfg.autoSyncOnStart && sftpCfg.isConfigured) {
-                sftpSyncManager.syncNow(sftpCfg).onSuccess { summary ->
+                val syncedCfg = if (sftpCfg.localTreeUri.isBlank() && effectiveMainUri.isNotBlank()) {
+                    sftpCfg.copy(localTreeUri = effectiveMainUri, localFolderLabel = effectiveMainLabel)
+                } else sftpCfg
+                sftpSyncManager.syncNow(syncedCfg).onSuccess { summary ->
                     statusMessageFlow.value = "SFTP 자동 동기화: ${summary.toKoreanSummary()}"
                 }
             }
@@ -130,6 +152,7 @@ class LibraryViewModel(
                 sortFlow.value = s.librarySort
                 isFolderTreeModeFlow.value = s.libraryFolderTreeMode
                 _removeMissingOnRescan.value = s.removeMissingOnRescan
+                mainFolderFlow.value = s.mainLibraryTreeUri to s.mainLibraryFolderLabel
             }
         }
     }
@@ -163,9 +186,11 @@ class LibraryViewModel(
             statusMessageFlow
         ) { path, q, imp, fp, msg ->
             ImportExtra(path, q, imp, fp, msg)
-        }
-    ) { booksAndFolders, opts, extra ->
+        },
+        mainFolderFlow
+    ) { booksAndFolders, opts, extra, mainFolder ->
         val (books, folderSettings) = booksAndFolders
+        val (mainTreeUri, mainFolderLabel) = mainFolder
         val continueBook = books
             .filter { it.lastReadAt > 0L && !it.isCompleted }
             .maxByOrNull { it.lastReadAt }
@@ -225,7 +250,9 @@ class LibraryViewModel(
             searchQuery = extra.query,
             isImporting = extra.isImporting,
             folderImportProgress = extra.folderProgress,
-            statusMessage = extra.statusMessage
+            statusMessage = extra.statusMessage,
+            mainLibraryTreeUri = mainTreeUri,
+            mainLibraryFolderLabel = mainFolderLabel
         )
     }.stateIn(
         scope = viewModelScope,
@@ -368,8 +395,10 @@ class LibraryViewModel(
     fun moveBooksToFolder(bookIds: Set<Long>, targetFolderPath: String) {
         if (bookIds.isEmpty()) return
         viewModelScope.launch {
-            repository.moveBooksToFolder(bookIds, targetFolderPath)
-            val destLabel = targetFolderPath.trim().trim('/').ifBlank { "내 서재 (라이브러리)" }
+            val mainUri = mainFolderFlow.value.first
+            repository.moveBooksToFolder(bookIds, targetFolderPath, mainLibraryTreeUri = mainUri)
+            val rootName = mainFolderFlow.value.second.ifBlank { "메인 서재" }
+            val destLabel = targetFolderPath.trim().trim('/').ifBlank { rootName }
             statusMessageFlow.value = "${bookIds.size}권을 '$destLabel'(으)로 이동했습니다"
         }
     }
@@ -378,7 +407,7 @@ class LibraryViewModel(
         viewModelScope.launch {
             isImportingFlow.value = true
             statusMessageFlow.value = null
-            repository.importBook(uri)
+            repository.importBook(uri, mainLibraryTreeUri = mainFolderFlow.value.first)
                 .onSuccess { newId ->
                     statusMessageFlow.value = "Imported successfully"
                     onImported(newId)
@@ -390,29 +419,40 @@ class LibraryViewModel(
         }
     }
 
+    /**
+     * Designates the chosen device folder as the unified Main Library Folder across the entire app
+     * (Library folder tree, Rescan, Integrity Check, SFTP Sync, and in-app Move), normalizes all
+     * existing book paths to match 1:1 with the physical folder, and indexes all books inside it.
+     */
     fun importFolder(treeUri: Uri) {
         viewModelScope.launch {
             isImportingFlow.value = true
             statusMessageFlow.value = null
-            preferences.addImportedFolderUri(treeUri.toString())
+            val uriStr = treeUri.toString()
+            val label = repository.resolveFolderDisplayName(treeUri)
+            preferences.setMainLibraryFolder(uriStr, label)
+            val sftpCfg = sftpConfigRepository.getConfig()
+            if (sftpCfg.localTreeUri != uriStr || sftpCfg.localFolderLabel != label) {
+                sftpConfigRepository.saveConfig(sftpCfg.copy(localTreeUri = uriStr, localFolderLabel = label))
+            }
             repository.importFolder(treeUri).collect { progress ->
                 folderImportFlow.value = progress
                 if (progress.isFinished) {
                     isImportingFlow.value = false
                     folderImportFlow.value = null
-                    if (progress.newlyIndexedCount > 0) {
-                        isFolderTreeModeFlow.value = true
-                        currentFolderPathFlow.value = ""
-                    }
+                    isFolderTreeModeFlow.value = true
+                    currentFolderPathFlow.value = ""
                     val relinkPart = if (progress.relinkedCount > 0) {
                         " · 위치 재연결 ${progress.relinkedCount}권"
                     } else ""
                     statusMessageFlow.value = when {
-                        progress.totalDiscovered == 0 -> "EPUB, PDF, TXT, Markdown 파일을 찾지 못했습니다"
+                        progress.totalDiscovered == 0 -> "메인 폴더 '$label'에서 책 파일을 찾지 못했습니다"
                         progress.newlyIndexedCount == 0 && progress.relinkedCount > 0 ->
-                            "총 ${progress.totalDiscovered}권 확인$relinkPart"
-                        progress.newlyIndexedCount == 0 -> "총 ${progress.totalDiscovered}권 모두 이미 등록되어 있습니다"
-                        else -> "${progress.newlyIndexedCount}권 새로 추가됨 (${progress.skippedDuplicates}권 중복 건너뜀)$relinkPart"
+                            "메인 폴더 '$label' 지정 완료: 총 ${progress.totalDiscovered}권 확인$relinkPart"
+                        progress.newlyIndexedCount == 0 ->
+                            "메인 폴더 '$label' 지정 완료: 총 ${progress.totalDiscovered}권 (폴더 구조 1:1 통합)"
+                        else ->
+                            "메인 폴더 '$label' 지정 완료: ${progress.newlyIndexedCount}권 새로 추가됨 (${progress.skippedDuplicates}권 기존 유지)$relinkPart"
                     }
                 }
             }
@@ -432,13 +472,20 @@ class LibraryViewModel(
             if (isImportingFlow.value) return@launch
             isImportingFlow.value = true
             val removeMissing = _removeMissingOnRescan.value
+            val (mainUri, mainLabel) = preferences.getMainLibraryFolder()
+            val targetName = mainLabel.ifBlank { "기존 폴더" }
             statusMessageFlow.value = if (removeMissing) {
-                "기존 폴더 다시 스캔 및 없는 파일 정리 중…"
+                "'$targetName' 다시 스캔 및 없는 파일 정리 중…"
             } else {
-                "기존 폴더 다시 스캔 중…"
+                "'$targetName' 다시 스캔 중…"
             }
             val savedUris = preferences.getImportedFolderUris()
-            repository.rescanLoadedFolders(savedUris, removeMissingFiles = removeMissing).collect { progress ->
+            repository.rescanLoadedFolders(
+                savedFolderUris = savedUris,
+                removeMissingFiles = removeMissing,
+                mainLibraryTreeUri = mainUri,
+                mainLibraryFolderLabel = mainLabel
+            ).collect { progress ->
                 folderImportFlow.value = progress
                 if (progress.isFinished) {
                     isImportingFlow.value = false
@@ -525,6 +572,15 @@ class LibraryViewModel(
     fun saveSftpConfig(config: SftpConfig) {
         viewModelScope.launch {
             sftpConfigRepository.saveConfig(config)
+            if (config.localTreeUri.isNotBlank()) {
+                val label = config.localFolderLabel.ifBlank {
+                    runCatching { repository.resolveFolderDisplayName(Uri.parse(config.localTreeUri)) }.getOrDefault("Library")
+                }
+                preferences.setMainLibraryFolder(config.localTreeUri, label)
+                runCatching {
+                    repository.normalizeAllBookFolderPathsToMainRoot(Uri.parse(config.localTreeUri), label)
+                }
+            }
         }
     }
 
@@ -544,6 +600,12 @@ class LibraryViewModel(
     fun syncSftpNow(config: SftpConfig) {
         viewModelScope.launch {
             sftpConfigRepository.saveConfig(config)
+            if (config.localTreeUri.isNotBlank()) {
+                val label = config.localFolderLabel.ifBlank {
+                    runCatching { repository.resolveFolderDisplayName(Uri.parse(config.localTreeUri)) }.getOrDefault("Library")
+                }
+                preferences.setMainLibraryFolder(config.localTreeUri, label)
+            }
             _sftpTestMessage.value = null
             val res = sftpSyncManager.syncNow(config)
             res.onSuccess { summary ->
