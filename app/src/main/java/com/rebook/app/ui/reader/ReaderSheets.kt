@@ -465,6 +465,9 @@ fun TypographySettingsSheet(
                                     rowPresets.forEach { preset ->
                                         val isSel = settings.customBackgroundHex == preset.backgroundHex &&
                                             settings.customTextColorHex == preset.textHex
+                                        val typoSummary = preset.typography?.shortSummary(
+                                            isEnglish = settings.appLanguage == AppLanguage.EN
+                                        ).orEmpty()
                                         Row(
                                             modifier = Modifier
                                                 .weight(1f)
@@ -476,24 +479,38 @@ fun TypographySettingsSheet(
                                                     RoundedCornerShape(8.dp)
                                                 )
                                                 .clickable {
-                                                    onUpdateSettings {
-                                                        it.copy(
+                                                    onUpdateSettings { current ->
+                                                        val withColors = current.copy(
                                                             customBackgroundHex = preset.backgroundHex,
                                                             customTextColorHex = preset.textHex
                                                         )
+                                                        preset.typography?.applyTo(withColors) { fileName ->
+                                                            com.rebook.app.reader.CustomFontManager.resolveInstalledFontByFileName(context, fileName)
+                                                        } ?: withColors
                                                     }
                                                 }
                                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            Text(
-                                                text = preset.name,
-                                                color = Color(preset.textHex),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                            Column(modifier = Modifier.weight(1f).padding(end = 4.dp)) {
+                                                Text(
+                                                    text = preset.name,
+                                                    color = Color(preset.textHex),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (typoSummary.isNotBlank()) {
+                                                    Text(
+                                                        text = typoSummary,
+                                                        color = Color(preset.textHex).copy(alpha = 0.72f),
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
                                             Icon(
                                                 imageVector = Icons.Outlined.Close,
                                                 contentDescription = "Delete",
@@ -519,6 +536,7 @@ fun TypographySettingsSheet(
                     isAppTheme = false,
                     initialBgHex = effectiveBgHex,
                     initialTextHex = effectiveInkHex,
+                    currentSettings = settings,
                     onSave = { preset -> onSaveCustomReaderTheme(preset) },
                     onDismiss = { showReaderThemeCreator = false }
                 )

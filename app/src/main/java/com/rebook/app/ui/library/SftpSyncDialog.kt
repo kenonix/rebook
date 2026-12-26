@@ -89,6 +89,7 @@ fun SftpSyncDialog(
     var syncDownload by remember(initialConfig.syncDownload) { mutableStateOf(initialConfig.syncDownload) }
     var syncUpload by remember(initialConfig.syncUpload) { mutableStateOf(initialConfig.syncUpload) }
     var syncProgressAndNotes by remember(initialConfig.syncProgressAndNotes) { mutableStateOf(initialConfig.syncProgressAndNotes) }
+    var syncReaderSettings by remember(initialConfig.syncReaderSettings) { mutableStateOf(initialConfig.syncReaderSettings) }
     var autoSyncOnStart by remember(initialConfig.autoSyncOnStart) { mutableStateOf(initialConfig.autoSyncOnStart) }
 
     // Pick local SD card / external folder via SAF with persistent R/W permission
@@ -142,6 +143,7 @@ fun SftpSyncDialog(
         syncDownload = syncDownload,
         syncUpload = syncUpload,
         syncProgressAndNotes = syncProgressAndNotes,
+        syncReaderSettings = syncReaderSettings,
         autoSyncOnStart = autoSyncOnStart
     )
 
@@ -379,6 +381,11 @@ fun SftpSyncDialog(
                     label = tr("읽기 위치·하이라이트·포스트잇 병합", "Merge progress, highlights & notes"),
                     checked = syncProgressAndNotes,
                     onCheckedChange = { syncProgressAndNotes = it }
+                )
+                SyncOptionRow(
+                    label = tr("책 내부 설정(자간·줄간격·여백·글꼴·커스텀 테마) 동기화", "Sync reader settings (spacing, margins, font, custom themes)"),
+                    checked = syncReaderSettings,
+                    onCheckedChange = { syncReaderSettings = it }
                 )
                 SyncOptionRow(
                     label = tr("앱 시작 시 자동 동기화", "Auto-sync on app launch"),

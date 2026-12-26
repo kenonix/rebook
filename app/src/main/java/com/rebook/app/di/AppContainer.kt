@@ -37,11 +37,14 @@ class AppContainer(context: Context) {
     val ttsController: TtsController by lazy { TtsController(appContext) }
 
     init {
-        // Automatically sync reading sessions & daily reading goal over SFTP whenever updated (if configured)
+        // Automatically sync reading sessions, daily reading goal & reader typography settings over SFTP whenever updated
         libraryRepository.onReadingSessionRecorded = {
             sftpSyncManager.scheduleAutoActivitySync()
         }
         preferencesRepository.onDailyGoalUpdated = {
+            sftpSyncManager.scheduleAutoActivitySync()
+        }
+        preferencesRepository.onReaderSettingsUpdated = {
             sftpSyncManager.scheduleAutoActivitySync()
         }
     }

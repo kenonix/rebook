@@ -155,11 +155,14 @@ class ReaderViewModel(
     fun saveCustomReaderTheme(preset: CustomThemePreset) {
         viewModelScope.launch {
             preferences.saveCustomTheme(preset.copy(isAppTheme = false))
-            preferences.updateSettings {
-                it.copy(
+            preferences.updateSettings { current ->
+                val withColors = current.copy(
                     customBackgroundHex = preset.backgroundHex,
                     customTextColorHex = preset.textHex
                 )
+                preset.typography?.applyTo(withColors) { fileName ->
+                    preferences.resolveCustomFontByFileName(fileName)
+                } ?: withColors
             }
         }
     }

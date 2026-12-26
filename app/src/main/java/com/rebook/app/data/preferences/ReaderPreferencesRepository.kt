@@ -95,6 +95,7 @@ class ReaderPreferencesRepository(private val context: Context) {
         val TTS_PITCH = floatPreferencesKey("tts_pitch")
         val DAILY_GOAL_MINUTES = intPreferencesKey("daily_goal_minutes")
         val DAILY_GOAL_UPDATED_AT = longPreferencesKey("daily_goal_updated_at")
+        val READER_SETTINGS_UPDATED_AT = longPreferencesKey("reader_settings_updated_at")
         val LIBRARY_LAYOUT = stringPreferencesKey("library_layout")
         val LIBRARY_DENSITY = stringPreferencesKey("library_density")
         val LIBRARY_SORT = stringPreferencesKey("library_sort")
@@ -107,6 +108,43 @@ class ReaderPreferencesRepository(private val context: Context) {
 
     @Volatile
     var onDailyGoalUpdated: (() -> Unit)? = null
+
+    @Volatile
+    var onReaderSettingsUpdated: (() -> Unit)? = null
+
+    fun resolveCustomFontByFileName(fileName: String?): String? =
+        com.rebook.app.reader.CustomFontManager.resolveInstalledFontByFileName(context, fileName)
+
+    suspend fun getReaderSettingsWithTimestamp(): Pair<ReaderSettings, Long> {
+        val prefs = context.dataStore.data.first()
+        val settings = settingsFlow.first()
+        val updatedAt = prefs[Keys.READER_SETTINGS_UPDATED_AT] ?: 0L
+        return settings to updatedAt
+    }
+
+    suspend fun applySyncedReaderSettings(
+        synced: ReaderSettings,
+        updatedAt: Long
+    ) {
+        updateSettingsInternal(
+            transform = { synced },
+            explicitReaderSettingsUpdatedAt = updatedAt,
+            fromSync = true
+        )
+    }
+
+    suspend fun getCustomThemesSnapshot(isAppTheme: Boolean): List<CustomThemePreset> {
+        val key = if (isAppTheme) Keys.CUSTOM_APP_THEMES_JSON else Keys.CUSTOM_READER_THEMES_JSON
+        val raw = context.dataStore.data.first()[key].orEmpty()
+        return CustomThemeCodec.decodeList(raw, defaultIsAppTheme = isAppTheme)
+    }
+
+    suspend fun replaceCustomThemesFromSync(presets: List<CustomThemePreset>, isAppTheme: Boolean) {
+        val key = if (isAppTheme) Keys.CUSTOM_APP_THEMES_JSON else Keys.CUSTOM_READER_THEMES_JSON
+        context.dataStore.edit { prefs ->
+            prefs[key] = CustomThemeCodec.encodeList(presets)
+        }
+    }
 
     suspend fun getDailyGoalWithTimestamp(): Pair<Int, Long> {
         val prefs = context.dataStore.data.first()
@@ -169,12 +207,14 @@ class ReaderPreferencesRepository(private val context: Context) {
 
     suspend fun saveCustomTheme(preset: CustomThemePreset) {
         val key = if (preset.isAppTheme) Keys.CUSTOM_APP_THEMES_JSON else Keys.CUSTOM_READER_THEMES_JSON
+        val stamped = preset.copy(updatedAt = System.currentTimeMillis())
         context.dataStore.edit { prefs ->
             val list = CustomThemeCodec.decodeList(prefs[key].orEmpty(), preset.isAppTheme).toMutableList()
-            val idx = list.indexOfFirst { it.id == preset.id || it.name.equals(preset.name, ignoreCase = true) }
-            if (idx >= 0) list[idx] = preset else list.add(preset)
+            val idx = list.indexOfFirst { it.id == stamped.id || it.name.equals(stamped.name, ignoreCase = true) }
+            if (idx >= 0) list[idx] = stamped else list.add(stamped)
             prefs[key] = CustomThemeCodec.encodeList(list)
         }
+        onReaderSettingsUpdated?.invoke()
     }
 
     suspend fun deleteCustomTheme(id: String, isAppTheme: Boolean) {
@@ -186,10 +226,13 @@ class ReaderPreferencesRepository(private val context: Context) {
                 prefs.remove(Keys.ACTIVE_CUSTOM_APP_THEME_ID)
             }
         }
+        onReaderSettingsUpdated?.invoke()
     }
 
     suspend fun importCustomThemes(json: String, isAppTheme: Boolean): Int {
-        val parsed = CustomThemeCodec.decodeList(json, isAppTheme).map { it.copy(isAppTheme = isAppTheme) }
+        val parsed = CustomThemeCodec.decodeList(json, isAppTheme).map {
+            it.copy(isAppTheme = isAppTheme, updatedAt = System.currentTimeMillis())
+        }
         if (parsed.isEmpty()) return 0
         val key = if (isAppTheme) Keys.CUSTOM_APP_THEMES_JSON else Keys.CUSTOM_READER_THEMES_JSON
         context.dataStore.edit { prefs ->
@@ -200,6 +243,7 @@ class ReaderPreferencesRepository(private val context: Context) {
             }
             prefs[key] = CustomThemeCodec.encodeList(list)
         }
+        onReaderSettingsUpdated?.invoke()
         return parsed.size
     }
 
@@ -285,6 +329,53 @@ class ReaderPreferencesRepository(private val context: Context) {
     }
 
     suspend fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
+        updateSettingsInternal(transform = transform, explicitReaderSettingsUpdatedAt = null, fromSync = false)
+    }
+
+    private fun hasSyncableReaderSettingChanged(a: ReaderSettings, b: ReaderSettings): Boolean {
+        return a.readerTheme != b.readerTheme ||
+            a.fontFamily != b.fontFamily ||
+            a.customFontPath != b.customFontPath ||
+            a.fontSizeSp != b.fontSizeSp ||
+            a.letterSpacingSp != b.letterSpacingSp ||
+            a.lineHeightMultiplier != b.lineHeightMultiplier ||
+            a.paragraphSpacingDp != b.paragraphSpacingDp ||
+            a.horizontalMarginDp != b.horizontalMarginDp ||
+            a.verticalMarginDp != b.verticalMarginDp ||
+            a.marginLeftDp != b.marginLeftDp ||
+            a.marginRightDp != b.marginRightDp ||
+            a.marginTopDp != b.marginTopDp ||
+            a.marginBottomDp != b.marginBottomDp ||
+            a.customBackgroundHex != b.customBackgroundHex ||
+            a.customTextColorHex != b.customTextColorHex ||
+            a.readingMode != b.readingMode ||
+            a.pageTurnDirection != b.pageTurnDirection ||
+            a.splitLongParagraphsInPaged != b.splitLongParagraphsInPaged ||
+            a.epubColumnsPerScreen != b.epubColumnsPerScreen ||
+            a.epubCenterEachColumn != b.epubCenterEachColumn ||
+            a.epubOriginalCssMode != b.epubOriginalCssMode ||
+            a.textAlignMode != b.textAlignMode ||
+            a.textBold != b.textBold ||
+            a.textItalic != b.textItalic ||
+            a.textUnderline != b.textUnderline ||
+            a.textShadow != b.textShadow ||
+            a.textAntiAlias != b.textAntiAlias ||
+            a.breakByCharacter != b.breakByCharacter ||
+            a.tightSpacing != b.tightSpacing ||
+            a.verticalAlignMode != b.verticalAlignMode ||
+            a.verticalTextMode != b.verticalTextMode ||
+            a.readingLineMode != b.readingLineMode ||
+            a.warmthAlpha != b.warmthAlpha ||
+            a.bionicReading != b.bionicReading ||
+            a.focusMode != b.focusMode
+    }
+
+    private suspend fun updateSettingsInternal(
+        transform: (ReaderSettings) -> ReaderSettings,
+        explicitReaderSettingsUpdatedAt: Long?,
+        fromSync: Boolean
+    ) {
+        var readerTypographyChanged = false
         context.dataStore.edit { prefs ->
             val current = ReaderSettings(
                 appThemeMode = prefs[Keys.APP_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
@@ -435,6 +526,15 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.REMOVE_MISSING_ON_RESCAN] = updated.removeMissingOnRescan
             prefs[Keys.MAIN_LIBRARY_TREE_URI] = updated.mainLibraryTreeUri
             prefs[Keys.MAIN_LIBRARY_FOLDER_LABEL] = updated.mainLibraryFolderLabel
+            if (explicitReaderSettingsUpdatedAt != null) {
+                prefs[Keys.READER_SETTINGS_UPDATED_AT] = explicitReaderSettingsUpdatedAt
+            } else if (!fromSync && hasSyncableReaderSettingChanged(current, updated)) {
+                prefs[Keys.READER_SETTINGS_UPDATED_AT] = System.currentTimeMillis()
+                readerTypographyChanged = true
+            }
+        }
+        if (!fromSync && readerTypographyChanged) {
+            onReaderSettingsUpdated?.invoke()
         }
     }
 }

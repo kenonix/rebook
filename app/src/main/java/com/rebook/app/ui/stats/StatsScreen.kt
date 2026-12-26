@@ -46,7 +46,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
@@ -176,6 +178,34 @@ fun StatsScreen(
                                 colors.foregroundMuted
                             }
                         )
+                        RebookDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { viewModel.setSyncReaderSettings(!state.syncReaderSettings) },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = tr("책 내부 설정 동기화 (자간·여백·글꼴·테마)", "Sync Reader Settings (Spacing·Font·Themes)"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.foreground
+                                )
+                                Text(
+                                    text = tr(
+                                        "자간, 줄 간격, 글자 크기, 여백, 커스텀 테마를 SFTP로 함께 동기화합니다",
+                                        "Sync letter spacing, line height, font size, margins & custom themes over SFTP"
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.foregroundSubtle
+                                )
+                            }
+                            Switch(
+                                checked = state.syncReaderSettings,
+                                onCheckedChange = { viewModel.setSyncReaderSettings(it) }
+                            )
+                        }
                     }
                 }
             }
@@ -377,6 +407,9 @@ fun StatsScreen(
                                         ) {
                                             rowPresets.forEach { preset ->
                                                 val isSel = state.activeCustomAppThemeId == preset.id
+                                                val typoSummary = preset.typography?.shortSummary(
+                                                    isEnglish = state.appLanguage == AppLanguage.EN
+                                                ).orEmpty()
                                                 Row(
                                                     modifier = Modifier
                                                         .weight(1f)
@@ -392,12 +425,24 @@ fun StatsScreen(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.SpaceBetween
                                                 ) {
-                                                    Text(
-                                                        text = preset.name,
-                                                        color = Color(preset.textHex),
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        maxLines = 1
-                                                    )
+                                                    Column(modifier = Modifier.weight(1f).padding(end = 4.dp)) {
+                                                        Text(
+                                                            text = preset.name,
+                                                            color = Color(preset.textHex),
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        if (typoSummary.isNotBlank()) {
+                                                            Text(
+                                                                text = typoSummary,
+                                                                color = Color(preset.textHex).copy(alpha = 0.72f),
+                                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    }
                                                     Icon(
                                                         imageVector = Icons.Outlined.Close,
                                                         contentDescription = "Delete",
@@ -536,6 +581,7 @@ fun StatsScreen(
             initialBgHex = colors.canvas.toArgb().toLong() and 0xFFFFFFFFL,
             initialTextHex = colors.foreground.toArgb().toLong() and 0xFFFFFFFFL,
             initialAccentHex = colors.accentPrimary.toArgb().toLong() and 0xFFFFFFFFL,
+            currentSettings = state.readerSettings,
             onSave = { preset -> viewModel.saveCustomAppTheme(preset) },
             onDismiss = { showAppThemeCreator = false }
         )

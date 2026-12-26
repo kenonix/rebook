@@ -29,6 +29,7 @@ data class SftpConfig(
     val syncDownload: Boolean = true,
     val syncUpload: Boolean = true,
     val syncProgressAndNotes: Boolean = true,
+    val syncReaderSettings: Boolean = true,
     val autoSyncOnStart: Boolean = false,
     val lastSyncedAt: Long = 0L,
     val lastSyncSummary: String = ""
@@ -57,6 +58,7 @@ class SftpConfigRepository(private val context: Context) {
         val SYNC_DOWNLOAD = booleanPreferencesKey("sftp_sync_download")
         val SYNC_UPLOAD = booleanPreferencesKey("sftp_sync_upload")
         val SYNC_PROGRESS_NOTES = booleanPreferencesKey("sftp_sync_progress_notes")
+        val SYNC_READER_SETTINGS = booleanPreferencesKey("sftp_sync_reader_settings")
         val AUTO_SYNC_ON_START = booleanPreferencesKey("sftp_auto_sync_on_start")
         val LAST_SYNCED_AT = longPreferencesKey("sftp_last_synced_at")
         val LAST_SYNC_SUMMARY = stringPreferencesKey("sftp_last_sync_summary")
@@ -79,6 +81,7 @@ class SftpConfigRepository(private val context: Context) {
             syncDownload = p[Keys.SYNC_DOWNLOAD] ?: true,
             syncUpload = p[Keys.SYNC_UPLOAD] ?: true,
             syncProgressAndNotes = p[Keys.SYNC_PROGRESS_NOTES] ?: true,
+            syncReaderSettings = p[Keys.SYNC_READER_SETTINGS] ?: true,
             autoSyncOnStart = p[Keys.AUTO_SYNC_ON_START] ?: false,
             lastSyncedAt = p[Keys.LAST_SYNCED_AT] ?: 0L,
             lastSyncSummary = p[Keys.LAST_SYNC_SUMMARY] ?: ""
@@ -86,6 +89,12 @@ class SftpConfigRepository(private val context: Context) {
     }
 
     suspend fun getConfig(): SftpConfig = configFlow.first()
+
+    suspend fun setSyncReaderSettings(enabled: Boolean) {
+        context.sftpDataStore.edit { p ->
+            p[Keys.SYNC_READER_SETTINGS] = enabled
+        }
+    }
 
     suspend fun saveConfig(config: SftpConfig) {
         context.sftpDataStore.edit { p ->
@@ -104,6 +113,7 @@ class SftpConfigRepository(private val context: Context) {
             p[Keys.SYNC_DOWNLOAD] = config.syncDownload
             p[Keys.SYNC_UPLOAD] = config.syncUpload
             p[Keys.SYNC_PROGRESS_NOTES] = config.syncProgressAndNotes
+            p[Keys.SYNC_READER_SETTINGS] = config.syncReaderSettings
             p[Keys.AUTO_SYNC_ON_START] = config.autoSyncOnStart
         }
     }

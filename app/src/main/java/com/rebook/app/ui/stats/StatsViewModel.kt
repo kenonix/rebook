@@ -12,6 +12,7 @@ import com.rebook.app.domain.model.AppLanguage
 import com.rebook.app.domain.model.AppThemeMode
 import com.rebook.app.domain.model.CustomThemePreset
 import com.rebook.app.domain.model.PageTurnDirection
+import com.rebook.app.domain.model.ReaderSettings
 import com.rebook.app.domain.model.ReadingSession
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +46,8 @@ data class StatsUiState(
     val pageTurnDirection: PageTurnDirection = PageTurnDirection.LTR,
     val removeMissingOnRescan: Boolean = false,
     val isSftpConfigured: Boolean = false,
+    val syncReaderSettings: Boolean = true,
+    val readerSettings: ReaderSettings = ReaderSettings(),
     val activitySyncStatus: ActivitySyncStatus = ActivitySyncStatus()
 )
 
@@ -109,6 +112,8 @@ class StatsViewModel(
             pageTurnDirection = settings.pageTurnDirection,
             removeMissingOnRescan = settings.removeMissingOnRescan,
             isSftpConfigured = sftpConfig.isConfigured,
+            syncReaderSettings = sftpConfig.syncReaderSettings,
+            readerSettings = settings,
             activitySyncStatus = activitySync
         )
     }.stateIn(
@@ -129,6 +134,15 @@ class StatsViewModel(
         }
     }
 
+    fun setSyncReaderSettings(enabled: Boolean) {
+        viewModelScope.launch {
+            sftpConfigRepository.setSyncReaderSettings(enabled)
+            if (enabled) {
+                sftpSyncManager.scheduleAutoActivitySync(immediate = true)
+            }
+        }
+    }
+
     fun setAppTheme(mode: AppThemeMode) {
         viewModelScope.launch {
             preferences.updateSettings { it.copy(appThemeMode = mode, activeCustomAppThemeId = null) }
@@ -137,14 +151,25 @@ class StatsViewModel(
 
     fun selectCustomAppTheme(id: String) {
         viewModelScope.launch {
-            preferences.updateSettings { it.copy(activeCustomAppThemeId = id) }
+            val preset = preferences.getCustomThemesSnapshot(isAppTheme = true).firstOrNull { it.id == id }
+            preferences.updateSettings { current ->
+                val base = current.copy(activeCustomAppThemeId = id)
+                preset?.typography?.applyTo(base) { fileName ->
+                    preferences.resolveCustomFontByFileName(fileName)
+                } ?: base
+            }
         }
     }
 
     fun saveCustomAppTheme(preset: CustomThemePreset) {
         viewModelScope.launch {
             preferences.saveCustomTheme(preset.copy(isAppTheme = true))
-            preferences.updateSettings { it.copy(activeCustomAppThemeId = preset.id) }
+            preferences.updateSettings { current ->
+                val base = current.copy(activeCustomAppThemeId = preset.id)
+                preset.typography?.applyTo(base) { fileName ->
+                    preferences.resolveCustomFontByFileName(fileName)
+                } ?: base
+            }
         }
     }
 

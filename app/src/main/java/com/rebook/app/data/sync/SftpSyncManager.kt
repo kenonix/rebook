@@ -19,6 +19,15 @@ import com.rebook.app.data.local.entity.ReadingSessionEntity
 import com.rebook.app.data.local.entity.SyncBaselineEntity
 import com.rebook.app.data.preferences.ReaderPreferencesRepository
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.domain.model.CustomThemeCodec
+import com.rebook.app.domain.model.CustomThemePreset
+import com.rebook.app.domain.model.PageTurnDirection
+import com.rebook.app.domain.model.ReaderFontFamily
+import com.rebook.app.domain.model.ReaderSettings
+import com.rebook.app.domain.model.ReaderTheme
+import com.rebook.app.domain.model.ReadingMode
+import com.rebook.app.domain.model.TextAlignMode
+import com.rebook.app.domain.model.VerticalAlignMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,6 +99,7 @@ data class SftpSyncSummary(
     val updatedProgressCount: Int = 0,
     val mergedAnnotationsCount: Int = 0,
     val mergedSessionsCount: Int = 0,
+    val readerSettingsSynced: Boolean = false,
     val skippedExisting: Int = 0,
     val localTotalBooks: Int = 0,
     val remoteTotalBooks: Int = 0,
@@ -124,6 +134,9 @@ data class SftpSyncSummary(
         if (mergedSessionsCount > 0) {
             parts.add("독서기록 ${mergedSessionsCount}건")
         }
+        if (readerSettingsSynced) {
+            parts.add("책설정 동기화")
+        }
         if (corruptedFiles.isNotEmpty()) {
             parts.add("손상 ${corruptedFiles.size}건 감지")
         }
@@ -157,6 +170,7 @@ class SftpSyncManager(
         private const val CORRUPTED_BACKUP_DIR = ".rebook_corrupted_backup"
         private const val STATE_FILE = "state_v1.json"
         private const val ACTIVITY_FILE = "activity_v1.json"
+        private const val SETTINGS_FILE = "reader_settings_v1.json"
         private const val MANIFEST_FILE = "manifest_v2.json"
         private const val CONNECT_TIMEOUT_MS = 12_000
         private const val IO_BUFFER_BYTES = 256 * 1024
@@ -220,8 +234,8 @@ class SftpSyncManager(
             }
             return@withContext Result.failure(IllegalStateException(msg))
         }
-        if (!manual && !config.syncProgressAndNotes) {
-            return@withContext Result.success("진행도·기록 동기화 꺼짐")
+        if (!manual && !config.syncProgressAndNotes && !config.syncReaderSettings) {
+            return@withContext Result.success("진행도·기록·책설정 동기화 꺼짐")
         }
         if (syncMutex.isLocked) {
             return@withContext Result.failure(IllegalStateException("전체 SFTP 동기화가 진행 중입니다."))
@@ -240,17 +254,30 @@ class SftpSyncManager(
             val remoteRoot = normalizeRemoteRoot(config.remotePath)
             ensureRemoteDir(sftp, remoteRoot)
 
-            val (mergedSessions, goalUpdated, totalSyncedSessions, effGoal) =
-                mergeActivityAndGoalOnChannel(sftp, remoteRoot)
-            val (updatedProgress, mergedAnnotations) =
-                mergeProgressAndAnnotationsOnChannel(sftp, remoteRoot)
-
             val parts = mutableListOf<String>()
-            if (mergedSessions > 0) parts.add("독서기록 +${mergedSessions}건")
-            parts.add("총 ${totalSyncedSessions}건")
-            parts.add("목표 ${effGoal}분" + if (goalUpdated) "(갱신)" else "")
-            if (updatedProgress > 0) parts.add("진행도 ${updatedProgress}건")
-            if (mergedAnnotations > 0) parts.add("노트 +${mergedAnnotations}건")
+            if (manual || config.syncProgressAndNotes) {
+                val (mergedSessions, goalUpdated, totalSyncedSessions, effGoal) =
+                    mergeActivityAndGoalOnChannel(sftp, remoteRoot)
+                val (updatedProgress, mergedAnnotations) =
+                    mergeProgressAndAnnotationsOnChannel(sftp, remoteRoot)
+                if (mergedSessions > 0) parts.add("독서기록 +${mergedSessions}건")
+                parts.add("총 ${totalSyncedSessions}건")
+                parts.add("목표 ${effGoal}분" + if (goalUpdated) "(갱신)" else "")
+                if (updatedProgress > 0) parts.add("진행도 ${updatedProgress}건")
+                if (mergedAnnotations > 0) parts.add("노트 +${mergedAnnotations}건")
+            }
+            if (config.syncReaderSettings) {
+                val settingsRes = mergeReaderSettingsOnChannel(sftp, remoteRoot)
+                parts.add(
+                    when {
+                        settingsRes.settingsUpdatedLocally && settingsRes.mergedThemesCount > 0 ->
+                            "책설정(갱신)·테마+${settingsRes.mergedThemesCount}"
+                        settingsRes.settingsUpdatedLocally -> "책설정(갱신)"
+                        settingsRes.mergedThemesCount > 0 -> "책설정·테마+${settingsRes.mergedThemesCount}"
+                        else -> "책설정 동기화"
+                    }
+                )
+            }
             val summary = parts.joinToString(" · ")
 
             _activityStatus.value = ActivitySyncStatus(
@@ -304,6 +331,220 @@ class SftpSyncManager(
         val totalSessionsCount: Int,
         val effectiveGoalMinutes: Int
     )
+
+    private data class ReaderSettingsMergeResult(
+        val settingsUpdatedLocally: Boolean,
+        val mergedThemesCount: Int
+    )
+
+    /**
+     * Strictly non-destructive bidirectional sync of in-book typography/spacing/appearance settings
+     * and custom themes (`.rebook_sync/reader_settings_v1.json`).
+     * - Scalar reader settings (letter spacing, font size, line height, margins, text style, etc.):
+     *   Last-Write-Wins by `settingsUpdatedAt`.
+     * - Custom reader/app themes: non-destructive union merge by id/name (newer `updatedAt` wins on same theme).
+     */
+    private suspend fun mergeReaderSettingsOnChannel(
+        sftp: ChannelSftp,
+        remoteRoot: String
+    ): ReaderSettingsMergeResult {
+        val metaDirPath = joinRemote(remoteRoot, META_DIR)
+        ensureRemoteDir(sftp, metaDirPath)
+        val settingsRemotePath = joinRemote(metaDirPath, SETTINGS_FILE)
+
+        val remoteJson = runCatching {
+            val baos = ByteArrayOutputStream()
+            sftp.get(settingsRemotePath, baos)
+            JSONObject(baos.toString("UTF-8"))
+        }.getOrElse { JSONObject() }
+
+        val (localSettings, localUpdatedAt) = preferencesRepository.getReaderSettingsWithTimestamp()
+        val remoteSettingsObj = remoteJson.optJSONObject("settings")
+        val remoteUpdatedAt = remoteJson.optLong("settingsUpdatedAt", 0L)
+
+        var effSettings = localSettings
+        var effUpdatedAt = localUpdatedAt
+        var settingsUpdatedLocally = false
+
+        val remoteWins = remoteSettingsObj != null && (
+            remoteUpdatedAt > localUpdatedAt ||
+                (localUpdatedAt == 0L && remoteUpdatedAt > 0L)
+            )
+
+        if (remoteWins && remoteSettingsObj != null) {
+            effSettings = applyRemoteSettingsJson(localSettings, remoteSettingsObj)
+            effUpdatedAt = if (remoteUpdatedAt > 0L) remoteUpdatedAt else System.currentTimeMillis()
+            preferencesRepository.applySyncedReaderSettings(effSettings, effUpdatedAt)
+            settingsUpdatedLocally = true
+        } else if (effUpdatedAt == 0L) {
+            effUpdatedAt = System.currentTimeMillis()
+            preferencesRepository.applySyncedReaderSettings(effSettings, effUpdatedAt)
+        }
+
+        // Union-merge custom reader themes & custom app themes (never deletes any theme)
+        fun mergeThemes(
+            localList: List<CustomThemePreset>,
+            remoteArr: JSONArray?,
+            isAppTheme: Boolean
+        ): Pair<List<CustomThemePreset>, Int> {
+            val merged = localList.toMutableList()
+            var addedOrUpdated = 0
+            if (remoteArr != null) {
+                for (i in 0 until remoteArr.length()) {
+                    val obj = remoteArr.optJSONObject(i) ?: continue
+                    val incoming = CustomThemeCodec.parseOne(obj, defaultIsAppTheme = isAppTheme) ?: continue
+                    val idx = merged.indexOfFirst {
+                        it.id == incoming.id || it.name.equals(incoming.name, ignoreCase = true)
+                    }
+                    if (idx < 0) {
+                        merged.add(incoming.copy(isAppTheme = isAppTheme))
+                        addedOrUpdated++
+                    } else if (incoming.updatedAt > merged[idx].updatedAt) {
+                        merged[idx] = incoming.copy(isAppTheme = isAppTheme)
+                        addedOrUpdated++
+                    }
+                }
+            }
+            return merged to addedOrUpdated
+        }
+
+        val localReaderThemes = preferencesRepository.getCustomThemesSnapshot(isAppTheme = false)
+        val localAppThemes = preferencesRepository.getCustomThemesSnapshot(isAppTheme = true)
+        val (mergedReaderThemes, readerThemesChanged) = mergeThemes(
+            localReaderThemes,
+            remoteJson.optJSONArray("customReaderThemes"),
+            isAppTheme = false
+        )
+        val (mergedAppThemes, appThemesChanged) = mergeThemes(
+            localAppThemes,
+            remoteJson.optJSONArray("customAppThemes"),
+            isAppTheme = true
+        )
+        if (readerThemesChanged > 0) {
+            preferencesRepository.replaceCustomThemesFromSync(mergedReaderThemes, isAppTheme = false)
+        }
+        if (appThemesChanged > 0) {
+            preferencesRepository.replaceCustomThemesFromSync(mergedAppThemes, isAppTheme = true)
+        }
+
+        val outJson = JSONObject().apply {
+            put("version", 1)
+            put("updatedAt", System.currentTimeMillis())
+            put("settingsUpdatedAt", effUpdatedAt)
+            put("settings", encodeReaderSettingsJson(effSettings))
+            put("customReaderThemes", JSONArray().apply {
+                mergedReaderThemes.forEach { put(CustomThemeCodec.encodeOne(it)) }
+            })
+            put("customAppThemes", JSONArray().apply {
+                mergedAppThemes.forEach { put(CustomThemeCodec.encodeOne(it)) }
+            })
+        }
+        writeJsonAtomicallyWithFallback(sftp, settingsRemotePath, outJson.toString(2).toByteArray(Charsets.UTF_8))
+
+        return ReaderSettingsMergeResult(
+            settingsUpdatedLocally = settingsUpdatedLocally,
+            mergedThemesCount = readerThemesChanged + appThemesChanged
+        )
+    }
+
+    private fun encodeReaderSettingsJson(s: ReaderSettings): JSONObject = JSONObject().apply {
+        put("readerTheme", s.readerTheme.name)
+        put("fontFamily", s.fontFamily.name)
+        val customFontName = s.customFontPath?.substringAfterLast('/')?.ifBlank { null }
+        if (customFontName != null) put("customFontName", customFontName) else put("customFontName", JSONObject.NULL)
+        put("fontSizeSp", s.fontSizeSp.toDouble())
+        put("letterSpacingSp", s.letterSpacingSp.toDouble())
+        put("lineHeightMultiplier", s.lineHeightMultiplier.toDouble())
+        put("paragraphSpacingDp", s.paragraphSpacingDp.toDouble())
+        put("horizontalMarginDp", s.horizontalMarginDp.toDouble())
+        put("verticalMarginDp", s.verticalMarginDp.toDouble())
+        put("marginLeftDp", s.marginLeftDp.toDouble())
+        put("marginRightDp", s.marginRightDp.toDouble())
+        put("marginTopDp", s.marginTopDp.toDouble())
+        put("marginBottomDp", s.marginBottomDp.toDouble())
+        if (s.customBackgroundHex != null) put("customBackgroundHex", s.customBackgroundHex) else put("customBackgroundHex", JSONObject.NULL)
+        if (s.customTextColorHex != null) put("customTextColorHex", s.customTextColorHex) else put("customTextColorHex", JSONObject.NULL)
+        put("readingMode", s.readingMode.name)
+        put("pageTurnDirection", s.pageTurnDirection.name)
+        put("splitLongParagraphsInPaged", s.splitLongParagraphsInPaged)
+        put("epubColumnsPerScreen", s.epubColumnsPerScreen)
+        put("epubCenterEachColumn", s.epubCenterEachColumn)
+        put("epubOriginalCssMode", s.epubOriginalCssMode)
+        put("textAlignMode", s.textAlignMode.name)
+        put("textBold", s.textBold)
+        put("textItalic", s.textItalic)
+        put("textUnderline", s.textUnderline)
+        put("textShadow", s.textShadow)
+        put("textAntiAlias", s.textAntiAlias)
+        put("breakByCharacter", s.breakByCharacter)
+        put("tightSpacing", s.tightSpacing)
+        put("verticalAlignMode", s.verticalAlignMode.name)
+        put("verticalTextMode", s.verticalTextMode)
+        put("readingLineMode", s.readingLineMode)
+        put("warmthAlpha", s.warmthAlpha.toDouble())
+        put("bionicReading", s.bionicReading)
+        put("focusMode", s.focusMode)
+    }
+
+    private fun applyRemoteSettingsJson(base: ReaderSettings, obj: JSONObject): ReaderSettings {
+        fun optFloat(key: String, fallback: Float): Float =
+            if (obj.has(key) && !obj.isNull(key)) obj.optDouble(key, fallback.toDouble()).toFloat().takeIf { it.isFinite() } ?: fallback else fallback
+        fun optLongNullable(key: String, fallback: Long?): Long? = when {
+            !obj.has(key) -> fallback
+            obj.isNull(key) -> null
+            else -> obj.optLong(key)
+        }
+        val remoteFontName = if (obj.has("customFontName") && !obj.isNull("customFontName")) {
+            obj.optString("customFontName").ifBlank { null }
+        } else null
+        val resolvedCustomFontPath = when {
+            !obj.has("customFontName") -> base.customFontPath
+            remoteFontName == null -> null
+            else -> preferencesRepository.resolveCustomFontByFileName(remoteFontName) ?: base.customFontPath
+        }
+        val mLeft = optFloat("marginLeftDp", base.marginLeftDp).coerceIn(0f, 200f)
+        val mRight = optFloat("marginRightDp", base.marginRightDp).coerceIn(0f, 200f)
+        val mTop = optFloat("marginTopDp", base.marginTopDp).coerceIn(0f, 200f)
+        val mBottom = optFloat("marginBottomDp", base.marginBottomDp).coerceIn(0f, 200f)
+
+        return base.copy(
+            readerTheme = obj.optString("readerTheme").let { runCatching { ReaderTheme.valueOf(it) }.getOrNull() } ?: base.readerTheme,
+            fontFamily = obj.optString("fontFamily").let { runCatching { ReaderFontFamily.valueOf(it) }.getOrNull() } ?: base.fontFamily,
+            customFontPath = resolvedCustomFontPath,
+            fontSizeSp = optFloat("fontSizeSp", base.fontSizeSp).coerceIn(12f, 34f),
+            letterSpacingSp = optFloat("letterSpacingSp", base.letterSpacingSp).coerceIn(-0.5f, 4.0f),
+            lineHeightMultiplier = optFloat("lineHeightMultiplier", base.lineHeightMultiplier).coerceIn(1.1f, 2.4f),
+            paragraphSpacingDp = optFloat("paragraphSpacingDp", base.paragraphSpacingDp).coerceIn(0f, 200f),
+            marginLeftDp = mLeft,
+            marginRightDp = mRight,
+            marginTopDp = mTop,
+            marginBottomDp = mBottom,
+            horizontalMarginDp = optFloat("horizontalMarginDp", (mLeft + mRight) / 2f).coerceIn(0f, 200f),
+            verticalMarginDp = optFloat("verticalMarginDp", (mTop + mBottom) / 2f).coerceIn(0f, 200f),
+            customBackgroundHex = optLongNullable("customBackgroundHex", base.customBackgroundHex),
+            customTextColorHex = optLongNullable("customTextColorHex", base.customTextColorHex),
+            readingMode = obj.optString("readingMode").let { runCatching { ReadingMode.valueOf(it) }.getOrNull() } ?: base.readingMode,
+            pageTurnDirection = obj.optString("pageTurnDirection").let { runCatching { PageTurnDirection.valueOf(it) }.getOrNull() } ?: base.pageTurnDirection,
+            splitLongParagraphsInPaged = if (obj.has("splitLongParagraphsInPaged")) obj.optBoolean("splitLongParagraphsInPaged", base.splitLongParagraphsInPaged) else base.splitLongParagraphsInPaged,
+            epubColumnsPerScreen = if (obj.has("epubColumnsPerScreen")) obj.optInt("epubColumnsPerScreen", base.epubColumnsPerScreen).coerceIn(0, 3) else base.epubColumnsPerScreen,
+            epubCenterEachColumn = if (obj.has("epubCenterEachColumn")) obj.optBoolean("epubCenterEachColumn", base.epubCenterEachColumn) else base.epubCenterEachColumn,
+            epubOriginalCssMode = if (obj.has("epubOriginalCssMode")) obj.optBoolean("epubOriginalCssMode", base.epubOriginalCssMode) else base.epubOriginalCssMode,
+            textAlignMode = obj.optString("textAlignMode").let { runCatching { TextAlignMode.valueOf(it) }.getOrNull() } ?: base.textAlignMode,
+            textBold = if (obj.has("textBold")) obj.optBoolean("textBold", base.textBold) else base.textBold,
+            textItalic = if (obj.has("textItalic")) obj.optBoolean("textItalic", base.textItalic) else base.textItalic,
+            textUnderline = if (obj.has("textUnderline")) obj.optBoolean("textUnderline", base.textUnderline) else base.textUnderline,
+            textShadow = if (obj.has("textShadow")) obj.optBoolean("textShadow", base.textShadow) else base.textShadow,
+            textAntiAlias = if (obj.has("textAntiAlias")) obj.optBoolean("textAntiAlias", base.textAntiAlias) else base.textAntiAlias,
+            breakByCharacter = if (obj.has("breakByCharacter")) obj.optBoolean("breakByCharacter", base.breakByCharacter) else base.breakByCharacter,
+            tightSpacing = if (obj.has("tightSpacing")) obj.optBoolean("tightSpacing", base.tightSpacing) else base.tightSpacing,
+            verticalAlignMode = obj.optString("verticalAlignMode").let { runCatching { VerticalAlignMode.valueOf(it) }.getOrNull() } ?: base.verticalAlignMode,
+            verticalTextMode = if (obj.has("verticalTextMode")) obj.optBoolean("verticalTextMode", base.verticalTextMode) else base.verticalTextMode,
+            readingLineMode = if (obj.has("readingLineMode")) obj.optInt("readingLineMode", base.readingLineMode).coerceIn(0, 1) else base.readingLineMode,
+            warmthAlpha = optFloat("warmthAlpha", base.warmthAlpha).coerceIn(0f, 0.35f),
+            bionicReading = if (obj.has("bionicReading")) obj.optBoolean("bionicReading", base.bionicReading) else base.bionicReading,
+            focusMode = if (obj.has("focusMode")) obj.optBoolean("focusMode", base.focusMode) else base.focusMode
+        )
+    }
 
     /**
      * Strictly non-destructive bidirectional merge of reading sessions & daily reading goal
@@ -2318,10 +2559,12 @@ class SftpSyncManager(
                 }
             }
 
-            // Phase 4: Conflict-Safe Bidirectional Progress, Annotations, Reading Sessions & Daily Goal Merge
+            // Phase 4: Conflict-Safe Bidirectional Progress, Annotations, Reading Sessions, Daily Goal & Reader Settings Merge
             var updatedProgress = 0
             var mergedAnnotations = 0
             var mergedSessions = 0
+            var readerSettingsSynced = false
+            val phase4Parts = mutableListOf<String>()
             if (config.syncProgressAndNotes) {
                 _status.value = SftpSyncStatus(
                     isRunning = true,
@@ -2335,19 +2578,40 @@ class SftpSyncManager(
                 runCatching {
                     val actRes = mergeActivityAndGoalOnChannel(mainSftp, remoteRoot)
                     mergedSessions = actRes.mergedSessionsCount
-                    val parts = mutableListOf<String>()
-                    if (mergedSessions > 0) parts.add("독서기록 +${mergedSessions}건")
-                    parts.add("총 ${actRes.totalSessionsCount}건")
-                    parts.add("목표 ${actRes.effectiveGoalMinutes}분" + if (actRes.goalUpdatedLocally) "(갱신)" else "")
-                    if (updatedProgress > 0) parts.add("진행도 ${updatedProgress}건")
-                    if (mergedAnnotations > 0) parts.add("노트 +${mergedAnnotations}건")
-                    _activityStatus.value = ActivitySyncStatus(
-                        isSyncing = false,
-                        lastSyncedAt = System.currentTimeMillis(),
-                        lastSummary = parts.joinToString(" · "),
-                        lastError = null
+                    if (mergedSessions > 0) phase4Parts.add("독서기록 +${mergedSessions}건")
+                    phase4Parts.add("총 ${actRes.totalSessionsCount}건")
+                    phase4Parts.add("목표 ${actRes.effectiveGoalMinutes}분" + if (actRes.goalUpdatedLocally) "(갱신)" else "")
+                    if (updatedProgress > 0) phase4Parts.add("진행도 ${updatedProgress}건")
+                    if (mergedAnnotations > 0) phase4Parts.add("노트 +${mergedAnnotations}건")
+                }
+            }
+            if (config.syncReaderSettings) {
+                _status.value = SftpSyncStatus(
+                    isRunning = true,
+                    phaseMessage = "책 내부 설정(자간·여백·테마) 병합 중…",
+                    corruptedFiles = corruptedList.toList()
+                )
+                runCatching {
+                    val settingsRes = mergeReaderSettingsOnChannel(mainSftp, remoteRoot)
+                    readerSettingsSynced = true
+                    phase4Parts.add(
+                        when {
+                            settingsRes.settingsUpdatedLocally && settingsRes.mergedThemesCount > 0 ->
+                                "책설정(갱신)·테마+${settingsRes.mergedThemesCount}"
+                            settingsRes.settingsUpdatedLocally -> "책설정(갱신)"
+                            settingsRes.mergedThemesCount > 0 -> "책설정·테마+${settingsRes.mergedThemesCount}"
+                            else -> "책설정 동기화"
+                        }
                     )
                 }
+            }
+            if (phase4Parts.isNotEmpty()) {
+                _activityStatus.value = ActivitySyncStatus(
+                    isSyncing = false,
+                    lastSyncedAt = System.currentTimeMillis(),
+                    lastSummary = phase4Parts.joinToString(" · "),
+                    lastError = null
+                )
             }
 
             // Phase 5: Persist updated 3-way sync baselines (Room DB) & server hash manifest (.rebook_sync/manifest_v2.json)
@@ -2429,6 +2693,7 @@ class SftpSyncManager(
                 updatedProgressCount = updatedProgress,
                 mergedAnnotationsCount = mergedAnnotations,
                 mergedSessionsCount = mergedSessions,
+                readerSettingsSynced = readerSettingsSynced,
                 skippedExisting = skippedCount,
                 localTotalBooks = refreshedLocalBooks.size,
                 remoteTotalBooks = remoteFileMap.size,

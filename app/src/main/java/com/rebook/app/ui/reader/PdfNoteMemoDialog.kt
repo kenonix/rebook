@@ -1754,7 +1754,7 @@ fun PdfNoteMemoEditorDialog(
     }
 }
 
-private fun DrawScope.drawNoteStroke(stroke: NoteStroke) {
+internal fun DrawScope.drawNoteStroke(stroke: NoteStroke) {
     val pts = stroke.points
     if (pts.isEmpty()) return
     val color = Color(stroke.colorHex)

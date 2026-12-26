@@ -55,6 +55,17 @@ object CustomFontManager {
             }
     }
 
+    fun resolveInstalledFontByFileName(context: Context, fileName: String?): String? {
+        val clean = fileName?.trim()?.substringAfterLast('/')?.ifBlank { null } ?: return null
+        val dir = fontsDir(context)
+        val direct = File(dir, clean)
+        if (direct.isFile && direct.length() > 0L) return direct.absolutePath
+        val match = dir.listFiles()?.firstOrNull {
+            it.isFile && it.name.equals(clean, ignoreCase = true) && it.length() > 0L
+        }
+        return match?.absolutePath
+    }
+
     fun loadFontFamily(filePath: String?, bold: Boolean = false, italic: Boolean = false): FontFamily? {
         if (filePath.isNullOrBlank()) return null
         val key = "$filePath|$bold|$italic"
