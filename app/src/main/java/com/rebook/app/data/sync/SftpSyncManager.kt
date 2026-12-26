@@ -1041,7 +1041,7 @@ class SftpSyncManager(
             val probeCandidates = remoteBooks.filter { r ->
                 val normRel = normalizeKey(r.relPath)
                 normRel !in localRelSet &&
-                    normRel !in remoteHashCache &&
+                    !remoteHashCache.containsKey(normRel) &&
                     r.size in localSizes
             }
             if (probeCandidates.isNotEmpty()) {
@@ -1083,7 +1083,7 @@ class SftpSyncManager(
                     if (book.sourceUri.isNullOrBlank()) continue
                     val curRel = localRelFor(book)
                     val curNorm = normalizeKey(curRel)
-                    if (curNorm in remoteFileMap) continue // Already at B on server
+                    if (remoteFileMap.containsKey(curNorm)) continue // Already at B on server
 
                     val baseline = (book.contentHash.takeIf { it.isNotBlank() }?.let { baselineByContentHash[it] }
                         ?: book.quickHash.takeIf { it.isNotBlank() }?.let { baselineByQuickHash[it] })
@@ -1160,7 +1160,7 @@ class SftpSyncManager(
                     // Pick a local candidate whose current path A no longer exists on the server
                     val localToMove = localCandidates.firstOrNull { cand ->
                         val candNorm = normalizeKey(localRelFor(cand))
-                        candNorm != rNorm && candNorm !in remoteFileMap
+                        candNorm != rNorm && !remoteFileMap.containsKey(candNorm)
                     } ?: continue
 
                     // If baseline exists, make sure local wasn't the one that moved it elsewhere
