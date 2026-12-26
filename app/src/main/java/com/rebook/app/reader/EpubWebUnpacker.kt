@@ -50,7 +50,8 @@ object EpubWebUnpacker {
                 if (!direct.exists()) return@withContext null
                 direct
             } else {
-                val tmp = File.createTempFile("rebook_unpack_${bookId}_", ".epub", context.cacheDir)
+                val stagingDir = File(context.filesDir, "epub_staging").apply { mkdirs() }
+                val tmp = File.createTempFile("rebook_unpack_${bookId}_", ".epub", stagingDir)
                 tempEpub = tmp
                 val input = context.contentResolver.openInputStream(Uri.parse(sourceUri)) ?: return@withContext null
                 input.use { ins ->

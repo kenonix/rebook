@@ -1,6 +1,9 @@
 package com.rebook.app.ui.library
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -122,19 +125,22 @@ fun LibraryScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val removeMissingOnRescan by viewModel.removeMissingOnRescan.collectAsStateWithLifecycle()
     val removedMissingBooks by viewModel.removedMissingBooks.collectAsStateWithLifecycle()
+    val removedMissingHistory by viewModel.removedMissingHistory.collectAsStateWithLifecycle()
+    val showRemovedMissingDialog by viewModel.showRemovedMissingDialog.collectAsStateWithLifecycle()
     val exportContext = LocalContext.current
     val saveRemovedMissingReportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain")
     ) { outUri ->
-        if (outUri != null && removedMissingBooks.isNotEmpty()) {
+        val listToExport = removedMissingBooks.ifEmpty { removedMissingHistory }
+        if (outUri != null && listToExport.isNotEmpty()) {
             runCatching {
-                val report = com.rebook.app.data.repository.buildRemovedMissingReportText(removedMissingBooks)
+                val report = com.rebook.app.data.repository.buildRemovedMissingReportText(listToExport)
                 exportContext.contentResolver.openOutputStream(outUri, "wt")?.use { os ->
                     os.write(report.toByteArray(Charsets.UTF_8))
                 }
                 Toast.makeText(
                     exportContext,
-                    "삭제된 책 목록을 저장했습니다 (${removedMissingBooks.size}권)",
+                    "삭제된 책 목록을 저장했습니다 (${listToExport.size}권)",
                     Toast.LENGTH_SHORT
                 ).show()
             }.onFailure { err ->
@@ -374,6 +380,26 @@ fun LibraryScreen(
                                 )
                             },
                             onClick = { viewModel.toggleRemoveMissingOnRescan() }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val countSuffix = if (removedMissingHistory.isNotEmpty()) " (${removedMissingHistory.size})" else ""
+                                Text(
+                                    text = tr("없는 파일 삭제 내역$countSuffix", "Removed Missing List$countSuffix"),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                scanMenuExpanded = false
+                                viewModel.openRemovedMissingHistoryDialog()
+                            }
                         )
                         DropdownMenuItem(
                             text = { Text(tr("책 표지 다시 스캔", "Rescan All Book Covers")) },
@@ -849,15 +875,17 @@ fun LibraryScreen(
         }
     }
 
-    if (removedMissingBooks.isNotEmpty()) {
+    if (showRemovedMissingDialog) {
+        val displayRemovedList = removedMissingBooks.ifEmpty { removedMissingHistory }
+        val dateFmt = remember { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US) }
         AlertDialog(
             onDismissRequest = viewModel::dismissRemovedMissingBooks,
             containerColor = colors.surface,
             title = {
                 Text(
                     text = tr(
-                        "없는 파일 삭제됨 (${removedMissingBooks.size}권)",
-                        "Removed Missing Books (${removedMissingBooks.size})"
+                        "없는 파일 삭제 내역 (${displayRemovedList.size}권)",
+                        "Removed Missing Books (${displayRemovedList.size})"
                     ),
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.foreground
@@ -867,55 +895,100 @@ fun LibraryScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 360.dp)
+                        .heightIn(max = 380.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = tr(
-                            "기기에서 원본 파일을 찾을 수 없어 서재 목록에서 제거된 책들입니다.",
-                            "The following books were removed from the library because their source files are missing."
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.foregroundMuted
-                    )
-                    RebookDivider()
-                    removedMissingBooks.forEachIndexed { idx, item ->
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "${idx + 1}. [${item.format.uppercase(java.util.Locale.US)}] ${item.title}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.foreground,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                    if (displayRemovedList.isEmpty()) {
+                        Text(
+                            text = tr(
+                                "기록된 삭제 내역이 없습니다. '재스캔 시 없는 파일 삭제'로 제거된 책이 있으면 이곳에 누적 저장되며 언제든 리스트로 내보낼 수 있습니다.",
+                                "No removed missing books logged yet. Any books removed during rescan will be saved here for export."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.foregroundMuted
+                        )
+                    } else {
+                        Text(
+                            text = tr(
+                                "기기에서 원본 파일을 찾을 수 없어 서재 목록에서 제거된 책들입니다. (실제 파일은 삭제하지 않으며, 텍스트 저장 또는 클립보드 복사가 가능합니다.)",
+                                "Books removed from the library list because their source files were missing. Export to .txt or copy to clipboard."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.foregroundMuted
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            RebookChip(
+                                label = tr("리스트 저장 (.txt)", "Save List (.txt)"),
+                                selected = true,
+                                onClick = {
+                                    val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                                        .format(java.util.Date())
+                                    saveRemovedMissingReportLauncher.launch("rebook_removed_missing_$stamp.txt")
+                                }
                             )
-                            Text(
-                                text = tr(
-                                    "폴더: ${item.folderPath.ifBlank { "루트" }}",
-                                    "Folder: ${item.folderPath.ifBlank { "Root" }}"
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.foregroundSubtle,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                            RebookChip(
+                                label = tr("리스트 복사", "Copy List"),
+                                onClick = {
+                                    val report = com.rebook.app.data.repository.buildRemovedMissingReportText(displayRemovedList)
+                                    val cm = exportContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Rebook removed missing books", report))
+                                    Toast.makeText(
+                                        exportContext,
+                                        "삭제된 책 리스트를 복사했습니다 (${displayRemovedList.size}권)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             )
+                        }
+                        RebookDivider()
+                        displayRemovedList.forEachIndexed { idx, item ->
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${idx + 1}. [${item.format.uppercase(java.util.Locale.US)}] ${item.title}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.foreground,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (item.fileName.isNotBlank()) {
+                                    Text(
+                                        text = tr("파일: ${item.fileName}", "File: ${item.fileName}"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.foregroundMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                val timeSuffix = if (item.removedAt > 0L) " · ${dateFmt.format(java.util.Date(item.removedAt))}" else ""
+                                Text(
+                                    text = tr(
+                                        "폴더: ${item.folderPath.ifBlank { "루트" }}$timeSuffix",
+                                        "Folder: ${item.folderPath.ifBlank { "Root" }}$timeSuffix"
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.foregroundSubtle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
             },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(
-                        onClick = {
-                            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
-                            saveRemovedMissingReportLauncher.launch("rebook_removed_missing_$stamp.txt")
+                    if (displayRemovedList.isNotEmpty()) {
+                        TextButton(onClick = viewModel::clearRemovedMissingHistory) {
+                            Text(tr("내역 비우기", "Clear"), color = MaterialTheme.colorScheme.error)
                         }
-                    ) {
-                        Text(tr("목록 저장 (.txt)", "Save List (.txt)"), fontWeight = FontWeight.SemiBold)
                     }
                     TextButton(onClick = viewModel::dismissRemovedMissingBooks) {
-                        Text(tr("확인", "OK"))
+                        Text(tr("닫기", "Close"), fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

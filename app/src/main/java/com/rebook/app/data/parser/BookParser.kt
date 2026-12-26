@@ -125,6 +125,12 @@ object BookImportDispatcher {
     }
 
     private fun resolveFileMeta(context: Context, uri: Uri): Pair<String, Long> {
+        if (uri.scheme == "file") {
+            val f = uri.path?.let { java.io.File(it) }
+            if (f != null) {
+                return (f.name.ifBlank { "Untitled" }) to (if (f.isFile) f.length() else 0L)
+            }
+        }
         var name = "Untitled"
         var size = 0L
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->

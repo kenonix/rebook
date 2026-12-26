@@ -34,4 +34,7 @@ interface AnnotationDao {
         """
     )
     suspend fun deleteBookmarkAt(bookId: Long, chapterIndex: Int, paragraphIndex: Int)
+
+    @Query("UPDATE annotations SET bookId = :newBookId WHERE bookId = :oldBookId")
+    suspend fun reassignBookId(oldBookId: Long, newBookId: Long)
 }

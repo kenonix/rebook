@@ -1,12 +1,19 @@
 package com.rebook.app.data.local.entity
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.BookFormat
 import com.rebook.app.domain.model.PageTurnDirection
 
-@Entity(tableName = "books")
+@Entity(
+    tableName = "books",
+    indices = [
+        Index(value = ["contentHash"], name = "index_books_contentHash"),
+        Index(value = ["quickHash"], name = "index_books_quickHash")
+    ]
+)
 data class BookEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
@@ -28,7 +35,9 @@ data class BookEntity(
     val pageTurnDirectionOverride: String? = null,
     val addedAt: Long,
     val lastReadAt: Long,
-    val sourceUri: String?
+    val sourceUri: String?,
+    val contentHash: String = "",
+    val quickHash: String = ""
 )
 
 fun BookEntity.toDomain(): Book = Book(
@@ -52,7 +61,9 @@ fun BookEntity.toDomain(): Book = Book(
     pageTurnDirectionOverride = pageTurnDirectionOverride?.let { runCatching { PageTurnDirection.valueOf(it) }.getOrNull() },
     addedAt = addedAt,
     lastReadAt = lastReadAt,
-    sourceUri = sourceUri
+    sourceUri = sourceUri,
+    contentHash = contentHash,
+    quickHash = quickHash
 )
 
 fun Book.toEntity(): BookEntity = BookEntity(
@@ -76,5 +87,7 @@ fun Book.toEntity(): BookEntity = BookEntity(
     pageTurnDirectionOverride = pageTurnDirectionOverride?.name,
     addedAt = addedAt,
     lastReadAt = lastReadAt,
-    sourceUri = sourceUri
+    sourceUri = sourceUri,
+    contentHash = contentHash,
+    quickHash = quickHash
 )

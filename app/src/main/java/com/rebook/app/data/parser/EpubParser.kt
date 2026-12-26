@@ -41,6 +41,9 @@ object EpubParser {
      * and ONLY the exact resolved cover image via ZipFile Central Directory (never
      * truncating after 16 images or relying on arbitrary zip order).
      */
+    private fun epubStagingDir(context: Context): File =
+        File(context.filesDir, "epub_staging").apply { mkdirs() }
+
     fun parseMetadataAndCoverFast(
         context: Context,
         inputStream: InputStream,
@@ -49,7 +52,7 @@ object EpubParser {
         fileSizeBytes: Long
     ): FastBookMetadata {
         val fallbackTitle = fileName.substringBeforeLast('.').ifBlank { "Untitled EPUB" }
-        val tempZip = File.createTempFile("rebook_fast_", ".epub", context.cacheDir)
+        val tempZip = File.createTempFile("rebook_fast_", ".epub", epubStagingDir(context))
         var opfMeta: OpfData? = null
         var coverPath: String? = null
 
@@ -233,12 +236,15 @@ object EpubParser {
         // Clean old extracted images for this book to avoid stale/corrupt collisions on re-parse
         bookImageDir.listFiles()?.forEach { it.delete() }
 
-        // Copy EPUB stream to a temp file and read via java.util.zip.ZipFile (Central Directory)
-        // to eliminate ZipInputStream local-header / data-descriptor corruption on real-world EPUBs.
-        val tempZip = File.createTempFile("rebook_epub_", ".epub", context.cacheDir)
+        // Copy EPUB stream to a temp file inside filesDir (never cacheDir, which Android OS can evict mid-read)
+        // and read via java.util.zip.ZipFile (Central Directory).
+        val tempZip = File.createTempFile("rebook_epub_", ".epub", epubStagingDir(context))
         try {
             FileOutputStream(tempZip).use { fos ->
                 inputStream.copyTo(fos, bufferSize = 64 * 1024)
+            }
+            if (!tempZip.isFile || tempZip.length() == 0L) {
+                throw IllegalStateException("EPUB 파일이 비어 있거나(0바이트) 원본을 읽을 수 없습니다.")
             }
 
             // Fast path: Rust + UniFFI + Rayon multithreaded EPUB parser

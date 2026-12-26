@@ -16,6 +16,9 @@ import com.rebook.app.data.local.entity.toEntity
 import com.rebook.app.data.parser.BookImportDispatcher
 import com.rebook.app.data.parser.SafFolderScanner
 import com.rebook.app.data.parser.SampleBooksProvider
+import com.rebook.app.data.parser.ScannedBookFile
+import com.rebook.app.data.sync.BookFileHashes
+import com.rebook.app.data.sync.BookHashEngine
 import com.rebook.app.domain.model.AnnotationType
 import com.rebook.app.domain.model.Book
 import com.rebook.app.domain.model.BookAnnotation
@@ -40,9 +43,12 @@ import kotlinx.coroutines.withContext
 
 data class RemovedMissingBookEntry(
     val title: String,
+    val fileName: String = "",
     val folderPath: String,
     val format: String,
-    val sourceUri: String
+    val sourceUri: String,
+    val fileSizeBytes: Long = 0L,
+    val removedAt: Long = System.currentTimeMillis()
 )
 
 data class FolderImportProgress(
@@ -50,6 +56,7 @@ data class FolderImportProgress(
     val processedCount: Int = 0,
     val newlyIndexedCount: Int = 0,
     val skippedDuplicates: Int = 0,
+    val relinkedCount: Int = 0,
     val removedMissingCount: Int = 0,
     val removedMissingBooks: List<RemovedMissingBookEntry> = emptyList(),
     val dedupedCount: Int = 0,
@@ -63,13 +70,23 @@ fun buildRemovedMissingReportText(items: List<RemovedMissingBookEntry>): String 
     val sb = StringBuilder()
     sb.appendLine("# Rebook 삭제된(원본 없는) 책 목록")
     sb.appendLine("# 생성 시각: ${sdf.format(java.util.Date())}")
-    sb.appendLine("# 삭제 권수: ${items.size}권")
+    sb.appendLine("# 총 건수: ${items.size}권")
     sb.appendLine("------------------------------------------------------------")
-    items.forEachIndexed { idx, item ->
-        val folder = item.folderPath.ifBlank { "루트" }
-        sb.appendLine("${idx + 1}. [${item.format.uppercase(java.util.Locale.US)}] ${item.title}")
-        sb.appendLine("   - 폴더: $folder")
-        sb.appendLine("   - 원본 경로: ${item.sourceUri}")
+    if (items.isEmpty()) {
+        sb.appendLine("삭제된(원본 없는) 책 내역이 없습니다.")
+    } else {
+        items.forEachIndexed { idx, item ->
+            val folder = item.folderPath.ifBlank { "루트" }
+            val whenStr = if (item.removedAt > 0L) sdf.format(java.util.Date(item.removedAt)) else "-"
+            val sizeKb = if (item.fileSizeBytes > 0L) "${(item.fileSizeBytes / 1024L).coerceAtLeast(1L)} KB" else "-"
+            sb.appendLine("${idx + 1}. [${item.format.uppercase(java.util.Locale.US)}] ${item.title}")
+            if (item.fileName.isNotBlank()) {
+                sb.appendLine("   - 파일명: ${item.fileName}")
+            }
+            sb.appendLine("   - 폴더: $folder")
+            sb.appendLine("   - 크기: $sizeKb | 삭제 시각: $whenStr")
+            sb.appendLine("   - 원본 경로: ${item.sourceUri}")
+        }
     }
     return sb.toString()
 }
@@ -81,6 +98,64 @@ class LibraryRepository(
     private val sessionDao: ReadingSessionDao
 ) {
     private val syncImportMutex = Mutex()
+    private val removedHistoryFile: java.io.File
+        get() = java.io.File(context.filesDir, "removed_missing_history.json")
+
+    suspend fun loadRemovedMissingHistory(): List<RemovedMissingBookEntry> = withContext(Dispatchers.IO) {
+        val file = removedHistoryFile
+        if (!file.isFile) return@withContext emptyList()
+        runCatching {
+            val arr = org.json.JSONArray(file.readText(Charsets.UTF_8))
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    add(
+                        RemovedMissingBookEntry(
+                            title = obj.optString("title", ""),
+                            fileName = obj.optString("fileName", ""),
+                            folderPath = obj.optString("folderPath", ""),
+                            format = obj.optString("format", ""),
+                            sourceUri = obj.optString("sourceUri", ""),
+                            fileSizeBytes = obj.optLong("fileSizeBytes", 0L),
+                            removedAt = obj.optLong("removedAt", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun appendRemovedMissingHistory(newEntries: List<RemovedMissingBookEntry>): List<RemovedMissingBookEntry> =
+        withContext(Dispatchers.IO) {
+            if (newEntries.isEmpty()) return@withContext loadRemovedMissingHistory()
+            val existing = loadRemovedMissingHistory()
+            val combined = (newEntries + existing).take(2000)
+            runCatching {
+                val arr = org.json.JSONArray()
+                for (item in combined) {
+                    arr.put(
+                        org.json.JSONObject().apply {
+                            put("title", item.title)
+                            put("fileName", item.fileName)
+                            put("folderPath", item.folderPath)
+                            put("format", item.format)
+                            put("sourceUri", item.sourceUri)
+                            put("fileSizeBytes", item.fileSizeBytes)
+                            put("removedAt", item.removedAt)
+                        }
+                    )
+                }
+                removedHistoryFile.writeText(arr.toString(2), Charsets.UTF_8)
+                java.io.File(context.filesDir, "removed_missing_latest.txt")
+                    .writeText(buildRemovedMissingReportText(combined), Charsets.UTF_8)
+            }
+            combined
+        }
+
+    suspend fun clearRemovedMissingHistory() = withContext(Dispatchers.IO) {
+        runCatching { removedHistoryFile.delete() }
+        runCatching { java.io.File(context.filesDir, "removed_missing_latest.txt").delete() }
+    }
 
     private fun normalizeFileNameKey(raw: String): String =
         java.text.Normalizer.normalize(raw.trim(), java.text.Normalizer.Form.NFC).lowercase(java.util.Locale.US)
@@ -130,8 +205,21 @@ class LibraryRepository(
         for ((_, group) in byUri) {
             if (group.size <= 1) continue
             val keeper = group.maxWithOrNull(keeperComparator) ?: continue
+            var mergedContentHash = keeper.contentHash
+            var mergedQuickHash = keeper.quickHash
             group.forEach { b ->
-                if (b.id != keeper.id) toDelete.add(b.id)
+                if (b.id != keeper.id) {
+                    annotationDao.reassignBookId(b.id, keeper.id)
+                    sessionDao.reassignBookId(b.id, keeper.id)
+                    if (mergedContentHash.isBlank() && b.contentHash.isNotBlank()) mergedContentHash = b.contentHash
+                    if (mergedQuickHash.isBlank() && b.quickHash.isNotBlank()) mergedQuickHash = b.quickHash
+                    toDelete.add(b.id)
+                }
+            }
+            if ((mergedContentHash != keeper.contentHash || mergedQuickHash != keeper.quickHash) &&
+                (mergedContentHash.isNotBlank() || mergedQuickHash.isNotBlank())
+            ) {
+                bookDao.updateBookHashes(keeper.id, mergedContentHash, mergedQuickHash, keeper.fileSizeBytes)
             }
         }
 
@@ -148,8 +236,21 @@ class LibraryRepository(
         for ((_, group) in byFolderAndName) {
             if (group.size <= 1) continue
             val keeper = group.maxWithOrNull(keeperComparator) ?: continue
+            var mergedContentHash = keeper.contentHash
+            var mergedQuickHash = keeper.quickHash
             group.forEach { b ->
-                if (b.id != keeper.id) toDelete.add(b.id)
+                if (b.id != keeper.id) {
+                    annotationDao.reassignBookId(b.id, keeper.id)
+                    sessionDao.reassignBookId(b.id, keeper.id)
+                    if (mergedContentHash.isBlank() && b.contentHash.isNotBlank()) mergedContentHash = b.contentHash
+                    if (mergedQuickHash.isBlank() && b.quickHash.isNotBlank()) mergedQuickHash = b.quickHash
+                    toDelete.add(b.id)
+                }
+            }
+            if ((mergedContentHash != keeper.contentHash || mergedQuickHash != keeper.quickHash) &&
+                (mergedContentHash.isNotBlank() || mergedQuickHash.isNotBlank())
+            ) {
+                bookDao.updateBookHashes(keeper.id, mergedContentHash, mergedQuickHash, keeper.fileSizeBytes)
             }
         }
 
@@ -157,6 +258,188 @@ class LibraryRepository(
             toDelete.toList().chunked(200).forEach { batch -> bookDao.deleteBooks(batch) }
         }
         toDelete.size
+    }
+
+    /**
+     * Ensures accessible books in DB have their SHA-256 contentHash and quickHash computed and persisted.
+     * Runs in parallel via Rust + Rayon with pure-Kotlin fallback.
+     */
+    suspend fun ensureBooksHashed(
+        books: List<BookEntity>,
+        computeFullHash: Boolean = true
+    ): List<BookEntity> = withContext(Dispatchers.IO) {
+        val needsHash = books.filter { b ->
+            !b.sourceUri.isNullOrBlank() && (
+                (computeFullHash && b.contentHash.isBlank()) ||
+                    b.quickHash.isBlank()
+                )
+        }
+        if (needsHash.isEmpty()) return@withContext books
+
+        val batchInput = needsHash.map { it.id to it.sourceUri!! }
+        val computed = BookHashEngine.computeBatch(context, batchInput, computeFullHash = computeFullHash)
+        if (computed.isEmpty()) return@withContext books
+
+        val updatedMap = HashMap<Long, BookEntity>(computed.size)
+        for (b in needsHash) {
+            val h = computed[b.id] ?: continue
+            val finalContent = h.contentHash.ifBlank { b.contentHash }
+            val finalQuick = h.quickHash.ifBlank { b.quickHash }
+            val finalSize = if (h.fileSize > 0L) h.fileSize else b.fileSizeBytes
+            if (finalContent != b.contentHash || finalQuick != b.quickHash || finalSize != b.fileSizeBytes) {
+                bookDao.updateBookHashes(b.id, finalContent, finalQuick, finalSize)
+                updatedMap[b.id] = b.copy(
+                    contentHash = finalContent,
+                    quickHash = finalQuick,
+                    fileSizeBytes = finalSize
+                )
+            }
+        }
+        books.map { updatedMap[it.id] ?: it }
+    }
+
+    suspend fun updateBookHashes(
+        bookId: Long,
+        contentHash: String,
+        quickHash: String,
+        fileSizeBytes: Long
+    ) = withContext(Dispatchers.IO) {
+        bookDao.updateBookHashes(bookId, contentHash, quickHash, fileSizeBytes)
+    }
+
+    suspend fun relinkMovedBook(
+        bookId: Long,
+        newSourceUri: String,
+        newFolderPath: String,
+        newCollection: String,
+        fileSizeBytes: Long,
+        contentHash: String = "",
+        quickHash: String = ""
+    ) = withContext(Dispatchers.IO) {
+        bookDao.relinkMovedBook(
+            bookId = bookId,
+            sourceUri = newSourceUri,
+            folderPath = newFolderPath.trim('/'),
+            collection = newCollection.take(24).ifBlank { "Library" },
+            fileSizeBytes = fileSizeBytes,
+            contentHash = contentHash,
+            quickHash = quickHash
+        )
+    }
+
+    /**
+     * Non-destructive move tracker: matches books whose old [BookEntity.sourceUri] no longer exists
+     * against newly discovered files by contentHash -> quickHash -> unique legacy (size + filename + format).
+     * Relinks matched rows in-place so reading progress, bookmarks, highlights, and notes stay 100% intact.
+     *
+     * @return Pair(relinkedBookIds, consumedCandidateUris)
+     */
+    suspend fun relinkMissingBooksAgainstScanned(
+        missingBooks: List<BookEntity>,
+        candidates: List<ScannedBookFile>
+    ): Pair<Set<Long>, Set<String>> = withContext(Dispatchers.IO) {
+        if (missingBooks.isEmpty() || candidates.isEmpty()) {
+            return@withContext emptySet<Long>() to emptySet<String>()
+        }
+
+        val missingSizes = missingBooks.mapNotNull { it.fileSizeBytes.takeIf { s -> s > 0L } }.toHashSet()
+        val hasUnsizedMissing = missingBooks.any { it.fileSizeBytes <= 0L }
+        val filteredCandidates = candidates.filter { c ->
+            hasUnsizedMissing || c.sizeBytes <= 0L || c.sizeBytes in missingSizes
+        }
+        if (filteredCandidates.isEmpty()) {
+            return@withContext emptySet<Long>() to emptySet<String>()
+        }
+
+        val hasAnyHashedMissing = missingBooks.any { it.contentHash.isNotBlank() || it.quickHash.isNotBlank() }
+        val candHashByIdx: Map<Long, BookFileHashes> = if (hasAnyHashedMissing) {
+            val needFull = missingBooks.any { it.contentHash.isNotBlank() }
+            BookHashEngine.computeBatch(
+                context = context,
+                items = filteredCandidates.mapIndexed { idx, f -> idx.toLong() to f.uri.toString() },
+                computeFullHash = needFull
+            )
+        } else {
+            emptyMap()
+        }
+
+        val candByContentHash = HashMap<String, MutableList<Pair<ScannedBookFile, BookFileHashes>>>()
+        val candByQuickHash = HashMap<String, MutableList<Pair<ScannedBookFile, BookFileHashes>>>()
+        filteredCandidates.forEachIndexed { idx, f ->
+            val h = candHashByIdx[idx.toLong()] ?: return@forEachIndexed
+            if (h.contentHash.isNotBlank()) {
+                candByContentHash.getOrPut(h.contentHash) { mutableListOf() }.add(f to h)
+            }
+            if (h.quickHash.isNotBlank()) {
+                candByQuickHash.getOrPut(h.quickHash) { mutableListOf() }.add(f to h)
+            }
+        }
+
+        val relinkedIds = hashSetOf<Long>()
+        val consumedUris = hashSetOf<String>()
+
+        for (book in missingBooks) {
+            var matchedFile: ScannedBookFile? = null
+            var matchedHashes: BookFileHashes? = null
+
+            // 1) Exact SHA-256 contentHash match
+            if (book.contentHash.isNotBlank()) {
+                val hit = candByContentHash[book.contentHash]
+                    ?.firstOrNull { it.first.uri.toString() !in consumedUris }
+                if (hit != null) {
+                    matchedFile = hit.first
+                    matchedHashes = hit.second
+                }
+            }
+
+            // 2) Exact quickHash (size + head 64KiB + tail 64KiB) match
+            if (matchedFile == null && book.quickHash.isNotBlank()) {
+                val hit = candByQuickHash[book.quickHash]
+                    ?.firstOrNull { it.first.uri.toString() !in consumedUris }
+                if (hit != null) {
+                    matchedFile = hit.first
+                    matchedHashes = hit.second
+                }
+            }
+
+            // 3) Legacy pre-v6 fallback (only when DB row had no hash yet):
+            //    unique match on exact fileSizeBytes + normalized filename + format
+            if (matchedFile == null && book.contentHash.isBlank() && book.quickHash.isBlank() && book.fileSizeBytes > 0L) {
+                val oldName = book.sourceUri?.takeIf { it.isNotBlank() }?.let {
+                    runCatching { extractDisplayFileName(Uri.parse(it)) }.getOrNull()
+                }?.takeIf { it.isNotBlank() }?.let(::normalizeFileNameKey)
+                if (!oldName.isNullOrBlank()) {
+                    val legacyHits = filteredCandidates.filter { c ->
+                        c.uri.toString() !in consumedUris &&
+                            c.sizeBytes == book.fileSizeBytes &&
+                            c.format.name.equals(book.format, ignoreCase = true) &&
+                            normalizeFileNameKey(c.displayName) == oldName
+                    }
+                    if (legacyHits.size == 1) {
+                        matchedFile = legacyHits.first()
+                        matchedHashes = BookHashEngine.computeForUri(context, matchedFile.uri.toString(), computeFullHash = true)
+                    }
+                }
+            }
+
+            if (matchedFile != null) {
+                val uriStr = matchedFile.uri.toString()
+                val hashes = matchedHashes ?: BookHashEngine.computeForUri(context, uriStr, computeFullHash = true)
+                relinkMovedBook(
+                    bookId = book.id,
+                    newSourceUri = uriStr,
+                    newFolderPath = matchedFile.relativeFolderPath,
+                    newCollection = matchedFile.folderName.ifBlank { "Library" },
+                    fileSizeBytes = hashes?.fileSize ?: matchedFile.sizeBytes,
+                    contentHash = hashes?.contentHash ?: book.contentHash,
+                    quickHash = hashes?.quickHash ?: book.quickHash
+                )
+                relinkedIds.add(book.id)
+                consumedUris.add(uriStr)
+            }
+        }
+
+        relinkedIds to consumedUris
     }
     val booksFlow: Flow<List<Book>> = bookDao.observeAllBooks().map { list -> list.map { it.toDomain() } }
     val folderSettingsFlow: Flow<Map<String, PageTurnDirection>> =
@@ -258,6 +541,37 @@ class LibraryRepository(
 
             val parsed = BookImportDispatcher.parseFromUri(context, uri)
             val incomingFileName = extractDisplayFileName(uri).lowercase()
+            val incomingHashes = BookHashEngine.computeForUri(context, uriStr, computeFullHash = true)
+
+            // 1.5) Content hash match -> if existing book's old URI is missing, relink it instead of duplicating!
+            if (incomingHashes != null && incomingHashes.contentHash.isNotBlank()) {
+                val hashMatch = existingBooks.firstOrNull { b ->
+                    b.contentHash == incomingHashes.contentHash ||
+                        (incomingHashes.quickHash.isNotBlank() && b.quickHash == incomingHashes.quickHash)
+                }
+                if (hashMatch != null) {
+                    val oldSrc = hashMatch.sourceUri.orEmpty()
+                    if (oldSrc.isBlank() || !checkBookSourceExists(oldSrc)) {
+                        relinkMovedBook(
+                            bookId = hashMatch.id,
+                            newSourceUri = uriStr,
+                            newFolderPath = hashMatch.folderPath,
+                            newCollection = hashMatch.collection,
+                            fileSizeBytes = incomingHashes.fileSize,
+                            contentHash = incomingHashes.contentHash,
+                            quickHash = incomingHashes.quickHash
+                        )
+                    } else if (hashMatch.contentHash.isBlank() || hashMatch.quickHash.isBlank()) {
+                        bookDao.updateBookHashes(
+                            hashMatch.id,
+                            incomingHashes.contentHash,
+                            incomingHashes.quickHash,
+                            incomingHashes.fileSize
+                        )
+                    }
+                    return@runCatching hashMatch.id
+                }
+            }
 
             // 2) Same file already in library (same format + same size + same title or filename) -> do NOT duplicate into Inbox
             val sameFileMatch = existingBooks
@@ -274,6 +588,25 @@ class LibraryRepository(
                 .sortedBy { it.folderPath.equals("Inbox", ignoreCase = true) }
                 .firstOrNull()
             if (sameFileMatch != null) {
+                val oldSrc = sameFileMatch.sourceUri.orEmpty()
+                if (oldSrc.isBlank() || !checkBookSourceExists(oldSrc)) {
+                    relinkMovedBook(
+                        bookId = sameFileMatch.id,
+                        newSourceUri = uriStr,
+                        newFolderPath = sameFileMatch.folderPath,
+                        newCollection = sameFileMatch.collection,
+                        fileSizeBytes = incomingHashes?.fileSize ?: parsed.fileSizeBytes,
+                        contentHash = incomingHashes?.contentHash.orEmpty(),
+                        quickHash = incomingHashes?.quickHash.orEmpty()
+                    )
+                } else if (incomingHashes != null && (sameFileMatch.contentHash.isBlank() || sameFileMatch.quickHash.isBlank())) {
+                    bookDao.updateBookHashes(
+                        sameFileMatch.id,
+                        incomingHashes.contentHash,
+                        incomingHashes.quickHash,
+                        incomingHashes.fileSize
+                    )
+                }
                 return@runCatching sameFileMatch.id
             }
 
@@ -289,7 +622,7 @@ class LibraryRepository(
                 accentHex = chosenAccent,
                 totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
                 totalWords = parsed.totalWords,
-                fileSizeBytes = parsed.fileSizeBytes,
+                fileSizeBytes = incomingHashes?.fileSize ?: parsed.fileSizeBytes,
                 currentChapterIndex = 0,
                 currentParagraphIndex = 0,
                 progress = 0f,
@@ -298,7 +631,9 @@ class LibraryRepository(
                 isContentParsed = true,
                 addedAt = System.currentTimeMillis(),
                 lastReadAt = 0L,
-                sourceUri = uri.toString()
+                sourceUri = uri.toString(),
+                contentHash = incomingHashes?.contentHash.orEmpty(),
+                quickHash = incomingHashes?.quickHash.orEmpty()
             )
             if (parsed.chapters.isEmpty()) {
                 bookDao.insertBook(bookEntity)
@@ -350,13 +685,33 @@ class LibraryRepository(
             "${normalizeFileNameKey(b.folderPath.trim('/'))}/${normalizeFileNameKey(fname)}::${b.format.lowercase(java.util.Locale.US)}"
         }.toHashSet()
 
-        val toIndex = discovered.filter { file ->
+        val unmatchedDiscovered = discovered.filter { file ->
             val uriStr = file.uri.toString()
             val canonKey = canonicalSourceUriKey(uriStr)
             val folderNameKey = "${normalizeFileNameKey(file.relativeFolderPath.trim('/'))}/${normalizeFileNameKey(file.displayName)}::${file.format.name.lowercase(java.util.Locale.US)}"
             uriStr !in existingUris &&
                 (canonKey == null || canonKey !in existingCanonKeys) &&
                 folderNameKey !in existingFolderNameKeys
+        }
+
+        // Auto-relink any existing books whose previous sourceUri broke due to file move/rename
+        val discoveredUris = discovered.map { it.uri.toString() }.toHashSet()
+        val discoveredCanons = discovered.mapNotNull { canonicalSourceUriKey(it.uri.toString()) }.toHashSet()
+        val missingExisting = if (unmatchedDiscovered.isNotEmpty()) {
+            existingBooks.filter { b ->
+                val src = b.sourceUri.orEmpty()
+                if (src.isBlank() || src in discoveredUris) false
+                else {
+                    val c = canonicalSourceUriKey(src)
+                    if (c != null && c in discoveredCanons) false
+                    else !checkBookSourceExists(src)
+                }
+            }
+        } else emptyList()
+
+        val (relinkedIds, consumedUris) = relinkMissingBooksAgainstScanned(missingExisting, unmatchedDiscovered)
+        val toIndex = if (consumedUris.isEmpty()) unmatchedDiscovered else {
+            unmatchedDiscovered.filter { it.uri.toString() !in consumedUris }
         }
         val skipped = discovered.size - toIndex.size
 
@@ -366,6 +721,7 @@ class LibraryRepository(
                 processedCount = skipped,
                 newlyIndexedCount = 0,
                 skippedDuplicates = skipped,
+                relinkedCount = relinkedIds.size,
                 isScanning = false
             )
         )
@@ -378,12 +734,18 @@ class LibraryRepository(
         var processed = skipped
 
         for (chunk in toIndex.chunked(batchSize)) {
+            val chunkHashes = BookHashEngine.computeBatch(
+                context = context,
+                items = chunk.mapIndexed { idx, file -> idx.toLong() to file.uri.toString() },
+                computeFullHash = true
+            )
             val entities = coroutineScope {
-                chunk.map { file ->
+                chunk.mapIndexed { idx, file ->
                     async(Dispatchers.IO) {
                         semaphore.withPermit {
                             val meta = BookImportDispatcher.parseMetadataFast(context, file)
                             val accent = accents[meta.title.hashCode().and(0x7fffffff) % accents.size]
+                            val h = chunkHashes[idx.toLong()]
                             BookEntity(
                                 title = meta.title,
                                 author = meta.author,
@@ -394,7 +756,7 @@ class LibraryRepository(
                                 accentHex = accent,
                                 totalChapters = meta.estimatedChapters,
                                 totalWords = (meta.fileSizeBytes / 6L).toInt().coerceAtLeast(100),
-                                fileSizeBytes = meta.fileSizeBytes,
+                                fileSizeBytes = h?.fileSize?.takeIf { it > 0L } ?: meta.fileSizeBytes,
                                 currentChapterIndex = 0,
                                 currentParagraphIndex = 0,
                                 progress = 0f,
@@ -403,7 +765,9 @@ class LibraryRepository(
                                 isContentParsed = file.format == com.rebook.app.domain.model.BookFormat.PDF,
                                 addedAt = System.currentTimeMillis(),
                                 lastReadAt = 0L,
-                                sourceUri = file.uri.toString()
+                                sourceUri = file.uri.toString(),
+                                contentHash = h?.contentHash.orEmpty(),
+                                quickHash = h?.quickHash.orEmpty()
                             )
                         }
                     }
@@ -419,6 +783,7 @@ class LibraryRepository(
                     processedCount = processed,
                     newlyIndexedCount = newlyIndexed,
                     skippedDuplicates = skipped,
+                    relinkedCount = relinkedIds.size,
                     isScanning = false,
                     isFinished = false,
                     workers = concurrencyLimit
@@ -432,6 +797,7 @@ class LibraryRepository(
                 processedCount = discovered.size,
                 newlyIndexedCount = newlyIndexed,
                 skippedDuplicates = skipped,
+                relinkedCount = relinkedIds.size,
                 isScanning = false,
                 isFinished = true,
                 workers = concurrencyLimit
@@ -442,6 +808,8 @@ class LibraryRepository(
     /**
      * Re-scans all previously loaded SAF folders (both persisted in DataStore and
      * Android's persistedUriPermissions) to pick up newly added books without duplicating existing ones.
+     * Automatically detects & relinks moved files by contentHash/quickHash before any cleanup so
+     * moved books and their reading progress/annotations are never lost.
      */
     fun rescanLoadedFolders(
         savedFolderUris: Set<String>,
@@ -476,36 +844,70 @@ class LibraryRepository(
             }
         }
 
-        // Optional cleanup: remove books whose underlying file no longer exists on device/SAF
+        // Step 1: ALWAYS attempt hash-based auto-relink for moved books BEFORE any missing check or indexing!
+        val initialBooks = bookDao.getAllBooks()
+        val initialUris = initialBooks.mapNotNull { it.sourceUri }.toHashSet()
+        val initialCanonKeys = initialBooks.mapNotNull { canonicalSourceUriKey(it.sourceUri) }.toHashSet()
+        val initialFolderNameKeys = initialBooks.map { b ->
+            val fname = b.sourceUri?.takeIf { it.isNotBlank() }?.let {
+                runCatching { extractDisplayFileName(Uri.parse(it)) }.getOrNull()
+            }?.takeIf { it.isNotBlank() } ?: "${b.title}.${b.format}"
+            "${normalizeFileNameKey(b.folderPath.trim('/'))}/${normalizeFileNameKey(fname)}::${b.format.lowercase(java.util.Locale.US)}"
+        }.toHashSet()
+
+        val unmatchedDiscoveredPre = discovered.filter { file ->
+            val uriStr = file.uri.toString()
+            val canonKey = canonicalSourceUriKey(uriStr)
+            val folderNameKey = "${normalizeFileNameKey(file.relativeFolderPath.trim('/'))}/${normalizeFileNameKey(file.displayName)}::${file.format.name.lowercase(java.util.Locale.US)}"
+            uriStr !in initialUris &&
+                (canonKey == null || canonKey !in initialCanonKeys) &&
+                folderNameKey !in initialFolderNameKeys
+        }
+        val missingBeforeRelink = initialBooks.filter { b ->
+            val src = b.sourceUri.orEmpty()
+            if (src.isBlank() || src in seenUris) false
+            else {
+                val canon = canonicalSourceUriKey(src)
+                if (canon != null && canon in seenCanonKeys) false
+                else !checkBookSourceExists(src)
+            }
+        }
+        val (relinkedIds, consumedRelinkUris) = relinkMissingBooksAgainstScanned(
+            missingBooks = missingBeforeRelink,
+            candidates = unmatchedDiscoveredPre
+        )
+        val relinkedCount = relinkedIds.size
+
+        // Optional cleanup: remove DB entries (never physical files) whose underlying file truly no longer exists
         var removedMissing = 0
         val removedMissingEntries = mutableListOf<RemovedMissingBookEntry>()
         if (removeMissingFiles) {
-            val allBooks = bookDao.getAllBooks()
             val missingIds = mutableListOf<Long>()
-            for (b in allBooks) {
-                val src = b.sourceUri.orEmpty()
-                if (src.isBlank()) continue
-                if (src in seenUris) continue
-                val canon = canonicalSourceUriKey(src)
-                if (canon != null && canon in seenCanonKeys) continue
-                val exists = checkBookSourceExists(src)
-                if (!exists) {
-                    missingIds.add(b.id)
-                    removedMissingEntries.add(
-                        RemovedMissingBookEntry(
-                            title = b.title,
-                            folderPath = b.folderPath,
-                            format = b.format,
-                            sourceUri = src
-                        )
+            val removedAtNow = System.currentTimeMillis()
+            for (b in missingBeforeRelink) {
+                if (b.id in relinkedIds) continue
+                missingIds.add(b.id)
+                val fname = b.sourceUri?.takeIf { it.isNotBlank() }?.let {
+                    runCatching { extractDisplayFileName(Uri.parse(it)) }.getOrNull()
+                }.orEmpty()
+                removedMissingEntries.add(
+                    RemovedMissingBookEntry(
+                        title = b.title,
+                        fileName = fname,
+                        folderPath = b.folderPath,
+                        format = b.format,
+                        sourceUri = b.sourceUri.orEmpty(),
+                        fileSizeBytes = b.fileSizeBytes,
+                        removedAt = removedAtNow
                     )
-                }
+                )
             }
             if (missingIds.isNotEmpty()) {
                 missingIds.chunked(200).forEach { batch ->
                     bookDao.deleteBooks(batch)
                 }
                 removedMissing = missingIds.size
+                appendRemovedMissingHistory(removedMissingEntries)
             }
         }
 
@@ -516,6 +918,7 @@ class LibraryRepository(
             emit(
                 FolderImportProgress(
                     totalDiscovered = 0,
+                    relinkedCount = relinkedCount,
                     removedMissingCount = removedMissing,
                     removedMissingBooks = removedMissingEntries,
                     dedupedCount = deduped,
@@ -540,7 +943,8 @@ class LibraryRepository(
             val uriStr = file.uri.toString()
             val canonKey = canonicalSourceUriKey(uriStr)
             val folderNameKey = "${normalizeFileNameKey(file.relativeFolderPath.trim('/'))}/${normalizeFileNameKey(file.displayName)}::${file.format.name.lowercase(java.util.Locale.US)}"
-            uriStr !in existingUris &&
+            uriStr !in consumedRelinkUris &&
+                uriStr !in existingUris &&
                 (canonKey == null || canonKey !in existingCanonKeys) &&
                 folderNameKey !in existingFolderNameKeys
         }
@@ -552,6 +956,7 @@ class LibraryRepository(
                 processedCount = skipped,
                 newlyIndexedCount = 0,
                 skippedDuplicates = skipped,
+                relinkedCount = relinkedCount,
                 isScanning = false
             )
         )
@@ -564,12 +969,18 @@ class LibraryRepository(
         var processed = skipped
 
         for (chunk in toIndex.chunked(batchSize)) {
+            val chunkHashes = BookHashEngine.computeBatch(
+                context = context,
+                items = chunk.mapIndexed { idx, file -> idx.toLong() to file.uri.toString() },
+                computeFullHash = true
+            )
             val entities = coroutineScope {
-                chunk.map { file ->
+                chunk.mapIndexed { idx, file ->
                     async(Dispatchers.IO) {
                         semaphore.withPermit {
                             val meta = BookImportDispatcher.parseMetadataFast(context, file)
                             val accent = accents[meta.title.hashCode().and(0x7fffffff) % accents.size]
+                            val h = chunkHashes[idx.toLong()]
                             BookEntity(
                                 title = meta.title,
                                 author = meta.author,
@@ -580,7 +991,7 @@ class LibraryRepository(
                                 accentHex = accent,
                                 totalChapters = meta.estimatedChapters,
                                 totalWords = (meta.fileSizeBytes / 6L).toInt().coerceAtLeast(100),
-                                fileSizeBytes = meta.fileSizeBytes,
+                                fileSizeBytes = h?.fileSize?.takeIf { it > 0L } ?: meta.fileSizeBytes,
                                 currentChapterIndex = 0,
                                 currentParagraphIndex = 0,
                                 progress = 0f,
@@ -589,7 +1000,9 @@ class LibraryRepository(
                                 isContentParsed = file.format == com.rebook.app.domain.model.BookFormat.PDF,
                                 addedAt = System.currentTimeMillis(),
                                 lastReadAt = 0L,
-                                sourceUri = file.uri.toString()
+                                sourceUri = file.uri.toString(),
+                                contentHash = h?.contentHash.orEmpty(),
+                                quickHash = h?.quickHash.orEmpty()
                             )
                         }
                     }
@@ -605,6 +1018,7 @@ class LibraryRepository(
                     processedCount = processed,
                     newlyIndexedCount = newlyIndexed,
                     skippedDuplicates = skipped,
+                    relinkedCount = relinkedCount,
                     isScanning = false,
                     isFinished = false,
                     workers = concurrencyLimit
@@ -618,6 +1032,7 @@ class LibraryRepository(
                 processedCount = discovered.size,
                 newlyIndexedCount = newlyIndexed,
                 skippedDuplicates = skipped,
+                relinkedCount = relinkedCount,
                 removedMissingCount = removedMissing,
                 removedMissingBooks = removedMissingEntries,
                 dedupedCount = deduped,
@@ -1027,7 +1442,9 @@ class LibraryRepository(
         uri: Uri,
         fileName: String,
         fileSizeBytes: Long,
-        folderPath: String
+        folderPath: String,
+        precomputedContentHash: String = "",
+        precomputedQuickHash: String = ""
     ): Long? = withContext(Dispatchers.IO) {
         if (fileSizeBytes <= 0L) return@withContext null
         val uriStr = uri.toString()
@@ -1035,6 +1452,13 @@ class LibraryRepository(
         val incomingNorm = normalizeFileNameKey(fileName)
         val cleanFolder = folderPath.trim('/')
         val incomingFolderNorm = normalizeFileNameKey(cleanFolder)
+
+        val computedHashes = if (precomputedContentHash.isBlank() || precomputedQuickHash.isBlank()) {
+            BookHashEngine.computeForUri(context, uriStr, computeFullHash = true)
+        } else null
+        val effContentHash = precomputedContentHash.ifBlank { computedHashes?.contentHash.orEmpty() }
+        val effQuickHash = precomputedQuickHash.ifBlank { computedHashes?.quickHash.orEmpty() }
+        val effSize = computedHashes?.fileSize?.takeIf { it > 0L } ?: fileSizeBytes
 
         fun isSameFolder(existingFolder: String): Boolean {
             val ef = normalizeFileNameKey(existingFolder.trim('/'))
@@ -1056,10 +1480,42 @@ class LibraryRepository(
                     )
         }
         if (preDup != null) {
-            if (preDup.fileSizeBytes != fileSizeBytes || preDup.sourceUri != uriStr) {
-                bookDao.updateBook(preDup.copy(fileSizeBytes = fileSizeBytes, sourceUri = uriStr))
+            if (preDup.fileSizeBytes != effSize || preDup.sourceUri != uriStr ||
+                (effContentHash.isNotBlank() && preDup.contentHash != effContentHash) ||
+                (effQuickHash.isNotBlank() && preDup.quickHash != effQuickHash)
+            ) {
+                bookDao.updateBook(
+                    preDup.copy(
+                        fileSizeBytes = effSize,
+                        sourceUri = uriStr,
+                        contentHash = effContentHash.ifBlank { preDup.contentHash },
+                        quickHash = effQuickHash.ifBlank { preDup.quickHash }
+                    )
+                )
             }
             return@withContext null
+        }
+
+        // If an existing book with the exact same hash has a broken old sourceUri, relink it!
+        if (effContentHash.isNotBlank() || effQuickHash.isNotBlank()) {
+            val brokenHashMatch = preBooks.firstOrNull { b ->
+                val sameHash = (effContentHash.isNotBlank() && b.contentHash == effContentHash) ||
+                    (effQuickHash.isNotBlank() && b.quickHash == effQuickHash)
+                sameHash && (b.sourceUri.isNullOrBlank() || !checkBookSourceExists(b.sourceUri))
+            }
+            if (brokenHashMatch != null) {
+                val collectionName = if (cleanFolder.isEmpty()) "Library" else cleanFolder.substringBefore('/')
+                relinkMovedBook(
+                    bookId = brokenHashMatch.id,
+                    newSourceUri = uriStr,
+                    newFolderPath = cleanFolder,
+                    newCollection = collectionName,
+                    fileSizeBytes = effSize,
+                    contentHash = effContentHash,
+                    quickHash = effQuickHash
+                )
+                return@withContext null
+            }
         }
 
         val parsed = runCatching { BookImportDispatcher.parseFromUri(context, uri) }.getOrNull()
@@ -1079,13 +1535,23 @@ class LibraryRepository(
                     (
                         isSameFolder(b.folderPath) &&
                             b.format.equals(parsed.format.name, ignoreCase = true) &&
-                            b.fileSizeBytes == fileSizeBytes &&
+                            b.fileSizeBytes == effSize &&
                             b.title.trim().equals(parsed.title.trim(), ignoreCase = true)
                         )
             }
             if (sameExisting != null) {
-                if (sameExisting.fileSizeBytes != fileSizeBytes || sameExisting.sourceUri != uriStr) {
-                    bookDao.updateBook(sameExisting.copy(fileSizeBytes = fileSizeBytes, sourceUri = uriStr))
+                if (sameExisting.fileSizeBytes != effSize || sameExisting.sourceUri != uriStr ||
+                    (effContentHash.isNotBlank() && sameExisting.contentHash != effContentHash) ||
+                    (effQuickHash.isNotBlank() && sameExisting.quickHash != effQuickHash)
+                ) {
+                    bookDao.updateBook(
+                        sameExisting.copy(
+                            fileSizeBytes = effSize,
+                            sourceUri = uriStr,
+                            contentHash = effContentHash.ifBlank { sameExisting.contentHash },
+                            quickHash = effQuickHash.ifBlank { sameExisting.quickHash }
+                        )
+                    )
                 }
                 return@withLock null
             }
@@ -1104,7 +1570,7 @@ class LibraryRepository(
                 accentHex = chosenAccent,
                 totalChapters = parsed.pageCountOverride ?: parsed.chapters.size.coerceAtLeast(1),
                 totalWords = parsed.totalWords,
-                fileSizeBytes = fileSizeBytes,
+                fileSizeBytes = effSize,
                 currentChapterIndex = 0,
                 currentParagraphIndex = 0,
                 progress = 0f,
@@ -1113,7 +1579,9 @@ class LibraryRepository(
                 isContentParsed = parsed.chapters.isNotEmpty(),
                 addedAt = System.currentTimeMillis(),
                 lastReadAt = 0L,
-                sourceUri = uriStr
+                sourceUri = uriStr,
+                contentHash = effContentHash,
+                quickHash = effQuickHash
             )
 
             if (parsed.chapters.isEmpty()) {
@@ -1150,12 +1618,15 @@ class LibraryRepository(
         newFileSizeBytes: Long
     ) = withContext(Dispatchers.IO) {
         val existing = bookDao.getBookById(bookId) ?: return@withContext
+        val newHashes = BookHashEngine.computeForUri(context, newSourceUri, computeFullHash = true)
         bookDao.deleteChaptersForBook(bookId)
         bookDao.updateBook(
             existing.copy(
                 sourceUri = newSourceUri,
-                fileSizeBytes = newFileSizeBytes,
-                isContentParsed = false
+                fileSizeBytes = newHashes?.fileSize?.takeIf { it > 0L } ?: newFileSizeBytes,
+                isContentParsed = false,
+                contentHash = newHashes?.contentHash ?: existing.contentHash,
+                quickHash = newHashes?.quickHash ?: existing.quickHash
             )
         )
     }

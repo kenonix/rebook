@@ -2312,10 +2312,389 @@ pub fn salvage_epubs_batch_native(tasks: Vec<NativeSalvageTask>) -> Vec<NativeSa
         .collect()
 }
 
+// =============================================================================
+// High-speed native SHA-256 + Quick-Hash (FIPS 180-4, zero extra dependencies)
+// =============================================================================
+
+const QUICK_HASH_CHUNK_LEN: usize = 65_536; // 64 KiB head + 64 KiB tail
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            for byte in word.to_be_bytes() {
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+}
+
+fn compute_quick_hash_from_slices(file_size: u64, head: &[u8], tail: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    let prefix = format!("q1:{}:", file_size);
+    hasher.update(prefix.as_bytes());
+    hasher.update(head);
+    if !tail.is_empty() {
+        hasher.update(tail);
+    }
+    hasher.finalize_hex()
+}
+
+fn compute_file_hashes_handle(
+    mut file: File,
+    compute_full_hash: bool,
+) -> (u64, Option<String>, Option<String>) {
+    use std::io::{Seek, SeekFrom};
+
+    if !compute_full_hash {
+        let size = file
+            .seek(SeekFrom::End(0))
+            .ok()
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| file.metadata().map(|m| m.len()).unwrap_or(0));
+        if size == 0 {
+            return (0, None, None);
+        }
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return (size, None, None);
+        }
+        if size <= (QUICK_HASH_CHUNK_LEN as u64) * 2 {
+            let mut all = vec![0u8; size as usize];
+            let n = read_up_to(&mut file, &mut all);
+            if n as u64 != size {
+                return (n as u64, None, None);
+            }
+            let qh = compute_quick_hash_from_slices(size, &all, &[]);
+            let mut full = Sha256::new();
+            full.update(&all);
+            return (size, Some(qh), Some(full.finalize_hex()));
+        } else {
+            let mut head = vec![0u8; QUICK_HASH_CHUNK_LEN];
+            let hn = read_up_to(&mut file, &mut head);
+            if hn != QUICK_HASH_CHUNK_LEN {
+                return (size, None, None);
+            }
+            if file
+                .seek(SeekFrom::Start(size - QUICK_HASH_CHUNK_LEN as u64))
+                .is_err()
+            {
+                return (size, None, None);
+            }
+            let mut tail = vec![0u8; QUICK_HASH_CHUNK_LEN];
+            let tn = read_up_to(&mut file, &mut tail);
+            if tn != QUICK_HASH_CHUNK_LEN {
+                return (size, None, None);
+            }
+            let qh = compute_quick_hash_from_slices(size, &head, &tail);
+            return (size, Some(qh), None);
+        }
+    }
+
+    // Single streaming pass: computes full SHA-256 AND exact quick_hash (q1:<size>:head64k+tail64k)
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut full_hasher = Sha256::new();
+    let mut head_buf: Vec<u8> = Vec::with_capacity(QUICK_HASH_CHUNK_LEN * 2);
+    let mut tail_ring = vec![0u8; QUICK_HASH_CHUNK_LEN];
+    let mut tail_pos = 0usize;
+    let mut total_size = 0u64;
+    let mut buf = [0u8; 65_536];
+
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                full_hasher.update(slice);
+
+                // Keep up to 128 KiB from start so files <= 128 KiB hash whole content for quick_hash
+                if head_buf.len() < QUICK_HASH_CHUNK_LEN * 2 {
+                    let take = (QUICK_HASH_CHUNK_LEN * 2 - head_buf.len()).min(n);
+                    head_buf.extend_from_slice(&slice[..take]);
+                }
+
+                // Maintain circular buffer of the last 64 KiB
+                if n >= QUICK_HASH_CHUNK_LEN {
+                    tail_ring.copy_from_slice(&slice[n - QUICK_HASH_CHUNK_LEN..]);
+                    tail_pos = 0;
+                } else {
+                    let first_part = (QUICK_HASH_CHUNK_LEN - tail_pos).min(n);
+                    tail_ring[tail_pos..tail_pos + first_part].copy_from_slice(&slice[..first_part]);
+                    let rem = n - first_part;
+                    if rem > 0 {
+                        tail_ring[..rem].copy_from_slice(&slice[first_part..]);
+                    }
+                    tail_pos = (tail_pos + n) % QUICK_HASH_CHUNK_LEN;
+                }
+
+                total_size += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return (total_size, None, None),
+        }
+    }
+
+    if total_size == 0 {
+        return (0, None, None);
+    }
+
+    let content_hash = full_hasher.finalize_hex();
+    let quick_hash = if total_size <= (QUICK_HASH_CHUNK_LEN as u64) * 2 {
+        compute_quick_hash_from_slices(total_size, &head_buf[..total_size as usize], &[])
+    } else {
+        let mut ordered_tail = Vec::with_capacity(QUICK_HASH_CHUNK_LEN);
+        ordered_tail.extend_from_slice(&tail_ring[tail_pos..]);
+        ordered_tail.extend_from_slice(&tail_ring[..tail_pos]);
+        compute_quick_hash_from_slices(total_size, &head_buf[..QUICK_HASH_CHUNK_LEN], &ordered_tail)
+    };
+
+    (total_size, Some(quick_hash), Some(content_hash))
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeHashTask {
+    pub task_id: i64,
+    pub fd: i32,
+    pub file_path: String,
+    pub compute_full_hash: bool,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NativeHashResult {
+    pub task_id: i64,
+    pub file_size: u64,
+    pub quick_hash: Option<String>,
+    pub content_hash: Option<String>,
+}
+
+/// Multi-threaded (Rayon) zero-copy batch file hashing for content-addressable book tracking.
+#[uniffi::export]
+pub fn hash_books_batch_native(tasks: Vec<NativeHashTask>) -> Vec<NativeHashResult> {
+    tasks
+        .into_par_iter()
+        .map(|task| {
+            let file_opt: Option<File> = if task.fd >= 0 {
+                #[cfg(unix)]
+                unsafe {
+                    use std::os::unix::io::FromRawFd;
+                    Some(File::from_raw_fd(task.fd))
+                }
+                #[cfg(not(unix))]
+                {
+                    File::open(&task.file_path).ok()
+                }
+            } else if !task.file_path.is_empty() {
+                File::open(&task.file_path).ok()
+            } else {
+                None
+            };
+
+            let Some(file) = file_opt else {
+                return NativeHashResult {
+                    task_id: task.task_id,
+                    file_size: 0,
+                    quick_hash: None,
+                    content_hash: None,
+                };
+            };
+
+            let (file_size, quick_hash, content_hash) =
+                compute_file_hashes_handle(file, task.compute_full_hash);
+            NativeHashResult {
+                task_id: task.task_id,
+                file_size,
+                quick_hash,
+                content_hash,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn test_sha256_nist_vectors() {
+        assert_eq!(
+            Sha256::new().finalize_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h1 = Sha256::new();
+        h1.update(b"abc");
+        assert_eq!(
+            h1.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut h2 = Sha256::new();
+        h2.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            h2.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn test_quick_hash_consistency_between_full_and_fast_modes() {
+        let dir = std::env::temp_dir().join("rebook_hash_test");
+        let _ = fs::create_dir_all(&dir);
+        for (idx, size) in [1024usize, 131_072usize, 131_073usize, 300_000usize].iter().enumerate() {
+            let p = dir.join(format!("sample_{idx}.bin"));
+            let data: Vec<u8> = (0..*size).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+            fs::write(&p, &data).unwrap();
+
+            let r_full = hash_books_batch_native(vec![NativeHashTask {
+                task_id: idx as i64,
+                fd: -1,
+                file_path: p.to_string_lossy().into_owned(),
+                compute_full_hash: true,
+            }]);
+            let r_fast = hash_books_batch_native(vec![NativeHashTask {
+                task_id: idx as i64,
+                fd: -1,
+                file_path: p.to_string_lossy().into_owned(),
+                compute_full_hash: false,
+            }]);
+
+            assert_eq!(r_full[0].file_size, *size as u64);
+            assert_eq!(r_fast[0].file_size, *size as u64);
+            assert!(r_full[0].quick_hash.is_some());
+            assert!(r_full[0].content_hash.is_some());
+            assert_eq!(r_full[0].quick_hash, r_fast[0].quick_hash);
+
+            let mut expected_full = Sha256::new();
+            expected_full.update(&data);
+            assert_eq!(r_full[0].content_hash.as_deref(), Some(expected_full.finalize_hex().as_str()));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn benchmark_real_epub_if_present() {

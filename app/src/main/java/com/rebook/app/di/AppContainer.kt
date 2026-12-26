@@ -24,7 +24,8 @@ class AppContainer(context: Context) {
     val sftpSyncManager: SftpSyncManager = SftpSyncManager(
         context = appContext,
         libraryRepository = libraryRepository,
-        configRepository = sftpConfigRepository
+        configRepository = sftpConfigRepository,
+        syncBaselineDao = database.syncBaselineDao()
     )
     val bookIntegrityChecker: BookIntegrityChecker = BookIntegrityChecker(
         context = appContext,

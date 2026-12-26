@@ -79,9 +79,32 @@ class LibraryViewModel(
     val removeMissingOnRescan: StateFlow<Boolean> = _removeMissingOnRescan
     private val _removedMissingBooks = MutableStateFlow<List<RemovedMissingBookEntry>>(emptyList())
     val removedMissingBooks: StateFlow<List<RemovedMissingBookEntry>> = _removedMissingBooks
+    private val _removedMissingHistory = MutableStateFlow<List<RemovedMissingBookEntry>>(emptyList())
+    val removedMissingHistory: StateFlow<List<RemovedMissingBookEntry>> = _removedMissingHistory
+    private val _showRemovedMissingDialog = MutableStateFlow(false)
+    val showRemovedMissingDialog: StateFlow<Boolean> = _showRemovedMissingDialog
+
+    fun openRemovedMissingHistoryDialog() {
+        viewModelScope.launch {
+            val history = repository.loadRemovedMissingHistory()
+            _removedMissingHistory.value = history
+            _removedMissingBooks.value = history
+            _showRemovedMissingDialog.value = true
+        }
+    }
 
     fun dismissRemovedMissingBooks() {
-        _removedMissingBooks.value = emptyList()
+        _showRemovedMissingDialog.value = false
+    }
+
+    fun clearRemovedMissingHistory() {
+        viewModelScope.launch {
+            repository.clearRemovedMissingHistory()
+            _removedMissingHistory.value = emptyList()
+            _removedMissingBooks.value = emptyList()
+            _showRemovedMissingDialog.value = false
+            statusMessageFlow.value = "없는 파일 삭제 내역을 비웠습니다"
+        }
     }
     private val currentFolderPathFlow = MutableStateFlow("")
     private val searchQueryFlow = MutableStateFlow("")
@@ -92,6 +115,7 @@ class LibraryViewModel(
     init {
         viewModelScope.launch {
             repository.ensureSeeded()
+            _removedMissingHistory.value = repository.loadRemovedMissingHistory()
             val sftpCfg = sftpConfigRepository.getConfig()
             if (sftpCfg.autoSyncOnStart && sftpCfg.isConfigured) {
                 sftpSyncManager.syncNow(sftpCfg).onSuccess { summary ->
@@ -380,10 +404,15 @@ class LibraryViewModel(
                         isFolderTreeModeFlow.value = true
                         currentFolderPathFlow.value = ""
                     }
+                    val relinkPart = if (progress.relinkedCount > 0) {
+                        " · 위치 재연결 ${progress.relinkedCount}권"
+                    } else ""
                     statusMessageFlow.value = when {
                         progress.totalDiscovered == 0 -> "EPUB, PDF, TXT, Markdown 파일을 찾지 못했습니다"
+                        progress.newlyIndexedCount == 0 && progress.relinkedCount > 0 ->
+                            "총 ${progress.totalDiscovered}권 확인$relinkPart"
                         progress.newlyIndexedCount == 0 -> "총 ${progress.totalDiscovered}권 모두 이미 등록되어 있습니다"
-                        else -> "${progress.newlyIndexedCount}권 새로 추가됨 (${progress.skippedDuplicates}권 중복 건너뜀)"
+                        else -> "${progress.newlyIndexedCount}권 새로 추가됨 (${progress.skippedDuplicates}권 중복 건너뜀)$relinkPart"
                     }
                 }
             }
@@ -416,7 +445,12 @@ class LibraryViewModel(
                     folderImportFlow.value = null
                     if (progress.removedMissingBooks.isNotEmpty()) {
                         _removedMissingBooks.value = progress.removedMissingBooks
+                        _removedMissingHistory.value = repository.loadRemovedMissingHistory()
+                        _showRemovedMissingDialog.value = true
                     }
+                    val relinkPart = if (progress.relinkedCount > 0) {
+                        " · 위치 재연결 ${progress.relinkedCount}권"
+                    } else ""
                     val removedPart = if (progress.removedMissingCount > 0) {
                         " · 없는 파일 ${progress.removedMissingCount}권 삭제됨"
                     } else ""
@@ -424,14 +458,14 @@ class LibraryViewModel(
                         " · 중복 ${progress.dedupedCount}권 정리됨"
                     } else ""
                     statusMessageFlow.value = when {
-                        progress.totalDiscovered == 0 && (progress.removedMissingCount > 0 || progress.dedupedCount > 0) ->
-                            "재스캔 완료$removedPart$dedupPart"
+                        progress.totalDiscovered == 0 && (progress.removedMissingCount > 0 || progress.dedupedCount > 0 || progress.relinkedCount > 0) ->
+                            "재스캔 완료$relinkPart$removedPart$dedupPart"
                         progress.totalDiscovered == 0 ->
                             "등록된 기존 폴더가 없거나 책 파일을 찾지 못했습니다"
                         progress.newlyIndexedCount == 0 ->
-                            "기존 폴더 스캔 완료: 총 ${progress.totalDiscovered}권 (새 책 없음)$removedPart$dedupPart"
+                            "기존 폴더 스캔 완료: 총 ${progress.totalDiscovered}권 (새 책 없음)$relinkPart$removedPart$dedupPart"
                         else ->
-                            "기존 폴더 스캔 완료: ${progress.newlyIndexedCount}권 새로 추가됨$removedPart$dedupPart"
+                            "기존 폴더 스캔 완료: ${progress.newlyIndexedCount}권 새로 추가됨$relinkPart$removedPart$dedupPart"
                     }
                 }
             }

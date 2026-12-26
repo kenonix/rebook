@@ -98,6 +98,45 @@ interface BookDao {
     @Query("UPDATE books SET pageTurnDirectionOverride = :direction WHERE id = :bookId")
     suspend fun updateBookPageTurnDirection(bookId: Long, direction: String?)
 
+    @Query(
+        """
+        UPDATE books
+        SET contentHash = :contentHash,
+            quickHash = :quickHash,
+            fileSizeBytes = CASE WHEN :fileSizeBytes > 0 THEN :fileSizeBytes ELSE fileSizeBytes END
+        WHERE id = :bookId
+        """
+    )
+    suspend fun updateBookHashes(bookId: Long, contentHash: String, quickHash: String, fileSizeBytes: Long)
+
+    @Query(
+        """
+        UPDATE books
+        SET sourceUri = :sourceUri,
+            folderPath = :folderPath,
+            collection = :collection,
+            fileSizeBytes = CASE WHEN :fileSizeBytes > 0 THEN :fileSizeBytes ELSE fileSizeBytes END,
+            contentHash = CASE WHEN :contentHash != '' THEN :contentHash ELSE contentHash END,
+            quickHash = CASE WHEN :quickHash != '' THEN :quickHash ELSE quickHash END
+        WHERE id = :bookId
+        """
+    )
+    suspend fun relinkMovedBook(
+        bookId: Long,
+        sourceUri: String,
+        folderPath: String,
+        collection: String,
+        fileSizeBytes: Long,
+        contentHash: String,
+        quickHash: String
+    )
+
+    @Query("SELECT * FROM books WHERE contentHash = :contentHash AND contentHash != ''")
+    suspend fun findByContentHash(contentHash: String): List<BookEntity>
+
+    @Query("SELECT * FROM books WHERE quickHash = :quickHash AND quickHash != ''")
+    suspend fun findByQuickHash(quickHash: String): List<BookEntity>
+
     @Query("SELECT * FROM folder_settings")
     fun observeAllFolderSettings(): Flow<List<FolderSettingsEntity>>
 

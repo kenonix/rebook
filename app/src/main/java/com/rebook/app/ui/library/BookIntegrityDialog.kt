@@ -100,8 +100,8 @@ fun BookIntegrityDialog(
             ) {
                 Text(
                     text = tr(
-                        "서재의 모든 책(EPUB/PDF/TXT/MD)을 정밀 검사합니다. 손상 파일은 SFTP 서버 정상본 또는 ZIP 구조 복구로 복원하거나 리스트로 출력할 수 있습니다.",
-                        "Deep-verifies all books (EPUB/PDF/TXT/MD). Corrupted files can be restored from SFTP/ZIP salvage or exported as a report."
+                        "서재의 모든 책(EPUB/PDF/TXT/MD)을 정밀 검사하고 해시 DB로 이동된 파일을 자동 재연결합니다. 손상 파일은 SFTP 서버 정상본 또는 ZIP 구조 복구로 복원할 수 있습니다.",
+                        "Deep-verifies all books (EPUB/PDF/TXT/MD) and auto-relinks moved files via hash DB. Corrupted files can be restored from SFTP or ZIP salvage."
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.foregroundMuted
@@ -158,8 +158,9 @@ fun BookIntegrityDialog(
                                 color = if (allHealthy) colors.foreground else MaterialTheme.colorScheme.error,
                                 fontWeight = FontWeight.SemiBold
                             )
+                            val relinkLabel = if (state.relinkedBooks > 0) " · 위치 재연결 ${state.relinkedBooks}권" else ""
                             Text(
-                                text = "전체 ${state.totalBooks}권 · 정상 ${state.healthyBooks}권 · 복원 ${state.repairedBooks}권 · 손상 ${state.issues.size}권",
+                                text = "전체 ${state.totalBooks}권 · 정상 ${state.healthyBooks}권$relinkLabel · 복원 ${state.repairedBooks}권 · 손상 ${state.issues.size}권",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.foregroundMuted
                             )

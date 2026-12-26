@@ -4,14 +4,18 @@ import android.content.Context
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpException
+import com.jcraft.jsch.SftpProgressMonitor
+import com.rebook.app.data.local.dao.SyncBaselineDao
 import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
+import com.rebook.app.data.local.entity.SyncBaselineEntity
 import com.rebook.app.data.repository.LibraryRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -64,6 +68,8 @@ data class SftpSyncStatus(
 data class SftpSyncSummary(
     val downloadedBooks: Int = 0,
     val uploadedBooks: Int = 0,
+    val movedLocalBooks: Int = 0,
+    val movedRemoteBooks: Int = 0,
     val repairedRemoteBooks: Int = 0,
     val updatedProgressCount: Int = 0,
     val mergedAnnotationsCount: Int = 0,
@@ -78,6 +84,12 @@ data class SftpSyncSummary(
             "다운로드 ${downloadedBooks}권",
             "업로드 ${uploadedBooks}권"
         )
+        if (movedLocalBooks > 0) {
+            parts.add("로컬 이동 ${movedLocalBooks}권")
+        }
+        if (movedRemoteBooks > 0) {
+            parts.add("서버 이동 ${movedRemoteBooks}권")
+        }
         if (repairedRemoteBooks > 0) {
             parts.add("서버 복구 ${repairedRemoteBooks}권")
         }
@@ -100,26 +112,30 @@ data class SftpSyncSummary(
 }
 
 /**
- * High-speed parallel, conflict-safe, non-destructive bidirectional SFTP sync engine.
+ * High-speed parallel, conflict-safe, strictly non-destructive bidirectional SFTP sync engine.
  *
  * Features:
+ * - Content-hash + 3-way baseline sync: tracks folder moves & renames on both server and local
+ *   without ever duplicating books or deleting any book file
  * - Multi-worker parallel SFTP transfers (up to 6 concurrent sessions/channels + 256KB buffers)
- * - Parallel Rust native metadata/cover indexing via [LibraryRepository.importSyncedBookUri]
- * - External SD card / SAF folder target support (`localTreeUri`) with safe atomic `.part` staging
+ * - Parallel Rust native metadata/cover/hash indexing
+ * - External SD card / SAF folder target support (`localTreeUri`) with atomic OS moves & `.part` staging
  * - Format-aware file integrity verification (EPUB ZIP structure, PDF PdfRenderer, TXT/MD check)
  *   and exportable corrupted-file report list
- * - Non-destructive & fail-closed design: never auto-deletes books on network failure
+ * - Strictly non-destructive & fail-closed design: never auto-deletes books on either side
  */
 class SftpSyncManager(
     private val context: Context,
     private val libraryRepository: LibraryRepository,
-    private val configRepository: SftpConfigRepository
+    private val configRepository: SftpConfigRepository,
+    private val syncBaselineDao: SyncBaselineDao
 ) {
     companion object {
         private val SUPPORTED_EXTS = setOf("epub", "pdf", "txt", "md")
         private const val META_DIR = ".rebook_sync"
         private const val CORRUPTED_BACKUP_DIR = ".rebook_corrupted_backup"
         private const val STATE_FILE = "state_v1.json"
+        private const val MANIFEST_FILE = "manifest_v2.json"
         private const val CONNECT_TIMEOUT_MS = 12_000
         private const val IO_BUFFER_BYTES = 256 * 1024
 
@@ -144,6 +160,21 @@ class SftpSyncManager(
     private val _status = MutableStateFlow(SftpSyncStatus())
     val status: StateFlow<SftpSyncStatus> = _status.asStateFlow()
 
+    /**
+     * Dedicated staging directory inside `filesDir` (NEVER `cacheDir`) so Android OS
+     * StorageManager / cache-quota eviction cannot unlink in-flight SFTP `.part`/`.tmp` files.
+     */
+    private fun sftpStagingDir(): File = File(context.filesDir, "sftp_staging").apply { mkdirs() }
+
+    private fun clearStagingDir() {
+        runCatching {
+            val dir = File(context.filesDir, "sftp_staging")
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
     private data class RemoteFileEntry(
         val relPath: String,
         val fullPath: String,
@@ -152,6 +183,222 @@ class SftpSyncManager(
         val size: Long,
         val mtimeSec: Long
     )
+
+    private data class RemoteManifestEntry(
+        val relPath: String,
+        val size: Long,
+        val mtimeSec: Long,
+        val contentHash: String,
+        val quickHash: String
+    )
+
+    private fun readExactBytes(ins: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArray(maxBytes)
+        var offset = 0
+        while (offset < maxBytes) {
+            val n = ins.read(out, offset, maxBytes - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        return if (offset == maxBytes) out else out.copyOf(offset)
+    }
+
+    /**
+     * Fast SFTP range probe: reads ONLY head 64 KiB + tail 64 KiB over SFTP (128 KiB total even for
+     * huge PDFs) to compute the exact canonical `quickHash` matching local files.
+     * For files <= 128 KiB, computes BOTH `quickHash` and full SHA-256 `contentHash` in a single read.
+     */
+    private fun probeRemoteQuickHash(sftp: ChannelSftp, remote: RemoteFileEntry): BookFileHashes? {
+        if (remote.size <= 0L) return null
+        val chunkLen = BookHashEngine.QUICK_HASH_CHUNK_LEN
+        return runCatching {
+            if (remote.size <= chunkLen * 2L) {
+                val all = sftp.get(remote.fullPath).use { ins ->
+                    readExactBytes(ins, remote.size.toInt())
+                }
+                if (all.size.toLong() != remote.size) return@runCatching null
+                val qh = BookHashEngine.computeQuickHashFromHeadAndTail(remote.size, all)
+                val full = BookHashEngine.computeFullSha256(all)
+                BookFileHashes(fileSize = remote.size, quickHash = qh, contentHash = full)
+            } else {
+                val head = sftp.get(remote.fullPath).use { ins ->
+                    readExactBytes(ins, chunkLen)
+                }
+                if (head.size != chunkLen) return@runCatching null
+                val tailOffset = remote.size - chunkLen.toLong()
+                val tail = sftp.get(remote.fullPath, null as SftpProgressMonitor?, tailOffset).use { ins ->
+                    readExactBytes(ins, chunkLen)
+                }
+                if (tail.size != chunkLen) return@runCatching null
+                val qh = BookHashEngine.computeQuickHashFromHeadAndTail(remote.size, head, tail)
+                BookFileHashes(fileSize = remote.size, quickHash = qh, contentHash = "")
+            }
+        }.getOrNull()
+    }
+
+    private fun loadRemoteManifest(sftp: ChannelSftp, remoteRoot: String): MutableMap<String, RemoteManifestEntry> {
+        val out = HashMap<String, RemoteManifestEntry>()
+        val manifestPath = joinRemote(joinRemote(remoteRoot, META_DIR), MANIFEST_FILE)
+        runCatching {
+            val baos = ByteArrayOutputStream()
+            sftp.get(manifestPath, baos)
+            val root = JSONObject(baos.toString("UTF-8"))
+            val filesObj = root.optJSONObject("files") ?: return@runCatching
+            val keys = filesObj.keys()
+            while (keys.hasNext()) {
+                val rel = keys.next()
+                val item = filesObj.optJSONObject(rel) ?: continue
+                val size = item.optLong("size", 0L)
+                val mtime = item.optLong("mtimeSec", 0L)
+                val cHash = item.optString("contentHash", "")
+                val qHash = item.optString("quickHash", "")
+                if (size > 0L && (cHash.isNotBlank() || qHash.isNotBlank())) {
+                    out[normalizeKey(rel)] = RemoteManifestEntry(
+                        relPath = rel,
+                        size = size,
+                        mtimeSec = mtime,
+                        contentHash = cHash,
+                        quickHash = qHash
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    private fun saveRemoteManifest(
+        sftp: ChannelSftp,
+        remoteRoot: String,
+        entries: Collection<RemoteManifestEntry>
+    ) {
+        runCatching {
+            val metaDir = joinRemote(remoteRoot, META_DIR)
+            ensureRemoteDir(sftp, metaDir)
+            val finalPath = joinRemote(metaDir, MANIFEST_FILE)
+            val partPath = "$finalPath.part"
+            val filesObj = JSONObject()
+            for (e in entries) {
+                if (e.contentHash.isBlank() && e.quickHash.isBlank()) continue
+                filesObj.put(
+                    e.relPath,
+                    JSONObject().apply {
+                        put("size", e.size)
+                        put("mtimeSec", e.mtimeSec)
+                        put("contentHash", e.contentHash)
+                        put("quickHash", e.quickHash)
+                    }
+                )
+            }
+            val root = JSONObject().apply {
+                put("version", 2)
+                put("updatedAt", System.currentTimeMillis())
+                put("files", filesObj)
+            }
+            val bytes = root.toString(2).toByteArray(Charsets.UTF_8)
+            sftp.put(ByteArrayInputStream(bytes), partPath, ChannelSftp.OVERWRITE)
+            val verifiedSize = runCatching { sftp.stat(partPath).size }.getOrDefault(-1L)
+            if (verifiedSize == bytes.size.toLong()) {
+                runCatching { sftp.rm(finalPath) }
+                sftp.rename(partPath, finalPath)
+            } else {
+                runCatching { sftp.rm(partPath) }
+            }
+        }
+    }
+
+    /**
+     * Strictly non-destructive OS-level atomic move for a local book following a confirmed server-side move.
+     * NEVER calls `delete()` on any book file:
+     * - Internal storage: atomic `File.renameTo` (only if destination does not already exist)
+     * - External SD card / SAF: atomic `DocumentsContract.moveDocument` / `renameDocument`
+     *   (only for files inside the configured sync `safRoot`, and only if destination does not exist)
+     * Returns the new Uri if atomically moved, or null if not movable (book stays safely untouched).
+     */
+    private fun tryAtomicMoveLocalBook(
+        book: BookEntity,
+        targetRelPath: String,
+        targetFolder: String,
+        targetFileName: String,
+        safRoot: DocumentFile?,
+        internalRootDir: File,
+        safDirCache: MutableMap<String, DocumentFile>,
+        safLock: Any,
+        configTreeUri: String
+    ): Uri? {
+        val src = book.sourceUri.orEmpty()
+        if (src.isBlank()) return null
+
+        // Case 1: Internal app sftp_library storage (atomic POSIX File.renameTo)
+        if (src.startsWith("file://") || !src.startsWith("content://")) {
+            val srcPath = if (src.startsWith("file://")) Uri.parse(src).path.orEmpty() else src
+            if (srcPath.isBlank()) return null
+            val srcFile = File(srcPath)
+            if (!srcFile.isFile) return null
+            val rootCanon = runCatching { internalRootDir.canonicalPath }.getOrNull() ?: return null
+            val srcCanon = runCatching { srcFile.canonicalPath }.getOrNull() ?: return null
+            if (!srcCanon.startsWith("$rootCanon/")) return null
+
+            val destFile = File(internalRootDir, targetRelPath)
+            if (destFile.exists()) return null
+            destFile.parentFile?.mkdirs()
+            return if (srcFile.renameTo(destFile) && destFile.isFile) {
+                Uri.fromFile(destFile)
+            } else null
+        }
+
+        // Case 2: External SD card / SAF managed sync root (atomic DocumentsContract move/rename)
+        if (safRoot != null && configTreeUri.isNotBlank() && src.startsWith("content://")) {
+            return runCatching {
+                val treeUri = Uri.parse(configTreeUri)
+                val srcUri = Uri.parse(src)
+                val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val srcDocId = DocumentsContract.getDocumentId(srcUri)
+
+                // Guard: only move documents inside the configured sync tree root
+                val treePrefix = treeDocId.trimEnd('/')
+                val belongsToTree = srcDocId == treePrefix ||
+                    srcDocId.startsWith("$treePrefix/") ||
+                    (treePrefix.endsWith(":") && srcDocId.startsWith(treePrefix))
+                if (!belongsToTree) return@runCatching null
+
+                val targetDir = ensureSafSubDir(safRoot, targetFolder, safDirCache, safLock)
+                val targetDirDocId = DocumentsContract.getDocumentId(targetDir.uri)
+                val alreadyAtTarget = synchronized(safLock) { targetDir.findFile(targetFileName) != null }
+                if (alreadyAtTarget) return@runCatching null
+
+                val srcParentDocId = if ('/' in srcDocId) {
+                    srcDocId.substringBeforeLast('/')
+                } else {
+                    srcDocId.substringBefore(':') + ":"
+                }
+                val srcParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, srcParentDocId)
+
+                var currentUri = srcUri
+                if (srcParentDocId != targetDirDocId) {
+                    val moved = DocumentsContract.moveDocument(
+                        context.contentResolver,
+                        currentUri,
+                        srcParentUri,
+                        targetDir.uri
+                    ) ?: return@runCatching null
+                    currentUri = moved
+                }
+
+                val currentName = resolveBookDisplayFileName(book.copy(sourceUri = currentUri.toString()))
+                if (currentName != targetFileName) {
+                    val renamed = runCatching {
+                        DocumentsContract.renameDocument(context.contentResolver, currentUri, targetFileName)
+                    }.getOrNull()
+                    if (renamed != null) {
+                        currentUri = renamed
+                    }
+                }
+                currentUri
+            }.getOrNull()
+        }
+
+        return null
+    }
 
     private fun openSftpSession(config: SftpConfig): Pair<Session, ChannelSftp> {
         val jsch = JSch()
@@ -589,6 +836,7 @@ class SftpSyncManager(
         var mainSession: Session? = null
         var mainSftp: ChannelSftp? = null
         try {
+            clearStagingDir()
             val config = configOverride ?: configRepository.getConfig()
             if (!config.isConfigured) {
                 error("SFTP 서버 설정이 완료되지 않았습니다.")
@@ -654,29 +902,305 @@ class SftpSyncManager(
             }
 
             // Auto-deduplicate any previously double-registered entries and register newly dropped local files
-            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 확인 중…")
+            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "로컬 동기화 폴더 및 해시 DB 확인 중…")
             val dedupedCount = runCatching { libraryRepository.deduplicateLibraryBooks() }.getOrDefault(0)
             var localBooks = libraryRepository.getAllBooksSnapshot()
-            val autoImported = importUnregisteredLocalSyncFolder(
+            importUnregisteredLocalSyncFolder(
                 safRoot = safRoot,
                 internalRootDir = internalRootDir,
                 existingBooks = localBooks,
                 normalizeFolder = ::normalizeSyncFolder
             )
-            if (autoImported > 0) {
-                localBooks = libraryRepository.getAllBooksSnapshot()
+            // Always refresh snapshot in case importUnregisteredLocalSyncFolder relinked a moved book
+            localBooks = libraryRepository.getAllBooksSnapshot()
+
+            // Auto-relink any remaining broken-URI local books against persisted SAF folders so
+            // moved local files never show up as "[로컬] 파일 열기 실패"
+            val brokenLocalBooks = localBooks.filter { b ->
+                val src = b.sourceUri.orEmpty()
+                src.isNotBlank() && openLocalBookInputStream(src)?.use { true } != true
             }
+            if (brokenLocalBooks.isNotEmpty()) {
+                val relinkTrees = linkedSetOf<Uri>()
+                if (config.localTreeUri.isNotBlank()) {
+                    runCatching { relinkTrees.add(Uri.parse(config.localTreeUri)) }
+                }
+                relinkTrees.addAll(persistedTreeUris)
+                val scannedAll = mutableListOf<com.rebook.app.data.parser.ScannedBookFile>()
+                val seenRelinkUris = hashSetOf<String>()
+                for (tUri in relinkTrees) {
+                    runCatching { com.rebook.app.data.parser.SafFolderScanner.scanTree(context, tUri) }
+                        .getOrDefault(emptyList())
+                        .forEach { sf ->
+                            if (seenRelinkUris.add(sf.uri.toString())) scannedAll.add(sf)
+                        }
+                }
+                val boundUris = localBooks.filter { b -> brokenLocalBooks.none { it.id == b.id } }
+                    .mapNotNull { it.sourceUri }.toHashSet()
+                val freeScanned = scannedAll.filter { it.uri.toString() !in boundUris }
+                if (freeScanned.isNotEmpty()) {
+                    val (relinkedLocalIds, _) = libraryRepository.relinkMissingBooksAgainstScanned(
+                        missingBooks = brokenLocalBooks,
+                        candidates = freeScanned
+                    )
+                    if (relinkedLocalIds.isNotEmpty()) {
+                        localBooks = libraryRepository.getAllBooksSnapshot()
+                    }
+                }
+            }
+
+            // Ensure all accessible local books have SHA-256 contentHash & quickHash in Room DB
+            localBooks = libraryRepository.ensureBooksHashed(localBooks, computeFullHash = true)
+
+            // Load server manifest + local 3-way sync baselines
+            _status.value = SftpSyncStatus(isRunning = true, phaseMessage = "동기화 해시 매니페스트 및 이동 내역 분석 중…")
+            val remoteManifest = loadRemoteManifest(mainSftp, remoteRoot)
+            val localBaselines = runCatching { syncBaselineDao.getAllBaselines() }.getOrDefault(emptyList())
+            val baselineByContentHash = localBaselines.associateBy { it.contentHash }
+            val baselineByQuickHash = localBaselines.filter { it.quickHash.isNotBlank() }.associateBy { it.quickHash }
+            val baselineByRel = localBaselines.associateBy { normalizeKey(it.relPath) }
+
+            // Build local indexes by relPath, contentHash, and quickHash
+            fun localRelFor(book: BookEntity): String {
+                val fname = resolveBookDisplayFileName(book)
+                val folder = normalizeSyncFolder(book.folderPath)
+                return if (folder.isEmpty()) fname else "$folder/$fname"
+            }
+
             val localRelSet = ConcurrentHashMap.newKeySet<String>()
             val localNameSet = ConcurrentHashMap.newKeySet<String>()
-            localBooks.forEach { b ->
-                if (!b.sourceUri.isNullOrBlank()) {
+            val localByRel = HashMap<String, BookEntity>()
+            val localByContentHash = HashMap<String, MutableList<BookEntity>>()
+            val localByQuickHash = HashMap<String, MutableList<BookEntity>>()
+            val localContentHashes = ConcurrentHashMap.newKeySet<String>()
+            val localQuickHashes = ConcurrentHashMap.newKeySet<String>()
+            val localSizes = HashSet<Long>()
+
+            fun rebuildLocalIndexes(booksList: List<BookEntity>) {
+                localRelSet.clear()
+                localNameSet.clear()
+                localByRel.clear()
+                localByContentHash.clear()
+                localByQuickHash.clear()
+                localContentHashes.clear()
+                localQuickHashes.clear()
+                localSizes.clear()
+                for (b in booksList) {
+                    if (b.sourceUri.isNullOrBlank()) continue
                     val fname = resolveBookDisplayFileName(b)
                     val folder = normalizeSyncFolder(b.folderPath)
                     val rel = if (folder.isEmpty()) fname else "$folder/$fname"
-                    localRelSet.add(normalizeKey(rel))
+                    val normRel = normalizeKey(rel)
+                    localRelSet.add(normRel)
+                    localByRel[normRel] = b
                     if (folder.isEmpty()) {
                         localNameSet.add(normalizeKey(fname))
                     }
+                    if (b.fileSizeBytes > 0L) localSizes.add(b.fileSizeBytes)
+                    if (b.contentHash.isNotBlank()) {
+                        localContentHashes.add(b.contentHash)
+                        localByContentHash.getOrPut(b.contentHash) { mutableListOf() }.add(b)
+                    }
+                    if (b.quickHash.isNotBlank()) {
+                        localQuickHashes.add(b.quickHash)
+                        localByQuickHash.getOrPut(b.quickHash) { mutableListOf() }.add(b)
+                    }
+                }
+            }
+            rebuildLocalIndexes(localBooks)
+
+            // Resolve hashes for remote files from: 1) server manifest, 2) local baselines, 3) exact same-path local book
+            val remoteFileMap = ConcurrentHashMap<String, RemoteFileEntry>()
+            val remoteHashCache = ConcurrentHashMap<String, BookFileHashes>()
+            val remoteContentHashes = ConcurrentHashMap.newKeySet<String>()
+            val remoteQuickHashes = ConcurrentHashMap.newKeySet<String>()
+
+            for (r in remoteBooks) {
+                val normRel = normalizeKey(r.relPath)
+                remoteFileMap[normRel] = r
+
+                val mEntry = remoteManifest[normRel]?.takeIf { it.size == r.size && it.mtimeSec == r.mtimeSec }
+                val bEntry = baselineByRel[normRel]?.takeIf { it.fileSizeBytes == r.size && it.remoteMtimeSec == r.mtimeSec }
+                val sameLocal = localByRel[normRel]?.takeIf { it.fileSizeBytes == r.size && (it.contentHash.isNotBlank() || it.quickHash.isNotBlank()) }
+
+                val resolvedContent = mEntry?.contentHash?.takeIf { it.isNotBlank() }
+                    ?: bEntry?.contentHash?.takeIf { it.isNotBlank() }
+                    ?: sameLocal?.contentHash.orEmpty()
+                val resolvedQuick = mEntry?.quickHash?.takeIf { it.isNotBlank() }
+                    ?: bEntry?.quickHash?.takeIf { it.isNotBlank() }
+                    ?: sameLocal?.quickHash.orEmpty()
+
+                if (resolvedContent.isNotBlank() || resolvedQuick.isNotBlank()) {
+                    remoteHashCache[normRel] = BookFileHashes(r.size, resolvedQuick, resolvedContent)
+                    if (resolvedContent.isNotBlank()) remoteContentHashes.add(resolvedContent)
+                    if (resolvedQuick.isNotBlank()) remoteQuickHashes.add(resolvedQuick)
+                }
+            }
+
+            // Fast SFTP quick-hash probe ONLY for unmatched remote files whose exact byte size matches a local book
+            val probeCandidates = remoteBooks.filter { r ->
+                val normRel = normalizeKey(r.relPath)
+                normRel !in localRelSet &&
+                    normRel !in remoteHashCache &&
+                    r.size in localSizes
+            }
+            if (probeCandidates.isNotEmpty()) {
+                _status.value = SftpSyncStatus(
+                    isRunning = true,
+                    phaseMessage = "서버 이동 파일 해시 검증 중 (${probeCandidates.size}건)…"
+                )
+                for (r in probeCandidates) {
+                    val normRel = normalizeKey(r.relPath)
+                    val probed = probeRemoteQuickHash(mainSftp, r)
+                    if (probed != null) {
+                        var fullHash = probed.contentHash
+                        if (fullHash.isBlank() && probed.quickHash.isNotBlank()) {
+                            val localMatch = localByQuickHash[probed.quickHash]?.firstOrNull()
+                            if (localMatch != null && localMatch.contentHash.isNotBlank()) {
+                                fullHash = localMatch.contentHash
+                            }
+                        }
+                        val enriched = probed.copy(contentHash = fullHash)
+                        remoteHashCache[normRel] = enriched
+                        if (enriched.contentHash.isNotBlank()) remoteContentHashes.add(enriched.contentHash)
+                        if (enriched.quickHash.isNotBlank()) remoteQuickHashes.add(enriched.quickHash)
+                    }
+                }
+            }
+
+            // =========================================================================
+            // Phase 1.5: Strictly Non-Destructive 3-Way Move Reconciliation
+            // - Never deletes any book on either side!
+            // - Detects server-side moves (A -> B) and atomically moves local file + updates Room DB
+            // - Detects local-side moves (A -> B) and atomically renames server file via SFTP rename
+            // =========================================================================
+            var movedLocalCount = 0
+            var movedRemoteCount = 0
+
+            // 1.5A: Local moved A -> B while server still has A (confirmed by baseline) -> atomic SFTP rename(A, B)
+            if (config.syncUpload) {
+                for (book in localBooks) {
+                    if (book.sourceUri.isNullOrBlank()) continue
+                    val curRel = localRelFor(book)
+                    val curNorm = normalizeKey(curRel)
+                    if (curNorm in remoteFileMap) continue // Already at B on server
+
+                    val baseline = (book.contentHash.takeIf { it.isNotBlank() }?.let { baselineByContentHash[it] }
+                        ?: book.quickHash.takeIf { it.isNotBlank() }?.let { baselineByQuickHash[it] })
+                        ?: continue
+                    val oldNorm = normalizeKey(baseline.relPath)
+                    if (oldNorm == curNorm) continue // Not moved locally
+                    if (oldNorm in localRelSet) continue // Old path A still exists locally -> not a move
+
+                    val oldRemote = remoteFileMap[oldNorm] ?: continue // Server doesn't have A anymore
+                    // Verify oldRemote matches the same book size (and hash if known)
+                    if (book.fileSizeBytes > 0L && oldRemote.size != book.fileSizeBytes) continue
+                    val oldRemoteHashes = remoteHashCache[oldNorm]
+                    if (oldRemoteHashes != null) {
+                        val hashOk = (book.contentHash.isNotBlank() && oldRemoteHashes.contentHash == book.contentHash) ||
+                            (book.quickHash.isNotBlank() && oldRemoteHashes.quickHash == book.quickHash)
+                        if (!hashOk) continue
+                    }
+
+                    // Atomic server-side SFTP rename(A -> B), only if B does not exist on server
+                    val newFolder = normalizeSyncFolder(book.folderPath)
+                    val newFileName = resolveBookDisplayFileName(book)
+                    val targetRemoteDir = if (newFolder.isEmpty()) remoteRoot else joinRemote(remoteRoot, newFolder)
+                    val targetRemoteFull = joinRemote(targetRemoteDir, newFileName)
+                    val targetAlreadyExists = runCatching { mainSftp.lstat(targetRemoteFull) }.getOrNull() != null
+                    if (!targetAlreadyExists) {
+                        val renamed = runCatching {
+                            ensureRemoteDir(mainSftp, targetRemoteDir)
+                            mainSftp.rename(oldRemote.fullPath, targetRemoteFull)
+                            true
+                        }.getOrDefault(false)
+                        if (renamed) {
+                            val newStatMtime = runCatching { mainSftp.lstat(targetRemoteFull).mTime.toLong() }
+                                .getOrDefault(oldRemote.mtimeSec)
+                            val updatedRemote = RemoteFileEntry(
+                                relPath = curRel,
+                                fullPath = targetRemoteFull,
+                                fileName = newFileName,
+                                folderPath = newFolder,
+                                size = oldRemote.size,
+                                mtimeSec = newStatMtime
+                            )
+                            remoteFileMap.remove(oldNorm)
+                            remoteFileMap[curNorm] = updatedRemote
+                            val idxInList = remoteBooks.indexOfFirst { normalizeKey(it.relPath) == oldNorm }
+                            if (idxInList >= 0) remoteBooks[idxInList] = updatedRemote
+                            remoteHashCache.remove(oldNorm)
+                            remoteHashCache[curNorm] = BookFileHashes(
+                                fileSize = updatedRemote.size,
+                                quickHash = book.quickHash,
+                                contentHash = book.contentHash
+                            )
+                            if (book.contentHash.isNotBlank()) remoteContentHashes.add(book.contentHash)
+                            if (book.quickHash.isNotBlank()) remoteQuickHashes.add(book.quickHash)
+                            movedRemoteCount++
+                        }
+                    }
+                }
+            }
+
+            // 1.5B: Server moved A -> B while local still has A -> strictly non-destructive atomic local move + DB relink
+            if (config.syncDownload) {
+                val movedLocalBookIds = hashSetOf<Long>()
+                for (r in remoteBooks) {
+                    val rNorm = normalizeKey(r.relPath)
+                    if (rNorm in localRelSet) continue // Already at B locally
+
+                    val rHashes = remoteHashCache[rNorm] ?: continue
+                    val localCandidates = (rHashes.contentHash.takeIf { it.isNotBlank() }?.let { localByContentHash[it] }
+                        ?: rHashes.quickHash.takeIf { it.isNotBlank() }?.let { localByQuickHash[it] })
+                        .orEmpty()
+                        .filter { it.id !in movedLocalBookIds }
+                    if (localCandidates.isEmpty()) continue
+
+                    // Pick a local candidate whose current path A no longer exists on the server
+                    val localToMove = localCandidates.firstOrNull { cand ->
+                        val candNorm = normalizeKey(localRelFor(cand))
+                        candNorm != rNorm && candNorm !in remoteFileMap
+                    } ?: continue
+
+                    // If baseline exists, make sure local wasn't the one that moved it elsewhere
+                    val baseline = localToMove.contentHash.takeIf { it.isNotBlank() }?.let { baselineByContentHash[it] }
+                        ?: localToMove.quickHash.takeIf { it.isNotBlank() }?.let { baselineByQuickHash[it] }
+                    val localCurNorm = normalizeKey(localRelFor(localToMove))
+                    if (baseline != null && normalizeKey(baseline.relPath) != localCurNorm) {
+                        // Conflict (both sides moved to different folders): never delete, hash-dedupe skips duplicating!
+                        continue
+                    }
+
+                    val movedUri = tryAtomicMoveLocalBook(
+                        book = localToMove,
+                        targetRelPath = r.relPath,
+                        targetFolder = r.folderPath,
+                        targetFileName = r.fileName,
+                        safRoot = safRoot,
+                        internalRootDir = internalRootDir,
+                        safDirCache = safDirCache,
+                        safLock = safLock,
+                        configTreeUri = config.localTreeUri
+                    )
+                    if (movedUri != null) {
+                        val newCollection = if (r.folderPath.isBlank()) "Library" else r.folderPath.substringBefore('/')
+                        libraryRepository.relinkMovedBook(
+                            bookId = localToMove.id,
+                            newSourceUri = movedUri.toString(),
+                            newFolderPath = r.folderPath,
+                            newCollection = newCollection,
+                            fileSizeBytes = localToMove.fileSizeBytes,
+                            contentHash = localToMove.contentHash.ifBlank { rHashes.contentHash },
+                            quickHash = localToMove.quickHash.ifBlank { rHashes.quickHash }
+                        )
+                        movedLocalBookIds.add(localToMove.id)
+                        movedLocalCount++
+                    }
+                }
+                if (movedLocalCount > 0) {
+                    localBooks = libraryRepository.getAllBooksSnapshot()
+                    rebuildLocalIndexes(localBooks)
                 }
             }
 
@@ -689,17 +1213,22 @@ class SftpSyncManager(
             val corruptedRemoteByName = ConcurrentHashMap<String, RemoteFileEntry>()
             val workers = config.parallelWorkers.coerceIn(1, 6)
 
-            // Phase 2: Download ONLY books that do NOT exist locally (folder-aware: same relative path locally -> never re-download)
+            // Phase 2: Download ONLY books that do NOT exist locally (path-aware + hash-aware: never duplicate moved books!)
             if (config.syncDownload && remoteBooks.isNotEmpty()) {
                 val toDownload = remoteBooks.filter { r ->
                     val normRel = normalizeKey(r.relPath)
                     val normName = normalizeKey(r.fileName)
+                    val rHashes = remoteHashCache[normRel]
+                    val alreadyHasByHash = rHashes != null && (
+                        (rHashes.contentHash.isNotBlank() && rHashes.contentHash in localContentHashes) ||
+                            (rHashes.quickHash.isNotBlank() && rHashes.quickHash in localQuickHashes)
+                        )
                     val alreadyHasLocally = normRel in localRelSet ||
                         (r.folderPath.isBlank() && normName in localNameSet)
                     val alreadyOnInternal = safRoot == null &&
                         File(internalRootDir, r.relPath).let { it.isFile && it.length() > 0L }
 
-                    if (alreadyHasLocally && (safRoot != null || alreadyOnInternal)) {
+                    if (alreadyHasByHash || (alreadyHasLocally && (safRoot != null || alreadyOnInternal))) {
                         skippedCount++
                         false
                     } else {
@@ -735,10 +1264,24 @@ class SftpSyncManager(
                                         if (i >= totalDl) break
                                         val remote = toDownload[i]
 
-                                        val stageFile = File.createTempFile("rebook_dl_${workerId}_", ".part", context.cacheDir)
+                                        val stageFile = File.createTempFile("rebook_dl_${workerId}_", ".part", sftpStagingDir())
                                         try {
                                             BufferedOutputStream(FileOutputStream(stageFile), IO_BUFFER_BYTES).use { bos ->
                                                 wSftp.get(remote.fullPath, bos)
+                                            }
+
+                                            // Guard against local staging I/O/space issue before attributing corruption to server
+                                            if (!stageFile.isFile) {
+                                                corruptedList.add(
+                                                    CorruptedBookEntry(
+                                                        relPath = remote.relPath,
+                                                        fileName = remote.fileName,
+                                                        expectedSize = remote.size,
+                                                        actualSize = 0L,
+                                                        reason = "[로컬 임시 저장 실패] 스테이징 파일이 생성되지 않았습니다 (기기 저장 공간 확인 필요)"
+                                                    )
+                                                )
+                                                continue
                                             }
 
                                             // Integrity & corruption verification before touching SD card or DB
@@ -761,55 +1304,75 @@ class SftpSyncManager(
                                                     )
                                                 )
                                             } else {
-                                                // Commit verified file to SD card (SAF) or internal storage
-                                                val targetUri: Uri? = if (safRoot != null) {
-                                                    val targetDir = ensureSafSubDir(safRoot, remote.folderPath, safDirCache, safLock)
-                                                    val docFile = synchronized(safLock) {
-                                                        val existing = targetDir.findFile(remote.fileName)
-                                                        if (existing != null && existing.length() == remote.size) {
-                                                            existing
-                                                        } else {
-                                                            existing?.delete()
-                                                            targetDir.createFile(mimeForExt(remote.fileName), remote.fileName)
+                                                // Compute full SHA-256 + quickHash from staged verified file before committing
+                                                val stageHashes = BookHashEngine.computeForFile(stageFile, computeFullHash = true)
+                                                val stageContentHash = stageHashes?.contentHash.orEmpty()
+                                                val stageQuickHash = stageHashes?.quickHash.orEmpty()
+                                                val normRemoteRel = normalizeKey(remote.relPath)
+                                                if (stageHashes != null) {
+                                                    remoteHashCache[normRemoteRel] = stageHashes
+                                                    if (stageContentHash.isNotBlank()) remoteContentHashes.add(stageContentHash)
+                                                    if (stageQuickHash.isNotBlank()) remoteQuickHashes.add(stageQuickHash)
+                                                }
+
+                                                // Double-check hash dedupe guard before writing to local storage (never duplicate!)
+                                                val dupByHash = (stageContentHash.isNotBlank() && stageContentHash in localContentHashes) ||
+                                                    (stageQuickHash.isNotBlank() && stageQuickHash in localQuickHashes)
+                                                if (!dupByHash) {
+                                                    // Commit verified file to SD card (SAF) or internal storage
+                                                    val targetUri: Uri? = if (safRoot != null) {
+                                                        val targetDir = ensureSafSubDir(safRoot, remote.folderPath, safDirCache, safLock)
+                                                        val docFile = synchronized(safLock) {
+                                                            val existing = targetDir.findFile(remote.fileName)
+                                                            if (existing != null && existing.length() == remote.size) {
+                                                                existing
+                                                            } else {
+                                                                existing?.delete()
+                                                                targetDir.createFile(mimeForExt(remote.fileName), remote.fileName)
+                                                            }
                                                         }
-                                                    }
-                                                    if (docFile != null) {
-                                                        val needsWrite = docFile.length() != remote.size
-                                                        if (needsWrite) {
-                                                            context.contentResolver.openOutputStream(docFile.uri, "wt")?.use { os ->
-                                                                BufferedOutputStream(os, IO_BUFFER_BYTES).use { bos ->
-                                                                    BufferedInputStream(FileInputStream(stageFile), IO_BUFFER_BYTES).use { bis ->
-                                                                        bis.copyTo(bos, IO_BUFFER_BYTES)
+                                                        if (docFile != null) {
+                                                            val needsWrite = docFile.length() != remote.size
+                                                            if (needsWrite) {
+                                                                context.contentResolver.openOutputStream(docFile.uri, "wt")?.use { os ->
+                                                                    BufferedOutputStream(os, IO_BUFFER_BYTES).use { bos ->
+                                                                        BufferedInputStream(FileInputStream(stageFile), IO_BUFFER_BYTES).use { bis ->
+                                                                            bis.copyTo(bos, IO_BUFFER_BYTES)
+                                                                        }
                                                                     }
                                                                 }
                                                             }
-                                                        }
-                                                        docFile.uri
-                                                    } else null
-                                                } else {
-                                                    val destFile = File(internalRootDir, remote.relPath)
-                                                    destFile.parentFile?.mkdirs()
-                                                    if (destFile.exists()) destFile.delete()
-                                                    if (!stageFile.renameTo(destFile)) {
-                                                        BufferedInputStream(FileInputStream(stageFile), IO_BUFFER_BYTES).use { bis ->
-                                                            BufferedOutputStream(FileOutputStream(destFile), IO_BUFFER_BYTES).use { bos ->
-                                                                bis.copyTo(bos, IO_BUFFER_BYTES)
+                                                            docFile.uri
+                                                        } else null
+                                                    } else {
+                                                        val destFile = File(internalRootDir, remote.relPath)
+                                                        destFile.parentFile?.mkdirs()
+                                                        if (destFile.exists()) destFile.delete()
+                                                        if (!stageFile.renameTo(destFile)) {
+                                                            BufferedInputStream(FileInputStream(stageFile), IO_BUFFER_BYTES).use { bis ->
+                                                                BufferedOutputStream(FileOutputStream(destFile), IO_BUFFER_BYTES).use { bos ->
+                                                                    bis.copyTo(bos, IO_BUFFER_BYTES)
+                                                                }
                                                             }
                                                         }
+                                                        Uri.fromFile(destFile)
                                                     }
-                                                    Uri.fromFile(destFile)
-                                                }
 
-                                                if (targetUri != null) {
-                                                    val importedId = libraryRepository.importSyncedBookUri(
-                                                        uri = targetUri,
-                                                        fileName = remote.fileName,
-                                                        fileSizeBytes = remote.size,
-                                                        folderPath = remote.folderPath
-                                                    )
-                                                    if (importedId != null) {
-                                                        downloadedCount.incrementAndGet()
-                                                        localRelSet.add(normalizeKey(remote.relPath))
+                                                    if (targetUri != null) {
+                                                        val importedId = libraryRepository.importSyncedBookUri(
+                                                            uri = targetUri,
+                                                            fileName = remote.fileName,
+                                                            fileSizeBytes = remote.size,
+                                                            folderPath = remote.folderPath,
+                                                            precomputedContentHash = stageContentHash,
+                                                            precomputedQuickHash = stageQuickHash
+                                                        )
+                                                        if (importedId != null) {
+                                                            downloadedCount.incrementAndGet()
+                                                            localRelSet.add(normRemoteRel)
+                                                            if (stageContentHash.isNotBlank()) localContentHashes.add(stageContentHash)
+                                                            if (stageQuickHash.isNotBlank()) localQuickHashes.add(stageQuickHash)
+                                                        }
                                                     }
                                                 }
                                             }
@@ -846,8 +1409,9 @@ class SftpSyncManager(
 
             // Refresh local books snapshot after parallel downloads
             localBooks = libraryRepository.getAllBooksSnapshot()
+            val remoteSizesSet = remoteBooks.map { it.size }.toHashSet()
 
-            // Phase 3: Parallel Multi-Worker Safe Atomic Upload (folder-aware: upload everything missing on server + auto-repair corrupted remote copies)
+            // Phase 3: Parallel Multi-Worker Safe Atomic Upload (path-aware + hash-aware: never duplicate moved server books!)
             if (config.syncUpload) {
                 val remoteByRel = remoteBooks.associateBy { normalizeKey(it.relPath) }
                 val remoteRootByName = remoteBooks.filter { it.folderPath.isBlank() }
@@ -893,10 +1457,13 @@ class SftpSyncManager(
                     } else {
                         val remoteMatch = remoteByRel[relNorm]
                             ?: if (folder.isEmpty()) remoteRootByName[nameNorm] else null
-                        val existsHealthyOnServer = remoteMatch != null &&
+                        val existsHealthyOnServerByPath = remoteMatch != null &&
                             remoteMatch.size > 0L &&
                             (book.fileSizeBytes <= 0L || remoteMatch.size == book.fileSizeBytes)
-                        if (!existsHealthyOnServer && seenUploadRel.add(relNorm)) {
+                        val existsHealthyOnServerByHash =
+                            (book.contentHash.isNotBlank() && book.contentHash in remoteContentHashes) ||
+                                (book.quickHash.isNotBlank() && book.quickHash in remoteQuickHashes)
+                        if (!existsHealthyOnServerByPath && !existsHealthyOnServerByHash && seenUploadRel.add(relNorm)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
@@ -912,7 +1479,7 @@ class SftpSyncManager(
                 }
 
                 // Also scan configured local SAF sync folder + all persisted library folders directly
-                // so newly added local files upload even before a manual rescan
+                // so newly added local files upload even before a manual rescan (with hash dedupe guard!)
                 val scanTreeUris = linkedSetOf<Uri>()
                 if (config.localTreeUri.isNotBlank()) {
                     runCatching { scanTreeUris.add(Uri.parse(config.localTreeUri)) }
@@ -932,10 +1499,24 @@ class SftpSyncManager(
                         val nameNorm = normalizeKey(fname)
                         val remoteMatch = remoteByRel[relNorm]
                             ?: if (folder.isEmpty()) remoteRootByName[nameNorm] else null
-                        val existsHealthyOnServer = remoteMatch != null &&
+                        val existsHealthyOnServerByPath = remoteMatch != null &&
                             remoteMatch.size > 0L &&
                             (sf.sizeBytes <= 0L || remoteMatch.size == sf.sizeBytes)
-                        if (!existsHealthyOnServer && seenUploadRel.add(relNorm)) {
+                        if (existsHealthyOnServerByPath || relNorm in seenUploadRel) continue
+
+                        // Guard against re-uploading an unregistered local file that already exists on server under another path
+                        var existsByHash = false
+                        if (sf.sizeBytes in remoteSizesSet) {
+                            val quick = BookHashEngine.computeForUri(context, sf.uri.toString(), computeFullHash = false)
+                            if (quick != null && (
+                                    (quick.contentHash.isNotBlank() && quick.contentHash in remoteContentHashes) ||
+                                        (quick.quickHash.isNotBlank() && quick.quickHash in remoteQuickHashes)
+                                    )
+                            ) {
+                                existsByHash = true
+                            }
+                        }
+                        if (!existsByHash && seenUploadRel.add(relNorm)) {
                             val remoteDir = if (folder.isEmpty()) remoteRoot else joinRemote(remoteRoot, folder)
                             uploadTasks.add(
                                 UploadTask(
@@ -994,7 +1575,7 @@ class SftpSyncManager(
                                         val partRemotePath = "$finalRemotePath.part"
                                         val rel = if (task.targetFolder.isEmpty()) fname else "${task.targetFolder}/$fname"
 
-                                        val tmpUpload = File.createTempFile("rebook_up_${workerId}_", ".tmp", context.cacheDir)
+                                        val tmpUpload = File.createTempFile("rebook_up_${workerId}_", ".tmp", sftpStagingDir())
                                         try {
                                             val ins = openLocalBookInputStream(task.sourceUri)
                                             if (ins == null) {
@@ -1038,6 +1619,9 @@ class SftpSyncManager(
                                                         }
                                                         val remoteStatSize = runCatching { activeSftp.lstat(partRemotePath).size }.getOrDefault(-1L)
                                                         if (remoteStatSize == expectedSize) {
+                                                            val uploadHashes = BookHashEngine.computeForFile(tmpUpload, computeFullHash = true)
+                                                            val relNormUp = normalizeKey(rel)
+                                                            var committedOnServer = false
                                                             val repair = task.repairTarget
                                                             if (repair != null) {
                                                                 // Back up corrupted remote file to .rebook_corrupted_backup/ before replacing
@@ -1049,6 +1633,7 @@ class SftpSyncManager(
                                                                 }
                                                                 activeSftp.rename(partRemotePath, finalRemotePath)
                                                                 repairedRemoteCount.incrementAndGet()
+                                                                committedOnServer = true
                                                                 synchronized(corruptedList) {
                                                                     corruptedList.removeAll { it.relPath.equals(repair.relPath, ignoreCase = true) }
                                                                 }
@@ -1058,12 +1643,14 @@ class SftpSyncManager(
                                                                     existingStat == null -> {
                                                                         activeSftp.rename(partRemotePath, finalRemotePath)
                                                                         uploadedCount.incrementAndGet()
+                                                                        committedOnServer = true
                                                                     }
                                                                     existingStat.size == 0L -> {
                                                                         // Replace stale 0-byte placeholder file on server
                                                                         runCatching { activeSftp.rm(finalRemotePath) }
                                                                         activeSftp.rename(partRemotePath, finalRemotePath)
                                                                         uploadedCount.incrementAndGet()
+                                                                        committedOnServer = true
                                                                     }
                                                                     existingStat.size != expectedSize -> {
                                                                         // Different size on server: safely back up existing remote file then commit
@@ -1076,11 +1663,30 @@ class SftpSyncManager(
                                                                         }
                                                                         activeSftp.rename(partRemotePath, finalRemotePath)
                                                                         uploadedCount.incrementAndGet()
+                                                                        committedOnServer = true
                                                                     }
                                                                     else -> {
                                                                         // Identical size already exists on server
                                                                         runCatching { activeSftp.rm(partRemotePath) }
+                                                                        committedOnServer = true
                                                                     }
+                                                                }
+                                                            }
+                                                            if (committedOnServer) {
+                                                                val newMtime = runCatching { activeSftp.lstat(finalRemotePath).mTime.toLong() }
+                                                                    .getOrDefault(System.currentTimeMillis() / 1000L)
+                                                                remoteFileMap[relNormUp] = RemoteFileEntry(
+                                                                    relPath = rel,
+                                                                    fullPath = finalRemotePath,
+                                                                    fileName = fname,
+                                                                    folderPath = task.targetFolder,
+                                                                    size = expectedSize,
+                                                                    mtimeSec = newMtime
+                                                                )
+                                                                if (uploadHashes != null) {
+                                                                    remoteHashCache[relNormUp] = uploadHashes
+                                                                    if (uploadHashes.contentHash.isNotBlank()) remoteContentHashes.add(uploadHashes.contentHash)
+                                                                    if (uploadHashes.quickHash.isNotBlank()) remoteQuickHashes.add(uploadHashes.quickHash)
                                                                 }
                                                             }
                                                         } else {
@@ -1176,8 +1782,11 @@ class SftpSyncManager(
 
                 for (book in allLocalBooks) {
                     if (book.sourceUri.isNullOrBlank()) continue
-                    val key = bookFingerprintKey(book)
-                    val remoteEntry = remoteBooksObj.optJSONObject(key)
+                    val legacyKey = bookFingerprintKey(book)
+                    val hashKey = if (book.contentHash.isNotBlank()) "hash::${book.contentHash}" else null
+                    val primaryKey = hashKey ?: legacyKey
+                    val remoteEntry = (hashKey?.let { remoteBooksObj.optJSONObject(it) })
+                        ?: remoteBooksObj.optJSONObject(legacyKey)
                     val localAnns = annsByBookId[book.id].orEmpty()
 
                     var effChapter = book.currentChapterIndex
@@ -1285,19 +1894,20 @@ class SftpSyncManager(
                         }
                     }
 
-                    mergedBooksObj.put(
-                        key,
-                        JSONObject().apply {
-                            put("title", book.title)
-                            put("currentChapterIndex", effChapter)
-                            put("currentParagraphIndex", effPara)
-                            put("progress", effProgress.toDouble())
-                            put("isCompleted", effCompleted)
-                            put("isFavorite", effFavorite)
-                            put("lastReadAt", effLastRead)
-                            put("annotations", mergedAnnArray)
-                        }
-                    )
+                    val statePayload = JSONObject().apply {
+                        put("title", book.title)
+                        put("currentChapterIndex", effChapter)
+                        put("currentParagraphIndex", effPara)
+                        put("progress", effProgress.toDouble())
+                        put("isCompleted", effCompleted)
+                        put("isFavorite", effFavorite)
+                        put("lastReadAt", effLastRead)
+                        put("annotations", mergedAnnArray)
+                    }
+                    mergedBooksObj.put(primaryKey, statePayload)
+                    if (primaryKey != legacyKey) {
+                        mergedBooksObj.put(legacyKey, statePayload)
+                    }
                 }
 
                 val outRoot = JSONObject().apply {
@@ -1316,6 +1926,67 @@ class SftpSyncManager(
                 }
             }
 
+            // Phase 5: Persist updated 3-way sync baselines (Room DB) & server hash manifest (.rebook_sync/manifest_v2.json)
+            val nowTs = System.currentTimeMillis()
+            val refreshedLocalBooks = libraryRepository.getAllBooksSnapshot()
+            val localByRelFinal = refreshedLocalBooks
+                .filter { !it.sourceUri.isNullOrBlank() }
+                .associateBy { normalizeKey(localRelFor(it)) }
+            val localByContentFinal = refreshedLocalBooks.filter { it.contentHash.isNotBlank() }.associateBy { it.contentHash }
+            val localByQuickFinal = refreshedLocalBooks.filter { it.quickHash.isNotBlank() }.associateBy { it.quickHash }
+
+            val manifestToSave = mutableListOf<RemoteManifestEntry>()
+            val baselinesToSave = mutableListOf<SyncBaselineEntity>()
+            for ((normRel, rEntry) in remoteFileMap) {
+                var h = remoteHashCache[normRel]
+                if (h == null || h.contentHash.isBlank()) {
+                    val matchedLocal = localByRelFinal[normRel]
+                        ?: h?.quickHash?.takeIf { it.isNotBlank() }?.let { localByQuickFinal[it] }
+                    if (matchedLocal != null && matchedLocal.fileSizeBytes == rEntry.size &&
+                        (matchedLocal.contentHash.isNotBlank() || matchedLocal.quickHash.isNotBlank())
+                    ) {
+                        h = BookFileHashes(
+                            fileSize = rEntry.size,
+                            quickHash = matchedLocal.quickHash.ifBlank { h?.quickHash.orEmpty() },
+                            contentHash = matchedLocal.contentHash.ifBlank { h?.contentHash.orEmpty() }
+                        )
+                    }
+                }
+                if (h != null && (h.contentHash.isNotBlank() || h.quickHash.isNotBlank())) {
+                    manifestToSave.add(
+                        RemoteManifestEntry(
+                            relPath = rEntry.relPath,
+                            size = rEntry.size,
+                            mtimeSec = rEntry.mtimeSec,
+                            contentHash = h.contentHash,
+                            quickHash = h.quickHash
+                        )
+                    )
+                    val baselineKey = h.contentHash.ifBlank { "q::${h.quickHash}" }
+                    if (baselineKey.isNotBlank() &&
+                        (localByContentFinal.containsKey(h.contentHash) || localByQuickFinal.containsKey(h.quickHash))
+                    ) {
+                        baselinesToSave.add(
+                            SyncBaselineEntity(
+                                contentHash = baselineKey,
+                                quickHash = h.quickHash,
+                                relPath = rEntry.relPath,
+                                fileName = rEntry.fileName,
+                                fileSizeBytes = rEntry.size,
+                                remoteMtimeSec = rEntry.mtimeSec,
+                                lastSyncedAt = nowTs
+                            )
+                        )
+                    }
+                }
+            }
+            if (baselinesToSave.isNotEmpty()) {
+                runCatching { syncBaselineDao.upsertBaselines(baselinesToSave) }
+            }
+            if (manifestToSave.isNotEmpty()) {
+                saveRemoteManifest(mainSftp, remoteRoot, manifestToSave)
+            }
+
             val finalCorrupted = corruptedList.toList()
             // Also save a backup copy inside app filesDir whenever corrupted files are detected
             if (finalCorrupted.isNotEmpty()) {
@@ -1328,12 +1999,14 @@ class SftpSyncManager(
             val summary = SftpSyncSummary(
                 downloadedBooks = downloadedCount.get(),
                 uploadedBooks = uploadedCount.get(),
+                movedLocalBooks = movedLocalCount,
+                movedRemoteBooks = movedRemoteCount,
                 repairedRemoteBooks = repairedRemoteCount.get(),
                 updatedProgressCount = updatedProgress,
                 mergedAnnotationsCount = mergedAnnotations,
                 skippedExisting = skippedCount,
-                localTotalBooks = localBooks.size,
-                remoteTotalBooks = remoteBooks.size,
+                localTotalBooks = refreshedLocalBooks.size,
+                remoteTotalBooks = remoteFileMap.size,
                 dedupedLocalBooks = dedupedCount,
                 corruptedFiles = finalCorrupted
             )
@@ -1358,6 +2031,7 @@ class SftpSyncManager(
             )
             Result.failure(Exception("동기화 오류: $errMsg", t))
         } finally {
+            clearStagingDir()
             runCatching { mainSftp?.disconnect() }
             runCatching { mainSession?.disconnect() }
             syncMutex.unlock()
@@ -1365,7 +2039,7 @@ class SftpSyncManager(
     }
 
     private fun trySalvageEpubLocal(srcFile: File): File? {
-        val outFile = File.createTempFile("rebook_remote_salvage_", ".epub", context.cacheDir)
+        val outFile = File.createTempFile("rebook_remote_salvage_", ".epub", sftpStagingDir())
         return try {
             // Fast path: native Rust ZIP salvage/repack
             val nativeOk = runCatching {
@@ -1536,7 +2210,7 @@ class SftpSyncManager(
                                     val ci = dlIdx.getAndIncrement()
                                     if (ci >= chunkTotal) break
                                     val remote = chunk[ci]
-                                    val stageFile = File.createTempFile("rebook_chk_${workerId}_", ".tmp", context.cacheDir)
+                                    val stageFile = File.createTempFile("rebook_chk_${workerId}_", ".tmp", sftpStagingDir())
                                     val item = StagedRemote(ci, remote, stageFile)
                                     try {
                                         wSftp.get(remote.fullPath).use { input ->
@@ -1625,7 +2299,7 @@ class SftpSyncManager(
                 for ((item, _) in corruptedInChunk) {
                     val localBook = localByName[item.remote.fileName.lowercase(Locale.US)]
                     if (localBook != null && !localBook.sourceUri.isNullOrBlank()) {
-                        val localTmp = File.createTempFile("rebook_loc_${item.idx}_", ".tmp", context.cacheDir)
+                        val localTmp = File.createTempFile("rebook_loc_${item.idx}_", ".tmp", sftpStagingDir())
                         val copied = runCatching {
                             openLocalBookInputStream(localBook.sourceUri)?.use { ins ->
                                 BufferedOutputStream(FileOutputStream(localTmp), IO_BUFFER_BYTES).use { bos ->
@@ -1692,7 +2366,7 @@ class SftpSyncManager(
                     if (id in resolvedFromLocalIds) continue
                     val ext = item.remote.fileName.substringAfterLast('.', "").lowercase(Locale.US)
                     if (ext == "epub" && item.downloadError == null && item.stageFile.isFile && item.stageFile.length() > 0L) {
-                        val outFile = File.createTempFile("rebook_salvage_${item.idx}_", ".epub", context.cacheDir)
+                        val outFile = File.createTempFile("rebook_salvage_${item.idx}_", ".epub", sftpStagingDir())
                         salvageOutFiles[id] = item to outFile
                         salvageTasks.add(
                             uniffi.rebook_core.NativeSalvageTask(
@@ -1933,6 +2607,7 @@ class SftpSyncManager(
             )
             Result.failure(Exception("서버 복구 오류: $errMsg", t))
         } finally {
+            clearStagingDir()
             runCatching { mainSftp?.disconnect() }
             runCatching { mainSession?.disconnect() }
             syncMutex.unlock()

@@ -10,7 +10,10 @@ import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.rebook.app.data.local.entity.BookEntity
+import com.rebook.app.data.parser.SafFolderScanner
+import com.rebook.app.data.parser.ScannedBookFile
 import com.rebook.app.data.repository.LibraryRepository
+import com.rebook.app.domain.model.BookFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -57,6 +60,7 @@ data class IntegrityScanState(
     val totalBooks: Int = 0,
     val checkedBooks: Int = 0,
     val healthyBooks: Int = 0,
+    val relinkedBooks: Int = 0,
     val repairedBooks: Int = 0,
     val currentMessage: String = "",
     val issues: List<IntegrityIssue> = emptyList(),
@@ -84,7 +88,7 @@ class BookIntegrityChecker(
             val sb = StringBuilder()
             sb.appendLine("# Rebook 서재 무결성 검사 리포트")
             sb.appendLine("# 생성 시각: ${sdf.format(Date())}")
-            sb.appendLine("# 전체 검사: ${state.totalBooks}권 | 정상: ${state.healthyBooks}권 | 복원됨: ${state.repairedBooks}권 | 손상 남음: ${state.issues.size}권")
+            sb.appendLine("# 전체 검사: ${state.totalBooks}권 | 정상: ${state.healthyBooks}권 | 위치 재연결: ${state.relinkedBooks}권 | 복원됨: ${state.repairedBooks}권 | 손상 남음: ${state.issues.size}권")
             sb.appendLine("============================================================")
             if (state.issues.isEmpty()) {
                 sb.appendLine("손상된 파일이 없습니다. 모든 책이 정상입니다.")
@@ -141,8 +145,10 @@ class BookIntegrityChecker(
         return if (safeTitle.lowercase(Locale.US).endsWith(".$ext")) safeTitle else "$safeTitle.$ext"
     }
 
+    private fun stagingDir(): File = File(context.filesDir, "integrity_staging").apply { mkdirs() }
+
     private fun copyUriToTempFile(sourceUri: String, ext: String): Pair<File?, String?> {
-        val tmp = File.createTempFile("rebook_chk_", ".$ext", context.cacheDir)
+        val tmp = File.createTempFile("rebook_chk_", ".$ext", stagingDir())
         return try {
             val ins = when {
                 sourceUri.startsWith("content://") -> context.contentResolver.openInputStream(Uri.parse(sourceUri))
@@ -305,7 +311,10 @@ class BookIntegrityChecker(
             val checked = AtomicInteger(0)
             val healthy = AtomicInteger(0)
             val issues = Collections.synchronizedList(mutableListOf<IntegrityIssue>())
+            val scanLogs = Collections.synchronizedList(mutableListOf<String>())
             val bookById = books.associateBy { it.id }
+            val missingBooksToRelink = mutableListOf<Pair<BookEntity, String>>()
+            val healthyNeedHashIds = Collections.synchronizedList(mutableListOf<BookEntity>())
 
             // Rust + Rayon multi-threaded zero-copy batch verification (32 books/chunk to stay well below FD limits)
             val chunkSize = 32
@@ -352,22 +361,10 @@ class BookIntegrityChecker(
                     }
                 }
 
-                // Record immediate open failures
+                // Defer open failures for hash-based move detection & auto-relink!
                 for ((bId, reason) in openFailedIds) {
                     val b = bookById[bId] ?: continue
-                    issues.add(
-                        IntegrityIssue(
-                            bookId = b.id,
-                            title = b.title,
-                            format = b.format,
-                            folderPath = b.folderPath,
-                            fileName = resolveFileName(b),
-                            sourceUri = b.sourceUri.orEmpty(),
-                            expectedSize = b.fileSizeBytes,
-                            actualSize = 0L,
-                            reason = reason
-                        )
-                    )
+                    missingBooksToRelink.add(b to reason)
                 }
 
                 // Execute Rayon all-core parallel verification in Rust native core
@@ -403,9 +400,19 @@ class BookIntegrityChecker(
                                 )
                             } else {
                                 healthy.incrementAndGet()
+                                if (b.contentHash.isBlank() || b.quickHash.isBlank() ||
+                                    (res.actualSize > 0UL && b.fileSizeBytes != res.actualSize.toLong())
+                                ) {
+                                    healthyNeedHashIds.add(b)
+                                }
                             }
                         }
                     } else {
+                        for (t in nativeTasks) {
+                            if (t.fd >= 0) {
+                                runCatching { ParcelFileDescriptor.adoptFd(t.fd).close() }
+                            }
+                        }
                         // Kotlin fallback only if native library failed to load
                         val sem = Semaphore(4)
                         coroutineScope {
@@ -447,6 +454,9 @@ class BookIntegrityChecker(
                                                 )
                                             } else {
                                                 healthy.incrementAndGet()
+                                                if (book.contentHash.isBlank() || book.quickHash.isBlank()) {
+                                                    healthyNeedHashIds.add(book)
+                                                }
                                             }
                                         } finally {
                                             runCatching { tempCopy?.delete() }
@@ -467,26 +477,224 @@ class BookIntegrityChecker(
                 )
             }
 
+            // Phase 2: Attempt hash-based automatic relinking for any books whose URI failed to open (moved files!)
+            var relinkedCount = 0
+            if (missingBooksToRelink.isNotEmpty()) {
+                _state.value = _state.value.copy(
+                    currentMessage = "이동된 파일 해시 추적 및 자동 재연결 중 (${missingBooksToRelink.size}건)…"
+                )
+                val candidateFiles = collectAllAccessibleBookCandidates()
+                val alreadyBoundUris = books
+                    .filter { b -> missingBooksToRelink.none { it.first.id == b.id } }
+                    .mapNotNull { it.sourceUri }
+                    .toHashSet()
+                val freeCandidates = candidateFiles.filter { it.uri.toString() !in alreadyBoundUris }
+
+                val (relinkedIds, _) = libraryRepository.relinkMissingBooksAgainstScanned(
+                    missingBooks = missingBooksToRelink.map { it.first },
+                    candidates = freeCandidates
+                )
+
+                if (relinkedIds.isNotEmpty()) {
+                    val refreshedById = libraryRepository.getAllBooksSnapshot().associateBy { it.id }
+                    val relinkedBooks = relinkedIds.mapNotNull { refreshedById[it] }
+                    val verifyTasks = ArrayList<uniffi.rebook_core.NativeIntegrityTask>(relinkedBooks.size)
+                    for (rb in relinkedBooks) {
+                        val src = rb.sourceUri.orEmpty()
+                        if (src.startsWith("content://")) {
+                            val pfd = runCatching { context.contentResolver.openFileDescriptor(Uri.parse(src), "r") }.getOrNull()
+                            if (pfd != null) {
+                                verifyTasks.add(
+                                    uniffi.rebook_core.NativeIntegrityTask(
+                                        bookId = rb.id,
+                                        fd = pfd.detachFd(),
+                                        filePath = "",
+                                        format = rb.format
+                                    )
+                                )
+                            }
+                        } else {
+                            val p = if (src.startsWith("file://")) Uri.parse(src).path.orEmpty() else src
+                            if (p.isNotBlank() && File(p).isFile) {
+                                verifyTasks.add(
+                                    uniffi.rebook_core.NativeIntegrityTask(
+                                        bookId = rb.id,
+                                        fd = -1,
+                                        filePath = p,
+                                        format = rb.format
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    val relinkVerifyErrById = HashMap<Long, Pair<Long, String?>>()
+                    if (verifyTasks.isNotEmpty()) {
+                        val nativeRes = runCatching {
+                            uniffi.rebook_core.verifyBooksBatchNative(verifyTasks)
+                        }.getOrNull()
+                        if (nativeRes != null) {
+                            for (r in nativeRes) {
+                                val rb = refreshedById[r.bookId]
+                                var err = r.errorReason
+                                if (err != null && rb != null && rb.format.equals("PDF", ignoreCase = true) && !rb.sourceUri.isNullOrBlank()) {
+                                    if (verifyPdfWithAndroidRenderer(rb.sourceUri)) err = null
+                                }
+                                relinkVerifyErrById[r.bookId] = r.actualSize.toLong() to err
+                            }
+                        } else {
+                            for (t in verifyTasks) {
+                                if (t.fd >= 0) runCatching { ParcelFileDescriptor.adoptFd(t.fd).close() }
+                            }
+                        }
+                    }
+
+                    for (rb in relinkedBooks) {
+                        val oldBook = bookById[rb.id]
+                        val oldFolder = oldBook?.folderPath?.ifBlank { "(루트)" } ?: "(루트)"
+                        val newFolder = rb.folderPath.ifBlank { "(루트)" }
+                        val vResult = relinkVerifyErrById[rb.id]
+                        if (vResult == null || vResult.second == null) {
+                            relinkedCount++
+                            healthy.incrementAndGet()
+                            scanLogs.add("[위치 자동 재연결] ${rb.title} ($oldFolder → $newFolder)")
+                        } else {
+                            issues.add(
+                                IntegrityIssue(
+                                    bookId = rb.id,
+                                    title = rb.title,
+                                    format = rb.format,
+                                    folderPath = rb.folderPath,
+                                    fileName = resolveFileName(rb),
+                                    sourceUri = rb.sourceUri.orEmpty(),
+                                    expectedSize = rb.fileSizeBytes,
+                                    actualSize = vResult.first,
+                                    reason = vResult.second!!
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Only truly missing books (not found anywhere by hash) become issues
+                for ((b, reason) in missingBooksToRelink) {
+                    if (b.id !in relinkedIds) {
+                        issues.add(
+                            IntegrityIssue(
+                                bookId = b.id,
+                                title = b.title,
+                                format = b.format,
+                                folderPath = b.folderPath,
+                                fileName = resolveFileName(b),
+                                sourceUri = b.sourceUri.orEmpty(),
+                                expectedSize = b.fileSizeBytes,
+                                actualSize = 0L,
+                                reason = reason
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Phase 3: Populate embedded SHA-256 hash DB for any healthy books still missing hashes
+            if (healthyNeedHashIds.isNotEmpty()) {
+                _state.value = _state.value.copy(
+                    currentMessage = "책 해시 DB 인덱싱 중 (${healthyNeedHashIds.size}권)…"
+                )
+                runCatching {
+                    libraryRepository.ensureBooksHashed(healthyNeedHashIds.toList(), computeFullHash = true)
+                }
+            }
+
             val finalIssues = issues.sortedBy { it.title.lowercase(Locale.US) }
+            val relinkSuffix = if (relinkedCount > 0) " · 위치 재연결 ${relinkedCount}권" else ""
             val finalState = IntegrityScanState(
                 isScanning = false,
                 hasCompletedScan = true,
                 totalBooks = total,
                 checkedBooks = total,
                 healthyBooks = healthy.get(),
+                relinkedBooks = relinkedCount,
                 repairedBooks = 0,
                 currentMessage = if (finalIssues.isEmpty()) {
-                    "검사 완료: 전체 ${total}권 모두 정상입니다."
+                    "검사 완료: 전체 ${total}권 모두 정상입니다.$relinkSuffix"
                 } else {
-                    "검사 완료: 정상 ${healthy.get()}권 · 손상 ${finalIssues.size}권 발견"
+                    "검사 완료: 정상 ${healthy.get()}권$relinkSuffix · 손상 ${finalIssues.size}권 발견"
                 },
-                issues = finalIssues
+                issues = finalIssues,
+                repairLogs = scanLogs.toList()
             )
             _state.value = finalState
             finalState
         } finally {
             opMutex.unlock()
         }
+    }
+
+    private suspend fun collectAllAccessibleBookCandidates(): List<ScannedBookFile> {
+        val candidates = mutableListOf<ScannedBookFile>()
+        val seenUris = hashSetOf<String>()
+
+        val treeUris = linkedSetOf<Uri>()
+        val sftpCfg = runCatching { sftpConfigRepository.getConfig() }.getOrNull()
+        if (sftpCfg != null && sftpCfg.localTreeUri.isNotBlank()) {
+            runCatching { treeUris.add(Uri.parse(sftpCfg.localTreeUri)) }
+        }
+        runCatching {
+            context.contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission && it.uri.toString().contains("/tree/") }
+                .forEach { treeUris.add(it.uri) }
+        }
+
+        for (treeUri in treeUris) {
+            runCatching { SafFolderScanner.scanTree(context, treeUri) }
+                .getOrDefault(emptyList())
+                .forEach { sf ->
+                    if (seenUris.add(sf.uri.toString())) {
+                        candidates.add(sf)
+                    }
+                }
+        }
+
+        // Also scan internal app sftp_library directory
+        val internalRoot = File(context.filesDir, "sftp_library")
+        if (internalRoot.exists()) {
+            fun walk(dir: File, relFolder: String) {
+                val children = dir.listFiles() ?: return
+                for (f in children) {
+                    val name = f.name
+                    if (name.startsWith(".") || name.endsWith(".part") || name.endsWith(".tmp")) continue
+                    if (f.isDirectory) {
+                        val next = if (relFolder.isEmpty()) name else "$relFolder/$name"
+                        walk(f, next)
+                    } else if (f.isFile && f.length() > 0L) {
+                        val fmt = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+                            "epub" -> BookFormat.EPUB
+                            "pdf" -> BookFormat.PDF
+                            "md", "markdown" -> BookFormat.MD
+                            "txt" -> BookFormat.TXT
+                            else -> null
+                        } ?: continue
+                        val uri = Uri.fromFile(f)
+                        if (seenUris.add(uri.toString())) {
+                            candidates.add(
+                                ScannedBookFile(
+                                    uri = uri,
+                                    displayName = name,
+                                    sizeBytes = f.length(),
+                                    format = fmt,
+                                    folderName = relFolder.substringAfterLast('/').ifBlank { "Library" },
+                                    relativeFolderPath = relFolder
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            walk(internalRoot, "")
+        }
+
+        return candidates
     }
 
     /**
@@ -559,7 +767,7 @@ class BookIntegrityChecker(
                 val remotePath = remoteByFileName[issue.fileName.lowercase(Locale.US)]
                 val ch = sftpChannel
                 if (ch != null && remotePath != null) {
-                    val dlTmp = File.createTempFile("rebook_restore_", ".part", context.cacheDir)
+                    val dlTmp = File.createTempFile("rebook_restore_", ".part", stagingDir())
                     try {
                         BufferedOutputStream(FileOutputStream(dlTmp), IO_BUFFER).use { bos ->
                             ch.get(remotePath, bos)
@@ -661,7 +869,7 @@ class BookIntegrityChecker(
     private fun trySalvageEpub(issue: IntegrityIssue): File? {
         val (srcCopy, _) = copyUriToTempFile(issue.sourceUri, "epub")
         if (srcCopy == null) return null
-        val outFile = File.createTempFile("rebook_salvage_", ".epub", context.cacheDir)
+        val outFile = File.createTempFile("rebook_salvage_", ".epub", stagingDir())
         return try {
             // Fast path: native Rust ZIP salvage/repack
             val nativeOk = runCatching {

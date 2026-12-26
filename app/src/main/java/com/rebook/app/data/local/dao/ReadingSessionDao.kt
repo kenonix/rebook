@@ -14,4 +14,7 @@ interface ReadingSessionDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSession(session: ReadingSessionEntity): Long
+
+    @Query("UPDATE reading_sessions SET bookId = :newBookId WHERE bookId = :oldBookId")
+    suspend fun reassignBookId(oldBookId: Long, newBookId: Long)
 }

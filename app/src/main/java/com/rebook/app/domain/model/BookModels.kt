@@ -90,7 +90,9 @@ data class Book(
     val pageTurnDirectionOverride: PageTurnDirection? = null,
     val addedAt: Long = System.currentTimeMillis(),
     val lastReadAt: Long = 0L,
-    val sourceUri: String? = null
+    val sourceUri: String? = null,
+    val contentHash: String = "",
+    val quickHash: String = ""
 ) {
     val estimatedMinutesLeft: Int
         get() {

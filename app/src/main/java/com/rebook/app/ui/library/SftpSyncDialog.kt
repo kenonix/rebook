@@ -192,8 +192,8 @@ fun SftpSyncDialog(
                     )
                     Text(
                         text = tr(
-                            "안전 고속 모드: 병렬 전송 + 무결성 검사 + 서버 손상본 백업 후 로컬 정상본 자동 복구(비파괴 병합).",
-                            "Safe high-speed mode: parallel transfers, integrity check & auto-repair corrupted server files from healthy local copies."
+                            "비파괴 해시 동기화: 책 해시 DB로 폴더 이동·이름 변경을 중복 복사 없이 자동 추적하며, 어떤 경우에도 책 파일을 삭제하지 않습니다.",
+                            "Non-destructive hash sync: tracks folder moves & renames via hash DB without duplicating or ever deleting any book file."
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.foregroundMuted
