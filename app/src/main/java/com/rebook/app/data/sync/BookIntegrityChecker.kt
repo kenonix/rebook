@@ -974,7 +974,7 @@ class BookIntegrityChecker(
                 DocumentFile.fromTreeUri(context, Uri.parse(mainTreeUri))
             }.getOrNull()
             if (safRoot != null && safRoot.canWrite()) {
-                var targetDir = safRoot
+                var targetDir: DocumentFile = safRoot
                 val cleanSub = issue.folderPath.trim('/')
                 if (cleanSub.isNotEmpty() && !cleanSub.equals("Inbox", ignoreCase = true) && !cleanSub.equals("Library", ignoreCase = true)) {
                     for (seg in cleanSub.split('/').filter { it.isNotBlank() }) {
