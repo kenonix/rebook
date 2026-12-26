@@ -95,22 +95,109 @@ object SafFolderScanner {
 
     /**
      * Resolves the exact relative subfolder path of [docUri] inside [treeUri] (without the tree's root name).
+     * Uses Unicode NFC normalization and case-insensitive prefix matching so Korean NFD/NFC or FAT/exFAT
+     * casing differences never cause mismatches.
      * Returns `""` for files directly in the tree root, `"A/B"` for files in `<root>/A/B/book.epub`,
      * or `null` if [docUri] is not inside [treeUri].
      */
     fun resolveRelativeFolderInTree(treeUri: Uri, docUri: Uri): String? {
         return runCatching {
-            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri).trimEnd('/')
-            val docId = DocumentsContract.getDocumentId(docUri)
+            val treeDocId = java.text.Normalizer.normalize(
+                DocumentsContract.getTreeDocumentId(treeUri).trimEnd('/'),
+                java.text.Normalizer.Form.NFC
+            )
+            val docId = java.text.Normalizer.normalize(
+                DocumentsContract.getDocumentId(docUri),
+                java.text.Normalizer.Form.NFC
+            )
             val remainder = when {
-                treeDocId.endsWith(":") && docId.startsWith(treeDocId) -> docId.removePrefix(treeDocId)
-                docId.startsWith("$treeDocId/") -> docId.removePrefix("$treeDocId/")
+                treeDocId.endsWith(":") && docId.startsWith(treeDocId, ignoreCase = true) ->
+                    docId.substring(treeDocId.length)
+                docId.startsWith("$treeDocId/", ignoreCase = true) ->
+                    docId.substring(treeDocId.length + 1)
                 else -> return@runCatching null
             }.trimStart('/')
             if (remainder.isBlank()) ""
             else if ('/' in remainder) remainder.substringBeforeLast('/').trim('/')
             else ""
         }.getOrNull()
+    }
+
+    /**
+     * Lists direct child subfolder names inside [treeUri] at [currentRelativePath] ("" = root of Main Folder).
+     * Uses single-directory DocumentsContract cursor query so the Library displays ALL physical subfolders
+     * 1:1 (including empty folders that don't have books yet).
+     */
+    fun listDirectSubfolders(
+        context: Context,
+        treeUri: Uri,
+        currentRelativePath: String
+    ): List<String> {
+        return runCatching {
+            val resolver = context.contentResolver
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val cleanRel = currentRelativePath.trim('/')
+            var targetDocId = rootDocId
+
+            if (cleanRel.isNotEmpty()) {
+                for (segment in cleanRel.split('/').filter { it.isNotBlank() }) {
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, targetDocId)
+                    var foundDocId: String? = null
+                    resolver.query(
+                        childrenUri,
+                        arrayOf(
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                        ),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        val targetNorm = java.text.Normalizer.normalize(segment, java.text.Normalizer.Form.NFC)
+                        while (cursor.moveToNext()) {
+                            val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                            if (mime != DocumentsContract.Document.MIME_TYPE_DIR) continue
+                            val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else continue
+                            val nameNorm = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFC)
+                            if (nameNorm.equals(targetNorm, ignoreCase = true)) {
+                                foundDocId = if (idCol >= 0) cursor.getString(idCol) else null
+                                break
+                            }
+                        }
+                    }
+                    targetDocId = foundDocId ?: return@runCatching emptyList()
+                }
+            }
+
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, targetDocId)
+            val dirs = mutableListOf<String>()
+            resolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                    if (mime != DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty().trim() else continue
+                    if (name.isNotBlank() && !name.startsWith(".")) {
+                        dirs.add(name)
+                    }
+                }
+            }
+            dirs.sortedBy { it.lowercase() }
+        }.getOrDefault(emptyList())
     }
 
     private fun resolveRootDisplayName(context: Context, treeUri: Uri, rootDocId: String): String {

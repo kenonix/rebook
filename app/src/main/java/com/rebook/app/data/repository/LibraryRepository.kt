@@ -9,6 +9,7 @@ import com.rebook.app.data.local.dao.AnnotationDao
 import com.rebook.app.data.local.dao.BookDao
 import com.rebook.app.data.local.dao.BookFolderBatchItem
 import com.rebook.app.data.local.dao.BookHashBatchItem
+import com.rebook.app.data.local.dao.BookPathSyncItem
 import com.rebook.app.data.local.dao.ReadingSessionDao
 import com.rebook.app.data.local.entity.AnnotationEntity
 import com.rebook.app.data.local.entity.BookEntity
@@ -549,16 +550,83 @@ class LibraryRepository(
     fun resolveFolderDisplayName(treeUri: Uri): String =
         SafFolderScanner.resolveTreeDisplayName(context, treeUri)
 
+    suspend fun listPhysicalSubfolders(
+        mainLibraryTreeUri: String,
+        currentRelativePath: String
+    ): List<String> = withContext(Dispatchers.IO) {
+        if (mainLibraryTreeUri.isBlank()) return@withContext emptyList()
+        val uri = runCatching { Uri.parse(mainLibraryTreeUri) }.getOrNull() ?: return@withContext emptyList()
+        SafFolderScanner.listDirectSubfolders(context, uri, currentRelativePath)
+    }
+
+    /**
+     * Synchronizes existing Room DB book rows against the ground-truth files discovered inside the
+     * Main Library Folder (`includeRootNameInPath = false`), updating `sourceUri`, `folderPath`, and
+     * `collection` so previously imported books (even from an upper parent folder!) immediately
+     * mirror the Main Folder's exact subfolders 1:1.
+     */
+    private suspend fun syncExistingBooksToDiscoveredPaths(
+        discovered: List<ScannedBookFile>
+    ): Int {
+        if (discovered.isEmpty()) return 0
+        val existingBooks = bookDao.getAllBooks()
+        if (existingBooks.isEmpty()) return 0
+
+        val discoveredByUri = HashMap<String, ScannedBookFile>(discovered.size)
+        val discoveredByCanon = HashMap<String, ScannedBookFile>(discovered.size)
+        for (f in discovered) {
+            val u = f.uri.toString()
+            discoveredByUri[u] = f
+            canonicalSourceUriKey(u)?.let { discoveredByCanon[it] = f }
+        }
+
+        val updates = mutableListOf<BookPathSyncItem>()
+        for (b in existingBooks) {
+            val src = b.sourceUri.orEmpty()
+            if (src.isBlank()) continue
+            val match = discoveredByUri[src]
+                ?: canonicalSourceUriKey(src)?.let { discoveredByCanon[it] }
+                ?: continue
+            val targetUri = match.uri.toString()
+            val targetFolder = match.relativeFolderPath.trim('/')
+            val targetCollection = if (targetFolder.isEmpty()) "Library" else targetFolder.substringAfterLast('/').take(24)
+            if (src != targetUri || b.folderPath.trim('/') != targetFolder || (targetFolder.isEmpty() && b.collection != "Library")) {
+                updates.add(BookPathSyncItem(b.id, targetUri, targetFolder, targetCollection))
+            }
+        }
+        if (updates.isNotEmpty()) {
+            updates.chunked(200).forEach { chunk ->
+                bookDao.syncBookPathsBatch(chunk)
+            }
+        }
+        return updates.size
+    }
+
     suspend fun normalizeAllBookFolderPathsToMainRoot(
         mainTreeUri: Uri?,
         mainFolderLabel: String = ""
     ): Int = withContext(Dispatchers.IO) {
         val rootLabels = linkedSetOf<String>()
-        mainFolderLabel.trim().trim('/').takeIf { it.isNotBlank() }?.let { rootLabels.add(it) }
+        mainFolderLabel.trim().trim('/').takeIf { it.isNotBlank() }?.let {
+            rootLabels.add(java.text.Normalizer.normalize(it, java.text.Normalizer.Form.NFC))
+        }
         if (mainTreeUri != null) {
             runCatching { SafFolderScanner.resolveTreeDisplayName(context, mainTreeUri) }
                 .getOrNull()?.trim()?.trim('/')?.takeIf { it.isNotBlank() }
-                ?.let { rootLabels.add(it) }
+                ?.let { rootLabels.add(java.text.Normalizer.normalize(it, java.text.Normalizer.Form.NFC)) }
+            // Also include all path segments of mainTreeUri (e.g. "Parent/a" -> "Parent", "a") so
+            // legacy paths imported from an upper parent folder ("Parent/a/b") strip cleanly to "b"!
+            runCatching {
+                val treeDocId = java.text.Normalizer.normalize(
+                    DocumentsContract.getTreeDocumentId(mainTreeUri),
+                    java.text.Normalizer.Form.NFC
+                )
+                val afterColon = treeDocId.substringAfter(':', "").trim('/')
+                if (afterColon.isNotEmpty()) {
+                    rootLabels.add(afterColon)
+                    afterColon.split('/').filter { it.isNotBlank() }.forEach { rootLabels.add(it) }
+                }
+            }
         }
         runCatching {
             context.contentResolver.persistedUriPermissions
@@ -566,20 +634,31 @@ class LibraryRepository(
                 .forEach { perm ->
                     runCatching { SafFolderScanner.resolveTreeDisplayName(context, perm.uri) }
                         .getOrNull()?.trim()?.trim('/')?.takeIf { it.isNotBlank() }
-                        ?.let { rootLabels.add(it) }
+                        ?.let { rootLabels.add(java.text.Normalizer.normalize(it, java.text.Normalizer.Form.NFC)) }
                 }
         }
 
         fun stripRootPrefix(raw: String): String {
-            val trimmed = raw.trim().trim('/')
-            if (trimmed.isEmpty() || trimmed.equals("Library", ignoreCase = true)) return ""
-            for (lbl in rootLabels) {
-                if (trimmed.equals(lbl, ignoreCase = true)) return ""
-                if (trimmed.startsWith("$lbl/", ignoreCase = true)) {
-                    return trimmed.substring(lbl.length + 1).trim('/')
+            var cur = java.text.Normalizer.normalize(raw.trim().trim('/'), java.text.Normalizer.Form.NFC)
+            if (cur.isEmpty() || cur.equals("Library", ignoreCase = true)) return ""
+            // Iteratively strip any leading parent/root prefixes (e.g. "Parent/a/b" -> "a/b" -> "b")
+            var changed = true
+            while (changed && cur.isNotEmpty()) {
+                changed = false
+                for (lbl in rootLabels) {
+                    if (cur.equals(lbl, ignoreCase = true)) {
+                        cur = ""
+                        changed = true
+                        break
+                    }
+                    if (cur.startsWith("$lbl/", ignoreCase = true)) {
+                        cur = cur.substring(lbl.length + 1).trim('/')
+                        changed = true
+                        break
+                    }
                 }
             }
-            return trimmed
+            return cur
         }
 
         val internalSftpRoot = runCatching { java.io.File(context.filesDir, "sftp_library").canonicalPath }.getOrNull()
@@ -605,12 +684,13 @@ class LibraryRepository(
                     val canon = runCatching { java.io.File(p).canonicalPath }.getOrNull()
                     if (canon != null && canon.startsWith("$internalSftpRoot/")) {
                         val rel = canon.removePrefix("$internalSftpRoot/")
-                        targetFolder = if ('/' in rel) rel.substringBeforeLast('/').trim('/') else ""
+                        val rawRelFolder = if ('/' in rel) rel.substringBeforeLast('/').trim('/') else ""
+                        targetFolder = stripRootPrefix(rawRelFolder)
                     }
                 }
             }
 
-            // 3) Fallback: strip known root folder prefix (e.g. "Books/C#" -> "C#")
+            // 3) Fallback: strip known parent/root folder prefixes (e.g. "Parent/a/b" -> "b")
             if (targetFolder == null) {
                 val stripped = stripRootPrefix(b.folderPath)
                 if (stripped != b.folderPath.trim('/')) {
@@ -870,6 +950,10 @@ class LibraryRepository(
             return@flow
         }
 
+        // Sync ground-truth relative paths & URIs for any books already in DB (e.g., previously imported from a parent folder)
+        syncExistingBooksToDiscoveredPaths(discovered)
+        deduplicateLibraryBooks()
+
         val existingBooks = bookDao.getAllBooks()
         val existingUris = existingBooks.mapNotNull { it.sourceUri }.toHashSet()
         val existingCanonKeys = existingBooks.mapNotNull { canonicalSourceUriKey(it.sourceUri) }.toHashSet()
@@ -1044,6 +1128,11 @@ class LibraryRepository(
                     discovered.add(file)
                 }
             }
+        }
+
+        // Step 0.5: Sync ground-truth relative paths & URIs for any books already in DB
+        if (discovered.isNotEmpty()) {
+            syncExistingBooksToDiscoveredPaths(discovered)
         }
 
         // Step 1: ALWAYS attempt hash-based auto-relink for moved books BEFORE any missing check or indexing!

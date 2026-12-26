@@ -24,6 +24,13 @@ data class BookFolderBatchItem(
     val collection: String
 )
 
+data class BookPathSyncItem(
+    val bookId: Long,
+    val sourceUri: String,
+    val folderPath: String,
+    val collection: String
+)
+
 @Dao
 interface BookDao {
     @Query("SELECT * FROM books ORDER BY lastReadAt DESC, addedAt DESC")
@@ -81,6 +88,16 @@ interface BookDao {
 
     @Query("UPDATE books SET folderPath = :folderPath, collection = :collection WHERE id = :bookId")
     suspend fun updateBookFolderPath(bookId: Long, folderPath: String, collection: String)
+
+    @Query("UPDATE books SET sourceUri = :sourceUri, folderPath = :folderPath, collection = :collection WHERE id = :bookId")
+    suspend fun updateBookSourceAndFolder(bookId: Long, sourceUri: String, folderPath: String, collection: String)
+
+    @Transaction
+    suspend fun syncBookPathsBatch(items: List<BookPathSyncItem>) {
+        for (item in items) {
+            updateBookSourceAndFolder(item.bookId, item.sourceUri, item.folderPath, item.collection)
+        }
+    }
 
     @Transaction
     suspend fun updateBookFolderPathsBatch(items: List<BookFolderBatchItem>) {

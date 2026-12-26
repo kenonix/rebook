@@ -114,6 +114,7 @@ class LibraryViewModel(
     private val folderImportFlow = MutableStateFlow<FolderImportProgress?>(null)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     private val mainFolderFlow = MutableStateFlow("" to "")
+    private val physicalSubfoldersFlow = MutableStateFlow<List<String>>(emptyList())
 
     init {
         viewModelScope.launch {
@@ -155,6 +156,17 @@ class LibraryViewModel(
                 mainFolderFlow.value = s.mainLibraryTreeUri to s.mainLibraryFolderLabel
             }
         }
+        viewModelScope.launch {
+            combine(mainFolderFlow, currentFolderPathFlow) { mainFolder, curPath ->
+                mainFolder.first to curPath
+            }.collect { (mainTreeUri, curPath) ->
+                physicalSubfoldersFlow.value = if (mainTreeUri.isNotBlank()) {
+                    repository.listPhysicalSubfolders(mainTreeUri, curPath)
+                } else {
+                    emptyList()
+                }
+            }
+        }
     }
 
     private data class ViewOptions(
@@ -187,9 +199,10 @@ class LibraryViewModel(
         ) { path, q, imp, fp, msg ->
             ImportExtra(path, q, imp, fp, msg)
         },
-        mainFolderFlow
-    ) { booksAndFolders, opts, extra, mainFolder ->
+        combine(mainFolderFlow, physicalSubfoldersFlow) { mf, phys -> mf to phys }
+    ) { booksAndFolders, opts, extra, mainAndPhysical ->
         val (books, folderSettings) = booksAndFolders
+        val (mainFolder, physicalSubfolders) = mainAndPhysical
         val (mainTreeUri, mainFolderLabel) = mainFolder
         val continueBook = books
             .filter { it.lastReadAt > 0L && !it.isCompleted }
@@ -221,7 +234,7 @@ class LibraryViewModel(
             LibrarySort.ADDED -> filtered.sortedByDescending { it.addedAt }
         }
 
-        val (childFolders, directBooks) = buildFolderLevel(sorted, extra.currentFolderPath)
+        val (childFolders, directBooks) = buildFolderLevel(sorted, extra.currentFolderPath, physicalSubfolders)
         val availableFolders = books
             .map { b ->
                 b.folderPath.trim('/').ifBlank {
@@ -303,6 +316,18 @@ class LibraryViewModel(
         }
     }
 
+    private fun refreshPhysicalSubfolders() {
+        val mainTreeUri = mainFolderFlow.value.first
+        val curPath = currentFolderPathFlow.value
+        viewModelScope.launch {
+            physicalSubfoldersFlow.value = if (mainTreeUri.isNotBlank()) {
+                repository.listPhysicalSubfolders(mainTreeUri, curPath)
+            } else {
+                emptyList()
+            }
+        }
+    }
+
     fun navigateToFolder(path: String) {
         currentFolderPathFlow.value = path.trim('/')
     }
@@ -326,7 +351,11 @@ class LibraryViewModel(
         }
     }
 
-    private fun buildFolderLevel(books: List<Book>, currentPath: String): Pair<List<FolderNode>, List<Book>> {
+    private fun buildFolderLevel(
+        books: List<Book>,
+        currentPath: String,
+        physicalSubfolders: List<String> = emptyList()
+    ): Pair<List<FolderNode>, List<Book>> {
         val normalizedCurrent = currentPath.trim('/')
         val prefix = if (normalizedCurrent.isEmpty()) "" else "$normalizedCurrent/"
         val folderGroups = mutableMapOf<String, MutableList<Book>>()
@@ -349,6 +378,19 @@ class LibraryViewModel(
             }
         }
 
+        // Merge live physical subfolders from the Main Library Folder so ALL folders (even 0-book folders)
+        // mirror the local device directory 1:1
+        val existingLowerKeys = folderGroups.keys.map { it.lowercase() }.toHashSet()
+        for (physName in physicalSubfolders) {
+            val cleanName = physName.trim('/')
+            if (cleanName.isBlank()) continue
+            val childFullPath = if (normalizedCurrent.isEmpty()) cleanName else "$normalizedCurrent/$cleanName"
+            if (childFullPath.lowercase() !in existingLowerKeys) {
+                folderGroups[childFullPath] = mutableListOf()
+                existingLowerKeys.add(childFullPath.lowercase())
+            }
+        }
+
         val folderNodes = folderGroups.entries
             .map { (fullPath, groupBooks) ->
                 FolderNode(
@@ -356,7 +398,7 @@ class LibraryViewModel(
                     fullPath = fullPath,
                     totalBooks = groupBooks.size,
                     completedBooks = groupBooks.count { it.isCompleted },
-                    averageProgress = groupBooks.map { it.progress }.average().toFloat(),
+                    averageProgress = if (groupBooks.isEmpty()) 0f else groupBooks.map { it.progress }.average().toFloat(),
                     previewCoverPath = groupBooks.firstNotNullOfOrNull { it.coverPath }
                 )
             }
@@ -442,6 +484,7 @@ class LibraryViewModel(
                     folderImportFlow.value = null
                     isFolderTreeModeFlow.value = true
                     currentFolderPathFlow.value = ""
+                    refreshPhysicalSubfolders()
                     val relinkPart = if (progress.relinkedCount > 0) {
                         " · 위치 재연결 ${progress.relinkedCount}권"
                     } else ""
@@ -490,6 +533,7 @@ class LibraryViewModel(
                 if (progress.isFinished) {
                     isImportingFlow.value = false
                     folderImportFlow.value = null
+                    refreshPhysicalSubfolders()
                     if (progress.removedMissingBooks.isNotEmpty()) {
                         _removedMissingBooks.value = progress.removedMissingBooks
                         _removedMissingHistory.value = repository.loadRemovedMissingHistory()
@@ -608,6 +652,7 @@ class LibraryViewModel(
             }
             _sftpTestMessage.value = null
             val res = sftpSyncManager.syncNow(config)
+            refreshPhysicalSubfolders()
             res.onSuccess { summary ->
                 statusMessageFlow.value = "SFTP 동기화 완료: ${summary.toKoreanSummary()}"
             }.onFailure { err ->

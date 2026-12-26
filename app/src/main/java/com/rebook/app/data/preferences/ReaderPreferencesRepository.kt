@@ -111,8 +111,8 @@ class ReaderPreferencesRepository(private val context: Context) {
             prefs[Keys.MAIN_LIBRARY_TREE_URI] = cleanUri
             prefs[Keys.MAIN_LIBRARY_FOLDER_LABEL] = cleanLabel
             if (cleanUri.isNotBlank()) {
-                val current = prefs[Keys.IMPORTED_FOLDER_URIS].orEmpty()
-                prefs[Keys.IMPORTED_FOLDER_URIS] = current + cleanUri
+                // Replace with the single canonical Main Library Folder so old parent folders never leak back
+                prefs[Keys.IMPORTED_FOLDER_URIS] = setOf(cleanUri)
             }
         }
     }
