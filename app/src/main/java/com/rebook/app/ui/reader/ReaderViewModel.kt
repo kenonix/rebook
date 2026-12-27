@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 data class ReaderUiState(
     val book: Book? = null,
@@ -40,7 +41,8 @@ data class ReaderUiState(
     val searchHits: List<SearchHit> = emptyList(),
     val activeHighlightQuery: String = "",
     val isLoading: Boolean = true,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val explicitJumpCount: Int = 0
 ) {
     val currentChapter: Chapter? get() = chapters.getOrNull(currentChapterIndex)
 
@@ -75,6 +77,7 @@ class ReaderViewModel(
     private val searchHitsFlow = MutableStateFlow<List<SearchHit>>(emptyList())
     private val activeHighlightQueryFlow = MutableStateFlow("")
     private val errorMessageFlow = MutableStateFlow<String?>(null)
+    private val explicitJumpCountFlow = MutableStateFlow(0)
 
     private var initializedPosition = false
     private var sessionStartedAt = System.currentTimeMillis()
@@ -107,11 +110,17 @@ class ReaderViewModel(
             currentParagraphIndexFlow,
             ttsController.state,
             isAutoScrollingFlow,
-            combine(searchQueryFlow, searchHitsFlow, activeHighlightQueryFlow, errorMessageFlow) { q, hits, active, err ->
-                SearchAndError(q, hits, active, err)
+            combine(
+                searchQueryFlow,
+                searchHitsFlow,
+                activeHighlightQueryFlow,
+                errorMessageFlow,
+                explicitJumpCountFlow
+            ) { q, hits, active, err, jumpCount ->
+                SearchAndError(q, hits, active, err, jumpCount)
             }
         ) { chIdx, pIdx, tts, autoScroll, se ->
-            ReaderVolatileState(chIdx, pIdx, tts, autoScroll, se.query, se.hits, se.active, se.error)
+            ReaderVolatileState(chIdx, pIdx, tts, autoScroll, se.query, se.hits, se.active, se.error, se.jumpCount)
         }
     ) { book, chapters, annotations, settingsPair, v ->
         val (settings, folderSettings) = settingsPair
@@ -137,7 +146,8 @@ class ReaderViewModel(
             searchHits = v.searchHits,
             activeHighlightQuery = v.activeHighlightQuery,
             isLoading = book == null,
-            errorMessage = v.errorMessage
+            errorMessage = v.errorMessage,
+            explicitJumpCount = v.explicitJumpCount
         )
     }.stateIn(
         scope = viewModelScope,
@@ -184,7 +194,8 @@ class ReaderViewModel(
         val query: String,
         val hits: List<SearchHit>,
         val active: String,
-        val error: String?
+        val error: String?,
+        val jumpCount: Int
     )
 
     private data class ReaderVolatileState(
@@ -195,7 +206,8 @@ class ReaderViewModel(
         val searchQuery: String,
         val searchHits: List<SearchHit>,
         val activeHighlightQuery: String,
-        val errorMessage: String?
+        val errorMessage: String?,
+        val explicitJumpCount: Int
     )
 
     fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
@@ -216,6 +228,7 @@ class ReaderViewModel(
         currentChapterIndexFlow.value = safeChapter
         currentParagraphIndexFlow.value = safeParagraph
         activeHighlightQueryFlow.value = highlightQuery
+        explicitJumpCountFlow.value = explicitJumpCountFlow.value + 1
         pagesTurnedCount++
         persistProgress(safeChapter, safeParagraph)
     }
@@ -225,6 +238,36 @@ class ReaderViewModel(
             currentParagraphIndexFlow.value = paragraphIndex
             persistProgress(currentChapterIndexFlow.value, paragraphIndex)
         }
+    }
+
+    fun onOriginalCssPositionChanged(
+        chapterIndex: Int,
+        pageIndex: Int,
+        totalPages: Int,
+        scrollFraction: Float
+    ) {
+        val chapters = uiState.value.chapters
+        if (chapters.isEmpty()) return
+        val safeChapter = chapterIndex.coerceIn(0, chapters.lastIndex)
+        val pCount = chapters.getOrNull(safeChapter)?.paragraphs?.size?.coerceAtLeast(1) ?: 1
+        val ratio = if (totalPages > 1) {
+            (pageIndex.toFloat() / (totalPages - 1).coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        } else {
+            scrollFraction.coerceIn(0f, 1f)
+        }
+        val withinChapterProgress = if (totalPages > 1) {
+            ((pageIndex + 1f) / totalPages.toFloat()).coerceIn(0f, 1f)
+        } else {
+            scrollFraction.coerceIn(0f, 1f)
+        }
+        val mappedParagraph = (ratio * (pCount - 1).coerceAtLeast(0))
+            .roundToInt()
+            .coerceIn(0, (pCount - 1).coerceAtLeast(0))
+
+        currentParagraphIndexFlow.value = mappedParagraph
+        pagesTurnedCount++
+        val overallProgress = ((safeChapter + withinChapterProgress) / chapters.size.toFloat()).coerceIn(0f, 1f)
+        scheduleDebouncedProgressSave(safeChapter, mappedParagraph, overallProgress)
     }
 
     fun onPdfPageChanged(pageIndex: Int, totalPages: Int) {

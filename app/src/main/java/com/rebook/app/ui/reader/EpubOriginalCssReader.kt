@@ -58,9 +58,65 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val REBOOK_VIRTUAL_HOST = "rebook.local"
 private const val REBOOK_VIRTUAL_ORIGIN = "https://$REBOOK_VIRTUAL_HOST"
+
+data class SavedOriginalCssPosition(
+    val chapterIndex: Int,
+    val pageIndex: Int,
+    val totalPages: Int,
+    val scrollFraction: Float,
+    val updatedAt: Long
+)
+
+/**
+ * Lightweight per-book persistent store for exact Original CSS in-chapter reading position
+ * (page index + total pages + scroll ratio), preventing chapter-first-page resets on re-open.
+ */
+object OriginalCssPositionStore {
+    private const val PREF_NAME = "rebook_original_css_pos"
+
+    fun save(
+        context: Context,
+        bookId: Long,
+        chapterIndex: Int,
+        pageIndex: Int,
+        totalPages: Int,
+        scrollFraction: Float
+    ) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val obj = JSONObject().apply {
+            put("ch", chapterIndex)
+            put("pg", pageIndex.coerceAtLeast(0))
+            put("tot", totalPages.coerceAtLeast(1))
+            put("sf", scrollFraction.coerceIn(0f, 1f).toDouble())
+            put("ts", System.currentTimeMillis())
+        }
+        prefs.edit().putString("book_$bookId", obj.toString()).apply()
+    }
+
+    fun load(context: Context, bookId: Long): SavedOriginalCssPosition? {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString("book_$bookId", null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            SavedOriginalCssPosition(
+                chapterIndex = obj.optInt("ch", -1),
+                pageIndex = obj.optInt("pg", 0).coerceAtLeast(0),
+                totalPages = obj.optInt("tot", 1).coerceAtLeast(1),
+                scrollFraction = obj.optDouble("sf", 0.0).toFloat().coerceIn(0f, 1f),
+                updatedAt = obj.optLong("ts", 0L)
+            )
+        }.getOrNull()?.takeIf { it.chapterIndex >= 0 }
+    }
+
+    fun clear(context: Context, bookId: Long) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        prefs.edit().remove("book_$bookId").apply()
+    }
+}
 
 private val RE_INLINE_STYLE_TAG = Regex(
     """(?is)(<style\b[^>]*>)(.*?)(</style>)"""
@@ -154,12 +210,16 @@ private fun argbLongToCssRgba(argb: Long): String {
 fun EpubOriginalCssReader(
     book: Book,
     currentChapterIndex: Int,
+    initialPageIndex: Int = 0,
+    initialTotalPages: Int = 0,
+    initialChapterRatio: Float = 0f,
+    restoreEpoch: Int = 0,
     settings: ReaderSettings,
     surfaceColors: ReaderSurfaceColors,
     effectivePageTurnDirection: PageTurnDirection,
     landOnLastPage: Boolean,
     onConsumedLandOnLastPage: () -> Unit,
-    onPageStateChanged: (currentPage: Int, totalPages: Int) -> Unit,
+    onPageStateChanged: (currentPage: Int, totalPages: Int, scrollFraction: Float, persistPosition: Boolean) -> Unit,
     onNextChapter: () -> Unit,
     onPrevChapter: () -> Unit,
     onToggleHud: () -> Unit,
@@ -222,10 +282,11 @@ fun EpubOriginalCssReader(
     // IMPORTANT: Keep these states with `remember` (no chapterPath key!) so AndroidView's
     // factory closures (`onPageFinished`, `RebookBridge`, `setOnTouchListener`) ALWAYS mutate
     // and read the exact same MutableState instances across chapter turns!
-    var currentPageInChapter by remember { mutableIntStateOf(0) }
-    var totalPagesInChapter by remember { mutableIntStateOf(1) }
+    var currentPageInChapter by remember { mutableIntStateOf(initialPageIndex.coerceAtLeast(0)) }
+    var totalPagesInChapter by remember { mutableIntStateOf(initialTotalPages.coerceAtLeast(1)) }
     var pageLoaded by remember { mutableStateOf(false) }
     var lastAppliedSignature by remember { mutableStateOf("") }
+    var lastLoadedChapterUrl by remember { mutableStateOf("") }
 
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
 
@@ -236,6 +297,9 @@ fun EpubOriginalCssReader(
     val latestLandOnLastPage by rememberUpdatedState(landOnLastPage)
     val latestOnConsumedLandOnLastPage by rememberUpdatedState(onConsumedLandOnLastPage)
     val latestOnPageStateChanged by rememberUpdatedState(onPageStateChanged)
+    val latestInitialPageIndex by rememberUpdatedState(initialPageIndex)
+    val latestInitialTotalPages by rememberUpdatedState(initialTotalPages)
+    val latestInitialChapterRatio by rememberUpdatedState(initialChapterRatio)
     val latestOnNextChapter by rememberUpdatedState(onNextChapter)
     val latestOnPrevChapter by rememberUpdatedState(onPrevChapter)
     val latestOnToggleHud by rememberUpdatedState(onToggleHud)
@@ -295,7 +359,15 @@ fun EpubOriginalCssReader(
         surfaceColors.isDark
     ).joinToString("|")
 
-    fun applyCssAndLayout(wv: WebView, jumpToLast: Boolean = false, force: Boolean = false) {
+    fun applyCssAndLayout(
+        wv: WebView,
+        jumpToLast: Boolean = false,
+        force: Boolean = false,
+        initRestore: Boolean = false,
+        restorePage: Int = 0,
+        restoreTotalPages: Int = 0,
+        restoreRatio: Float = 0f
+    ) {
         val sig = currentStyleSignature()
         if (!force && sig == lastAppliedSignature) return
         lastAppliedSignature = sig
@@ -408,8 +480,29 @@ fun EpubOriginalCssReader(
                 }
                 existing.textContent = css;
 
+                var prevTotal = window.__rebookTotal || 1;
+                var prevCur = window.__rebookCur || 0;
+                var prevRatio = prevTotal > 1 ? (prevCur / (prevTotal - 1)) : 0;
+
                 window.__rebookStepW = stepW;
-                window.__rebookJumpLastPending = ${if (jumpToLast) "true" else "false"};
+                if (${if (initRestore) "true" else "false"}) {
+                    window.__rebookRestore = {
+                        active: true,
+                        jumpLast: ${if (jumpToLast) "true" else "false"},
+                        page: ${restorePage.coerceAtLeast(0)},
+                        savedTotal: ${restoreTotalPages.coerceAtLeast(0)},
+                        ratio: ${String.format(Locale.US, "%.6f", restoreRatio.coerceIn(0f, 1f))}
+                    };
+                } else if (!window.__rebookRestore || !window.__rebookRestore.active) {
+                    // Settings changed live (font size/margins/etc.) -> preserve current reading ratio across reflow
+                    window.__rebookRestore = {
+                        active: false,
+                        jumpLast: false,
+                        page: prevCur,
+                        savedTotal: prevTotal,
+                        ratio: prevRatio
+                    };
+                }
 
                 window.__rebookApplyPageTransform = function(pageIdx) {
                     if (!isPaged || isVertical) {
@@ -440,32 +533,80 @@ fun EpubOriginalCssReader(
                 }
 
                 window.__rebookComputePages = function() {
+                    var rst = window.__rebookRestore || { active: false, jumpLast: false, page: 0, savedTotal: 0, ratio: 0 };
                     if (!isPaged || isVertical) {
                         window.__rebookTotal = 1;
                         window.__rebookCur = 0;
                         document.body.style.transform = 'none';
-                        if (window.RebookBridge) window.RebookBridge.onPages(0, 1);
+                        if (rst.active) {
+                            var maxScroll = Math.max(0, (document.documentElement.scrollHeight || document.body.scrollHeight || 0) - window.innerHeight);
+                            var targetY = rst.jumpLast ? maxScroll : Math.round((rst.ratio || 0) * maxScroll);
+                            if (maxScroll > 0 && targetY > 0) {
+                                window.__rebookSuppressScrollUntil = Date.now() + 350;
+                                window.scrollTo(0, targetY);
+                            }
+                        }
+                        var curMaxScroll = Math.max(1, (document.documentElement.scrollHeight || document.body.scrollHeight || 0) - window.innerHeight);
+                        var curScrollRatio = Math.max(0, Math.min(1, (window.scrollY || 0) / curMaxScroll));
+                        if (window.RebookBridge) window.RebookBridge.onPages(0, 1, curScrollRatio, rst.jumpLast ? true : false);
                         return;
                     }
                     document.body.style.transform = 'none';
                     var sw = measureTrueContentWidth();
                     var total = Math.max(1, Math.ceil((sw + colGap - 4) / stepW));
                     window.__rebookTotal = total;
-                    var cur = window.__rebookJumpLastPending ? (total - 1) : Math.min(window.__rebookCur || 0, total - 1);
+                    var cur = 0;
+                    if (rst.jumpLast) {
+                        cur = total - 1;
+                    } else if (rst.active) {
+                        if (rst.savedTotal > 0 && rst.savedTotal === total && rst.page >= 0 && rst.page < total) {
+                            cur = rst.page;
+                        } else if (rst.ratio > 0) {
+                            cur = Math.round(rst.ratio * (total - 1));
+                        } else if (rst.page > 0) {
+                            cur = Math.min(rst.page, total - 1);
+                        }
+                    } else if (prevTotal > 1 && prevTotal !== total) {
+                        cur = Math.round((rst.ratio || 0) * (total - 1));
+                    } else {
+                        cur = Math.min(window.__rebookCur || 0, total - 1);
+                    }
                     if (cur < 0) cur = 0;
+                    if (cur >= total) cur = total - 1;
                     window.__rebookCur = cur;
                     window.__rebookApplyPageTransform(cur);
-                    if (window.RebookBridge) window.RebookBridge.onPages(cur, total);
+                    var frac = total > 1 ? (cur / (total - 1)) : 0;
+                    if (window.RebookBridge) window.RebookBridge.onPages(cur, total, frac, rst.jumpLast ? true : false);
                 };
 
                 window.__rebookGoTo = function(idx) {
-                    window.__rebookJumpLastPending = false;
                     var total = window.__rebookTotal || 1;
                     var clamped = Math.max(0, Math.min(idx, total - 1));
+                    var frac = total > 1 ? (clamped / (total - 1)) : 0;
+                    window.__rebookRestore = { active: false, jumpLast: false, page: clamped, savedTotal: total, ratio: frac };
                     window.__rebookCur = clamped;
                     window.__rebookApplyPageTransform(clamped);
-                    if (window.RebookBridge) window.RebookBridge.onPages(clamped, total);
+                    if (window.RebookBridge) window.RebookBridge.onPages(clamped, total, frac, true);
                 };
+
+                if (!window.__rebookScrollBound) {
+                    window.__rebookScrollBound = true;
+                    window.__rebookScrollTimer = null;
+                    window.addEventListener('scroll', function() {
+                        if (isPaged && !isVertical) return;
+                        if (Date.now() < (window.__rebookSuppressScrollUntil || 0)) return;
+                        if (window.__rebookRestore) {
+                            window.__rebookRestore.active = false;
+                            window.__rebookRestore.jumpLast = false;
+                        }
+                        if (window.__rebookScrollTimer) clearTimeout(window.__rebookScrollTimer);
+                        window.__rebookScrollTimer = setTimeout(function() {
+                            var maxScroll = Math.max(1, (document.documentElement.scrollHeight || document.body.scrollHeight || 0) - window.innerHeight);
+                            var sf = Math.max(0, Math.min(1, (window.scrollY || 0) / maxScroll));
+                            if (window.RebookBridge) window.RebookBridge.onPages(0, 1, sf, true);
+                        }, 180);
+                    }, { passive: true });
+                }
 
                 window.__rebookClearSelection = function() {
                     try {
@@ -710,8 +851,16 @@ fun EpubOriginalCssReader(
         }
     }
 
-    val latestApplyCssAndLayout by rememberUpdatedState { wv: WebView, jumpToLast: Boolean, force: Boolean ->
-        applyCssAndLayout(wv, jumpToLast = jumpToLast, force = force)
+    val latestApplyCssAndLayout by rememberUpdatedState { wv: WebView, jumpToLast: Boolean, force: Boolean, initRestore: Boolean ->
+        applyCssAndLayout(
+            wv = wv,
+            jumpToLast = jumpToLast,
+            force = force,
+            initRestore = initRestore,
+            restorePage = latestInitialPageIndex,
+            restoreTotalPages = latestInitialTotalPages,
+            restoreRatio = latestInitialChapterRatio
+        )
     }
     val latestGoNext by rememberUpdatedState { goNext() }
     val latestGoPrev by rememberUpdatedState { goPrev() }
@@ -762,11 +911,32 @@ fun EpubOriginalCssReader(
 
     LaunchedEffect(chapterUrl) {
         val wv = webViewRef.value ?: return@LaunchedEffect
+        if (lastLoadedChapterUrl == chapterUrl) return@LaunchedEffect
+        lastLoadedChapterUrl = chapterUrl
         pageLoaded = false
         lastAppliedSignature = ""
-        currentPageInChapter = 0
-        totalPagesInChapter = 1
+        currentPageInChapter = latestInitialPageIndex.coerceAtLeast(0)
+        totalPagesInChapter = latestInitialTotalPages.coerceAtLeast(1)
         wv.loadUrl(chapterUrl)
+    }
+
+    // Handle explicit in-chapter jumps (e.g. TOC / bookmark / search hit on the SAME chapter)
+    LaunchedEffect(restoreEpoch) {
+        if (restoreEpoch <= 0) return@LaunchedEffect
+        val wv = webViewRef.value ?: return@LaunchedEffect
+        if (pageLoaded && lastLoadedChapterUrl == chapterUrl) {
+            val jumpLast = latestLandOnLastPage
+            if (jumpLast) latestOnConsumedLandOnLastPage()
+            applyCssAndLayout(
+                wv = wv,
+                jumpToLast = jumpLast,
+                force = true,
+                initRestore = true,
+                restorePage = latestInitialPageIndex,
+                restoreTotalPages = latestInitialTotalPages,
+                restoreRatio = latestInitialChapterRatio
+            )
+        }
     }
 
     DisposableEffect(Unit) {
@@ -867,11 +1037,16 @@ fun EpubOriginalCssReader(
                 addJavascriptInterface(
                     object {
                         @JavascriptInterface
-                        fun onPages(cur: Int, total: Int) {
+                        fun onPages(cur: Int, total: Int, scrollFraction: Float, persistPosition: Boolean) {
                             mainHandler.post {
                                 currentPageInChapter = cur.coerceAtLeast(0)
                                 totalPagesInChapter = total.coerceAtLeast(1)
-                                latestOnPageStateChanged(currentPageInChapter, totalPagesInChapter)
+                                latestOnPageStateChanged(
+                                    currentPageInChapter,
+                                    totalPagesInChapter,
+                                    scrollFraction.coerceIn(0f, 1f),
+                                    persistPosition
+                                )
                             }
                         }
 
@@ -939,7 +1114,7 @@ fun EpubOriginalCssReader(
                             pageLoaded = true
                             val jumpLast = latestLandOnLastPage
                             if (jumpLast) latestOnConsumedLandOnLastPage()
-                            latestApplyCssAndLayout(view, jumpLast, true)
+                            latestApplyCssAndLayout(view, jumpLast, true, true)
                         }
                     }
                 }
@@ -1056,6 +1231,7 @@ fun EpubOriginalCssReader(
                 }
 
                 webViewRef.value = this
+                lastLoadedChapterUrl = chapterUrl
                 loadUrl(chapterUrl)
             }
         }

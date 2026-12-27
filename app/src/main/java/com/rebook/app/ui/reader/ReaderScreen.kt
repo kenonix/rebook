@@ -485,12 +485,13 @@ fun ReaderScreen(
         onDispose { registerVolumeKeyHandler(null) }
     }
 
-    // Track scroll position in Scroll Mode
+    // Track scroll position in Scroll Mode (only for native Compose reader; Original CSS mode tracks its own scroll!)
     val firstVisibleParagraph by remember {
         derivedStateOf { (listState.firstVisibleItemIndex - 1).coerceAtLeast(0) }
     }
-    LaunchedEffect(firstVisibleParagraph, state.settings.readingMode) {
-        if (state.settings.readingMode == ReadingMode.SCROLL && !state.isLoading) {
+    LaunchedEffect(firstVisibleParagraph, state.settings.readingMode, state.settings.epubOriginalCssMode, state.book?.format) {
+        val isOriginalCss = state.settings.epubOriginalCssMode && state.book?.format == BookFormat.EPUB
+        if (state.settings.readingMode == ReadingMode.SCROLL && !state.isLoading && !isOriginalCss) {
             viewModel.onParagraphVisible(firstVisibleParagraph)
         }
     }
@@ -665,27 +666,75 @@ fun ReaderScreen(
             }
 
             if (state.settings.epubOriginalCssMode && state.book?.format == BookFormat.EPUB) {
+                val activeBook = state.book!!
+                // Clear saved Original CSS page synchronously whenever an explicit jump occurs (TOC / search / bookmark / chapter turn)
+                var lastHandledJumpCount by remember(activeBook.id) { mutableIntStateOf(state.explicitJumpCount) }
+                if (state.explicitJumpCount != lastHandledJumpCount) {
+                    lastHandledJumpCount = state.explicitJumpCount
+                    OriginalCssPositionStore.clear(context, activeBook.id)
+                }
+                val savedCssPos = remember(activeBook.id, state.currentChapterIndex, state.explicitJumpCount) {
+                    OriginalCssPositionStore.load(context, activeBook.id)
+                        ?.takeIf {
+                            it.chapterIndex == state.currentChapterIndex &&
+                                activeBook.lastReadAt <= it.updatedAt + 5_000L
+                        }
+                }
+                val fallbackChapterRatio = remember(state.currentChapterIndex, state.currentParagraphIndex, paragraphs.size, state.explicitJumpCount) {
+                    if (paragraphs.size > 1) {
+                        (state.currentParagraphIndex.toFloat() / (paragraphs.size - 1).toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                }
+                val initialCssPage = savedCssPos?.pageIndex ?: 0
+                val initialCssTotal = savedCssPos?.totalPages ?: 0
+                val initialCssRatio = savedCssPos?.let { s ->
+                    if (s.totalPages > 1) (s.pageIndex.toFloat() / (s.totalPages - 1).toFloat()).coerceIn(0f, 1f)
+                    else s.scrollFraction
+                } ?: fallbackChapterRatio
+
                 EpubOriginalCssReader(
-                    book = state.book!!,
+                    book = activeBook,
                     currentChapterIndex = state.currentChapterIndex,
+                    initialPageIndex = initialCssPage,
+                    initialTotalPages = initialCssTotal,
+                    initialChapterRatio = initialCssRatio,
+                    restoreEpoch = state.explicitJumpCount,
                     settings = state.settings,
                     surfaceColors = surfaceColors,
                     effectivePageTurnDirection = state.effectivePageTurnDirection,
                     landOnLastPage = landOnLastPageNextChapter,
                     onConsumedLandOnLastPage = { landOnLastPageNextChapter = false },
-                    onPageStateChanged = { curPage, totalPages ->
+                    onPageStateChanged = { curPage, totalPages, scrollFraction, persistPosition ->
                         currentPageStep = 1
                         currentPageInChapter = curPage
                         totalPagesInChapter = totalPages
+                        if (persistPosition) {
+                            OriginalCssPositionStore.save(
+                                context = context,
+                                bookId = activeBook.id,
+                                chapterIndex = state.currentChapterIndex,
+                                pageIndex = curPage,
+                                totalPages = totalPages,
+                                scrollFraction = scrollFraction
+                            )
+                            viewModel.onOriginalCssPositionChanged(
+                                chapterIndex = state.currentChapterIndex,
+                                pageIndex = curPage,
+                                totalPages = totalPages,
+                                scrollFraction = scrollFraction
+                            )
+                        }
                     },
                     onNextChapter = {
                         clearInlineSelection()
                         landOnLastPageNextChapter = false
+                        OriginalCssPositionStore.clear(context, activeBook.id)
                         viewModel.nextChapter()
                     },
                     onPrevChapter = {
                         clearInlineSelection()
                         landOnLastPageNextChapter = true
+                        OriginalCssPositionStore.clear(context, activeBook.id)
                         viewModel.previousChapter()
                     },
                     onToggleHud = { showHud = !showHud },
