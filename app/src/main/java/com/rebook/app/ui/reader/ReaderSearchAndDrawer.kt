@@ -1,21 +1,32 @@
 package com.rebook.app.ui.reader
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -23,15 +34,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -39,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,9 +62,9 @@ import com.rebook.app.domain.model.SearchHit
 import com.rebook.app.ui.components.RebookBadge
 import com.rebook.app.ui.components.RebookChip
 import com.rebook.app.ui.components.RebookDivider
+import com.rebook.app.ui.i18n.tr
 import com.rebook.app.ui.theme.RebookTokens
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContentsAndAnnotationsSheet(
     chapters: List<Chapter>,
@@ -67,6 +78,11 @@ fun ContentsAndAnnotationsSheet(
 ) {
     val colors = RebookTokens.colors
     var selectedTab by remember { mutableIntStateOf(0) }
+    var isExpanded by remember { mutableStateOf(false) }
+    val heightFraction by animateFloatAsState(
+        targetValue = if (isExpanded) 0.94f else 0.72f,
+        label = "contents_sheet_height"
+    )
     val tocChapters = remember(chapters) {
         val real = chapters.filter { it.title.isNotBlank() && !it.title.startsWith("섹션 ") }
         if (real.isNotEmpty()) real else chapters
@@ -76,58 +92,152 @@ fun ContentsAndAnnotationsSheet(
         annotations.filter { it.type != AnnotationType.BOOKMARK && it.type != AnnotationType.READING_LINE }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = colors.surface,
-        contentColor = colors.foreground
-    ) {
+    val initialTocScrollIdx = remember(tocChapters, currentChapterIndex) {
+        val pos = tocChapters.indexOfFirst { it.index == currentChapterIndex }
+        if (pos > 2) pos - 2 else 0
+    }
+    val tocListState = rememberLazyListState(initialFirstVisibleItemIndex = initialTocScrollIdx)
+    val bookmarksListState = rememberLazyListState()
+    val highlightsListState = rememberLazyListState()
+
+    BackHandler(onBack = onDismiss)
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Dimmed backdrop scrim; tap outside sheet to close
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.35f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+        )
+
+        val sheetShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
         Column(
             modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp)
+                .fillMaxHeight(heightFraction)
+                .clip(sheetShape)
+                .background(colors.surface)
+                .border(1.dp, colors.borderStrong, sheetShape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .navigationBarsPadding()
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Fixed draggable header bar ONLY — scrolling the list below NEVER moves or dismisses the sheet!
+            var headerDragAccum = 0f
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(isExpanded) {
+                        detectVerticalDragGestures(
+                            onDragStart = { headerDragAccum = 0f },
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                headerDragAccum += dragAmount
+                            },
+                            onDragEnd = {
+                                when {
+                                    headerDragAccum < -45f -> isExpanded = true
+                                    headerDragAccum > 70f && isExpanded -> isExpanded = false
+                                    headerDragAccum > 90f && !isExpanded -> onDismiss()
+                                }
+                                headerDragAccum = 0f
+                            }
+                        )
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .width(40.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(colors.borderStrong)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = tr("목차 · 북마크 · 메모", "Contents & Notes"),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.foreground
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RebookChip(
+                            label = tr("새로고침", "Refresh"),
+                            onClick = {
+                                onReparseBook()
+                                onDismiss()
+                            }
+                        )
+                        RebookChip(
+                            label = if (isExpanded) tr("기본", "Normal") else tr("전체", "Expand"),
+                            selected = isExpanded,
+                            onClick = { isExpanded = !isExpanded }
+                        )
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = tr("닫기", "Close"),
+                                tint = colors.foregroundMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     RebookChip(
-                        label = "목차 (${tocChapters.size})",
+                        label = tr("목차 (${tocChapters.size})", "Contents (${tocChapters.size})"),
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 }
                     )
                     RebookChip(
-                        label = "북마크 (${bookmarks.size})",
+                        label = tr("북마크 (${bookmarks.size})", "Bookmarks (${bookmarks.size})"),
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 }
                     )
                     RebookChip(
-                        label = "메모 (${highlights.size})",
+                        label = tr("메모 (${highlights.size})", "Notes (${highlights.size})"),
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 }
                     )
                 }
-                RebookChip(
-                    label = "새로고침",
-                    onClick = {
-                        onReparseBook()
-                        onDismiss()
-                    }
-                )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
             RebookDivider()
 
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 420.dp)
-            ) {
-                when (selectedTab) {
-                    0 -> {
+            // Completely isolated scrollable list — no ModalBottomSheet nested-scroll interference!
+            when (selectedTab) {
+                0 -> {
+                    LazyColumn(
+                        state = tocListState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
+                    ) {
                         items(tocChapters, key = { it.index }) { chapter ->
                             val isCurrent = chapter.index == currentChapterIndex
                             val clampedDepth = chapter.depth.coerceIn(0, 3)
@@ -145,12 +255,15 @@ fun ContentsAndAnnotationsSheet(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isCurrent) colors.surfaceMuted else Color.Transparent)
                                     .clickable {
                                         onSelectChapter(chapter.index)
                                         onDismiss()
                                     }
                                     .padding(
-                                        start = (clampedDepth * 18).dp,
+                                        start = (clampedDepth * 18 + if (isCurrent) 8 else 0).dp,
+                                        end = if (isCurrent) 8.dp else 0.dp,
                                         top = if (clampedDepth == 0) 12.dp else 9.dp,
                                         bottom = if (clampedDepth == 0) 12.dp else 9.dp
                                     ),
@@ -202,13 +315,22 @@ fun ContentsAndAnnotationsSheet(
                             }
                             RebookDivider()
                         }
+                        item { Spacer(modifier = Modifier.height(20.dp)) }
                     }
+                }
 
-                    1 -> {
+                1 -> {
+                    LazyColumn(
+                        state = bookmarksListState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
+                    ) {
                         if (bookmarks.isEmpty()) {
                             item {
                                 Text(
-                                    text = "No bookmarks yet",
+                                    text = tr("아직 저장된 북마크가 없습니다", "No bookmarks yet"),
                                     color = colors.foregroundSubtle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     modifier = Modifier.padding(vertical = 20.dp)
@@ -227,13 +349,22 @@ fun ContentsAndAnnotationsSheet(
                                 RebookDivider()
                             }
                         }
+                        item { Spacer(modifier = Modifier.height(20.dp)) }
                     }
+                }
 
-                    2 -> {
+                2 -> {
+                    LazyColumn(
+                        state = highlightsListState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
+                    ) {
                         if (highlights.isEmpty()) {
                             item {
                                 Text(
-                                    text = "Long-press any paragraph to highlight or add a note",
+                                    text = tr("문단을 길게 눌러 하이라이트나 메모를 추가하세요", "Long-press any paragraph to highlight or add a note"),
                                     color = colors.foregroundSubtle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     modifier = Modifier.padding(vertical = 20.dp)
@@ -252,6 +383,7 @@ fun ContentsAndAnnotationsSheet(
                                 RebookDivider()
                             }
                         }
+                        item { Spacer(modifier = Modifier.height(20.dp)) }
                     }
                 }
             }
@@ -266,6 +398,17 @@ private fun AnnotationDrawerRow(
     onDelete: () -> Unit
 ) {
     val colors = RebookTokens.colors
+    val displayNoteText = remember(annotation.id, annotation.type, annotation.note, annotation.excerpt) {
+        when (annotation.type) {
+            AnnotationType.NOTE_MEMO -> {
+                val payload = PdfNoteMemoPayload.fromJson(annotation.note, annotation.excerpt)
+                if (payload.strokes.isEmpty()) "노트 메모 (빈 노트)" else "노트 메모 · 필기 ${payload.strokes.size}획"
+            }
+            AnnotationType.PDF_UNDERLINE, AnnotationType.READING_LINE -> ""
+            AnnotationType.POST_IT -> if (annotation.note.trim() == annotation.excerpt.trim()) "" else annotation.note
+            else -> annotation.note
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -284,7 +427,11 @@ private fun AnnotationDrawerRow(
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "${annotation.chapterTitle} · ¶${annotation.paragraphIndex + 1}",
+                text = if (annotation.chapterIndex < 0) {
+                    tr("책 전체", "Book-wide")
+                } else {
+                    "${annotation.chapterTitle} · ¶${annotation.paragraphIndex + 1}"
+                },
                 color = colors.foregroundSubtle,
                 style = MaterialTheme.typography.labelSmall
             )
@@ -296,12 +443,14 @@ private fun AnnotationDrawerRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            if (annotation.note.isNotBlank()) {
+            if (displayNoteText.isNotBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = annotation.note,
+                    text = displayNoteText,
                     color = colors.foregroundMuted,
-                    style = MaterialTheme.typography.bodySmall
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
